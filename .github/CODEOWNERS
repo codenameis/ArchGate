@@ -1,0 +1,8 @@
+* @codenameis
+Cargo.toml @codenameis
+Cargo.lock @codenameis
+boundaries.toml @codenameis
+clippy.toml @codenameis
+rust-toolchain.toml @codenameis
+.agents/ @codenameis
+.ast-grep/ @codenameis

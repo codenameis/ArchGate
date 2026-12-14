@@ -1,0 +1,45 @@
+id: rust-no-allow-attr
+language: rust
+severity: error
+message: "Silent #[allow(...)] is forbidden."
+rule:
+  kind: attribute_item
+  regex: '^#\[allow\('
+---
+id: rust-no-inner-allow-or-expect
+language: rust
+severity: error
+message: "Crate/module-wide #![allow(...)] and #![expect(...)] are forbidden."
+rule:
+  kind: inner_attribute_item
+  regex: '^#!\[(allow|expect)\('
+---
+id: rust-no-mutants-skip
+language: rust
+severity: error
+message: "#[mutants::skip] and #![mutants::skip] are forbidden."
+rule:
+  any:
+    - kind: attribute_item
+      regex: '^#\[mutants::skip'
+    - kind: inner_attribute_item
+      regex: '^#!\[mutants::skip'
+---
+id: rust-no-cfg-test-macro-in-prod
+language: rust
+severity: error
+files:
+  - "src/**/*.rs"
+ignores:
+  - "**/*_test.rs"
+  - "**/*_tests.rs"
+message: "cfg!(test) runtime branching in production code is forbidden."
+rule:
+  pattern: cfg!(test)
+---
+id: rust-no-tautology-assert-eq
+language: rust
+severity: error
+message: "Tautological assert_eq!($X, $X) detected."
+rule:
+  pattern: assert_eq!($X, $X)

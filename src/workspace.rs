@@ -1,0 +1,222 @@
+pub mod integrity;
+
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+
+pub use integrity::{
+    PrivilegedAction, WorkspaceError, encode_hex, path_to_slash_string, write_bytes_atomic,
+    write_json_atomic,
+};
+
+const MAX_SYMLINK_DEPTH: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LockPolicyFlags {
+    pub lock_tests: bool,
+    pub lock_config: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentEnv {
+    agent_mode: bool,
+}
+
+impl AgentEnv {
+    #[must_use]
+    pub fn from_process_env() -> Self {
+        let agent_mode = std::env::var_os("ARCHGATE_AGENT")
+            .is_some_and(|val| val == "1" || val.eq_ignore_ascii_case("true"));
+        Self { agent_mode }
+    }
+
+    #[must_use]
+    pub const fn new(agent_mode: bool) -> Self {
+        Self { agent_mode }
+    }
+
+    #[must_use]
+    pub const fn is_agent(self) -> bool {
+        self.agent_mode
+    }
+
+    #[must_use]
+    pub const fn effective_locks(self, requested: LockPolicyFlags) -> LockPolicyFlags {
+        if self.agent_mode {
+            LockPolicyFlags {
+                lock_tests: true,
+                lock_config: true,
+            }
+        } else {
+            requested
+        }
+    }
+
+    pub const fn check_privileged_action(
+        self,
+        action: PrivilegedAction,
+    ) -> Result<(), WorkspaceError> {
+        if self.agent_mode {
+            return Err(WorkspaceError::AgentForbiddenFlag(action));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspacePaths {
+    pub root: PathBuf,
+    pub explicit_config: Option<PathBuf>,
+    pub boundaries_toml: PathBuf,
+    pub audit_log: PathBuf,
+    pub scope_contract: PathBuf,
+    pub escalation: PathBuf,
+    pub ast_cache: PathBuf,
+    pub last_fail_log: PathBuf,
+    pub stop_state: PathBuf,
+    pub verified_receipt: PathBuf,
+    pub nogit_state: PathBuf,
+    pub nogit_snapshots_dir: PathBuf,
+}
+
+impl WorkspacePaths {
+    pub fn new(root: &Path, explicit_config: Option<PathBuf>) -> Result<Self, WorkspaceError> {
+        let canonical_root = std::fs::canonicalize(root).map_err(|source| WorkspaceError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let root = strip_windows_verbatim_prefix(canonical_root);
+        let explicit_config = explicit_config.map(|cfg| {
+            if cfg.is_relative() {
+                root.join(cfg)
+            } else {
+                cfg
+            }
+        });
+        let agents_state = root.join(".agents").join(".state");
+        let archgate_dir = root.join(".archgate");
+        Ok(Self {
+            boundaries_toml: root.join("boundaries.toml"),
+            audit_log: agents_state.join("audit_log.jsonl"),
+            scope_contract: agents_state.join("scope_contract.json"),
+            escalation: agents_state.join("ESCALATION.json"),
+            ast_cache: archgate_dir.join("ast_cache.json"),
+            last_fail_log: archgate_dir.join("last_fail.log"),
+            stop_state: archgate_dir.join("stop_state.json"),
+            verified_receipt: archgate_dir.join("verified_receipt.json"),
+            nogit_state: archgate_dir.join("state.json"),
+            nogit_snapshots_dir: archgate_dir.join("snapshots"),
+            root,
+            explicit_config,
+        })
+    }
+
+    pub fn resolve_jailed_path(&self, raw_path: &Path) -> Result<String, WorkspaceError> {
+        let combined = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            self.root.join(raw_path)
+        };
+        let resolved = resolve_with_symlinks(&combined, 0)?;
+        let rel = resolved
+            .strip_prefix(&self.root)
+            .map_err(|_strip_err| WorkspaceError::PathEscape(raw_path.to_path_buf()))?;
+        path_to_slash_string(rel)
+    }
+
+    pub fn read_head_oid(&self) -> Result<String, WorkspaceError> {
+        integrity::read_head_oid(&self.root)
+    }
+
+    pub fn compute_tree_sha256(&self, extra_globs: &[String]) -> Result<String, WorkspaceError> {
+        integrity::compute_tree_sha256(&self.root, extra_globs)
+    }
+}
+
+#[must_use]
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str()
+            && let Some(stripped) = raw.strip_prefix(r"\\?\")
+        {
+            if let Some(unc) = stripped.strip_prefix(r"UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn resolve_with_symlinks(path: &Path, depth: usize) -> Result<PathBuf, WorkspaceError> {
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(WorkspaceError::SymlinkLoop(path.to_path_buf()));
+    }
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !cur.pop() {
+                    return Err(WorkspaceError::PathEscape(path.to_path_buf()));
+                }
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                cur = resolve_existing_prefix(cur, depth)?;
+            }
+        }
+    }
+    Ok(strip_windows_verbatim_prefix(cur))
+}
+
+fn resolve_existing_prefix(cur: PathBuf, depth: usize) -> Result<PathBuf, WorkspaceError> {
+    match std::fs::symlink_metadata(&cur) {
+        Ok(meta) => match std::fs::canonicalize(&cur) {
+            Ok(canon) => Ok(strip_windows_verbatim_prefix(canon)),
+            Err(err) if meta.file_type().is_symlink() && err.kind() == ErrorKind::NotFound => {
+                let target = std::fs::read_link(&cur).map_err(|source| WorkspaceError::Io {
+                    path: cur.clone(),
+                    source,
+                })?;
+                let joined = if target.is_absolute() {
+                    target
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(target)
+                };
+                resolve_with_symlinks(&joined, depth + 1)
+            }
+            Err(source) => Err(WorkspaceError::Io { path: cur, source }),
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(cur),
+        Err(source) => Err(WorkspaceError::Io { path: cur, source }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentEnv, LockPolicyFlags, WorkspacePaths, encode_hex, write_json_atomic};
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn agent_env_non_agent_preserves_requested_locks_and_atomic_write_works() {
+        let non_agent = AgentEnv::new(false);
+        assert!(!non_agent.is_agent());
+        let flags = non_agent.effective_locks(LockPolicyFlags {
+            lock_tests: false,
+            lock_config: true,
+        });
+        assert!(!flags.lock_tests);
+        assert!(flags.lock_config);
+        assert_eq!(encode_hex(&[0x0f, 0xa0]), "0fa0");
+
+        let tmp = TempDir::new().unwrap();
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        write_json_atomic(&paths.ast_cache, &json!({ "ok": true })).unwrap();
+        let saved = std::fs::read_to_string(&paths.ast_cache).unwrap();
+        assert!(saved.contains("\"ok\": true"));
+    }
+}

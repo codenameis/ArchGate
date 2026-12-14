@@ -1,0 +1,37 @@
+allow_prelude_glob = true
+receipt_extra_globs = ["templates/**"]
+
+[[zones]]
+name = "L0_core"
+profile = "application"
+modules = ["policy", "workspace"]
+allow_depends_on = []
+allow_intra_zone = true
+
+[[zones]]
+name = "L1_syntax_vcs"
+profile = "application"
+modules = ["vcs", "graph"]
+allow_depends_on = ["L0_core"]
+allow_intra_zone = false
+
+[[zones]]
+name = "L2_engines"
+profile = "application"
+modules = ["guard", "boundary", "compressor", "scip", "git_history", "scaffold"]
+allow_depends_on = ["L0_core", "L1_syntax_vcs"]
+allow_intra_zone = false
+
+[[zones]]
+name = "L3a_analysis"
+profile = "application"
+modules = ["cohesion", "audit"]
+allow_depends_on = ["L0_core", "L1_syntax_vcs", "L2_engines"]
+allow_intra_zone = true
+
+[[zones]]
+name = "L3b_shell"
+profile = "app_shell"
+modules = ["cli", "main"]
+allow_depends_on = ["L0_core", "L1_syntax_vcs", "L2_engines", "L3a_analysis"]
+allow_intra_zone = true

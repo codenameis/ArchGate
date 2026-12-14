@@ -1,0 +1,264 @@
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::audit;
+use crate::boundary::{self, BoundaryOptions};
+use crate::compressor::{self, FastOptions};
+use crate::scaffold::{self, ScaffoldMode};
+use crate::workspace::{AgentEnv, PrivilegedAction, WorkspacePaths};
+
+use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
+use super::args::{BoundaryArgs, Command, InitArgs};
+
+pub(super) struct CommandOutput {
+    exit_code: u8,
+    stdout: String,
+    stderr: String,
+}
+
+impl CommandOutput {
+    pub(super) const fn exit_code(&self) -> u8 {
+        self.exit_code
+    }
+
+    pub(super) fn stdout(&self) -> &str {
+        &self.stdout
+    }
+
+    pub(super) fn stderr(&self) -> &str {
+        &self.stderr
+    }
+}
+
+#[derive(Serialize)]
+struct InitSummary {
+    created: Vec<String>,
+    updated: Vec<String>,
+    skipped: Vec<String>,
+}
+
+pub(super) fn run_subcommand(
+    root: &Path,
+    config: Option<PathBuf>,
+    offline: bool,
+    command: &Command,
+) -> CommandOutput {
+    let mut paths = match WorkspacePaths::new(root, config) {
+        Ok(p) => p,
+        Err(err) => {
+            return err_output(&format!(
+                "error: invalid workspace root {}: {err}",
+                root.display()
+            ));
+        }
+    };
+
+    if let Some(cfg) = &paths.explicit_config
+        && !cfg.is_file()
+    {
+        return err_output(&format!(
+            "error: explicit boundaries config file not found: {}",
+            cfg.display()
+        ));
+    }
+
+    let agent_env = AgentEnv::from_process_env();
+    match command {
+        Command::Init(args) => run_init(&paths, args, agent_env),
+        Command::Boundary(args) => run_boundary_cmd(&mut paths, args, agent_env, offline),
+        Command::Fast(args) => run_fast_cmd(&paths, args, agent_env, offline),
+        Command::Verify(args) => run_verify_cmd(&paths, args, agent_env, offline),
+        Command::Mutants(args) => {
+            match compressor::run_mutants_check(&paths, &args.to_mutants_options(offline)) {
+                Ok(res) => CommandOutput {
+                    exit_code: res.exit_code,
+                    stdout: res.output,
+                    stderr: String::new(),
+                },
+                Err(err) => err_output(&format!("error: {err}")),
+            }
+        }
+        Command::Audit(args) => run_audit_cmd(&paths, args, agent_env, offline),
+        Command::Deny(args) => run_deny_cmd(&paths, args, offline),
+        Command::Hook(_) => err_output("error: hook command routed through wrong dispatcher"),
+    }
+}
+
+fn run_init(paths: &WorkspacePaths, args: &InitArgs, agent_env: AgentEnv) -> CommandOutput {
+    let opts = args.to_scaffold_options(agent_env);
+    let res = match scaffold::run_init(paths, &opts) {
+        Ok(r) => r,
+        Err(err) => return err_output(&format!("error: {err}")),
+    };
+
+    if opts.mode == ScaffoldMode::Check {
+        let stdout = if res.drifted.is_empty() {
+            "OK\n".to_owned()
+        } else {
+            let mut lines = String::new();
+            for drifted in &res.drifted {
+                lines.push_str("DRIFT ");
+                lines.push_str(drifted);
+                lines.push('\n');
+            }
+            lines
+        };
+        return CommandOutput {
+            exit_code: res.exit_code,
+            stdout,
+            stderr: String::new(),
+        };
+    }
+
+    let summary = InitSummary {
+        created: res.created,
+        updated: res.updated,
+        skipped: res.skipped,
+    };
+    match serde_json::to_string(&summary) {
+        Ok(mut line) => {
+            line.push('\n');
+            CommandOutput {
+                exit_code: res.exit_code,
+                stdout: line,
+                stderr: String::new(),
+            }
+        }
+        Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn run_boundary_cmd(
+    paths: &mut WorkspacePaths,
+    args: &BoundaryArgs,
+    agent_env: AgentEnv,
+    offline: bool,
+) -> CommandOutput {
+    if let Some(scope_path) = args.scope_path() {
+        paths.scope_contract = if scope_path.is_relative() {
+            paths.root.join(scope_path)
+        } else {
+            scope_path.clone()
+        };
+    }
+    let opts = args.to_boundary_options(agent_env, offline);
+    match boundary::run_boundary(paths, &opts) {
+        Ok(res) => CommandOutput {
+            exit_code: res.exit_code,
+            stdout: res.output,
+            stderr: String::new(),
+        },
+        Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn run_fast_cmd(
+    paths: &WorkspacePaths,
+    args: &FastArgs,
+    agent_env: AgentEnv,
+    offline: bool,
+) -> CommandOutput {
+    run_fast_pipeline(
+        paths,
+        &args.to_boundary_options(agent_env, offline),
+        &args.to_fast_options(offline),
+    )
+}
+
+fn run_verify_cmd(
+    paths: &WorkspacePaths,
+    args: &VerifyArgs,
+    agent_env: AgentEnv,
+    offline: bool,
+) -> CommandOutput {
+    let fast_out = run_fast_pipeline(
+        paths,
+        &args.to_boundary_options(agent_env, offline),
+        &args.to_fast_options(offline),
+    );
+    if fast_out.exit_code != 0 {
+        return fast_out;
+    }
+    match compressor::run_verify_checks(paths, &args.to_verify_options(offline)) {
+        Ok(res) => CommandOutput {
+            exit_code: res.exit_code,
+            stdout: res.output,
+            stderr: String::new(),
+        },
+        Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn run_fast_pipeline(
+    paths: &WorkspacePaths,
+    boundary_opts: &BoundaryOptions,
+    fast_opts: &FastOptions,
+) -> CommandOutput {
+    let b_res = match boundary::run_boundary(paths, boundary_opts) {
+        Ok(res) => res,
+        Err(err) => return err_output(&format!("error: {err}")),
+    };
+    if b_res.exit_code != 0 {
+        return CommandOutput {
+            exit_code: b_res.exit_code,
+            stdout: b_res.output,
+            stderr: String::new(),
+        };
+    }
+
+    match compressor::run_fast_checks(paths, fast_opts) {
+        Ok(res) => CommandOutput {
+            exit_code: res.exit_code,
+            stdout: res.output,
+            stderr: String::new(),
+        },
+        Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn run_audit_cmd(
+    paths: &WorkspacePaths,
+    args: &AuditArgs,
+    agent_env: AgentEnv,
+    offline: bool,
+) -> CommandOutput {
+    if args.unlock_requested()
+        && let Err(err) = agent_env.check_privileged_action(PrivilegedAction::UnlockConfig)
+    {
+        return err_output(&format!("error: {err}"));
+    }
+
+    let opts = args.to_audit_options(agent_env, offline);
+    match audit::run_audit(paths, &opts) {
+        Ok(res) => CommandOutput {
+            exit_code: res.exit_code,
+            stdout: res.output,
+            stderr: String::new(),
+        },
+        Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn run_deny_cmd(paths: &WorkspacePaths, args: &DenyArgs, offline: bool) -> CommandOutput {
+    match compressor::run_deny_check(paths, &args.to_deny_options(offline)) {
+        Ok(res) => CommandOutput {
+            exit_code: res.exit_code,
+            stdout: res.output,
+            stderr: String::new(),
+        },
+        Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn err_output(msg: &str) -> CommandOutput {
+    let mut stderr = msg.to_owned();
+    if !stderr.ends_with('\n') {
+        stderr.push('\n');
+    }
+    CommandOutput {
+        exit_code: 1,
+        stdout: String::new(),
+        stderr,
+    }
+}

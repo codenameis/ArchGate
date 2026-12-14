@@ -1,0 +1,5 @@
+test_tool = "nextest"
+timeout_multiplier = 3.0
+minimum_test_timeout = 20
+exclude_globs = ["benches/**", "examples/**"]
+exclude_re = ["impl (Debug|Display) for"]

@@ -1,0 +1,377 @@
+use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use syn::punctuated::Punctuated;
+use syn::visit_mut::{self, VisitMut};
+use syn::{Attribute, Expr, File, ForeignItem, ImplItem, Item, Meta, Pat, Stmt, TraitItem, Type};
+
+struct NormalizeVisitor;
+
+pub fn normalize_file(file: &mut File) {
+    NormalizeVisitor.visit_file_mut(file);
+}
+
+#[must_use]
+pub fn normalize_expr(expr: &Expr) -> Expr {
+    let mut cloned = expr.clone();
+    NormalizeVisitor.visit_expr_mut(&mut cloned);
+    cloned
+}
+
+#[must_use]
+pub fn attrs_have_cfg_test(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") && cfg_meta_has_test(&attr.meta, false))
+}
+
+#[must_use]
+pub fn attrs_mention_cfg_test_anywhere(attrs: &[Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|attr| attr.path().is_ident("cfg") && cfg_meta_has_test(&attr.meta, true))
+}
+
+#[must_use]
+pub(super) fn attrs_have_cfg_not_test(attrs: &[Attribute]) -> bool {
+    attrs_mention_cfg_test_anywhere(attrs) && !attrs_have_cfg_test(attrs)
+}
+
+#[must_use]
+pub(super) fn token_stream_mentions_test(ts: &TokenStream) -> bool {
+    cfg_tokens_has_test(ts, true)
+}
+
+#[must_use]
+pub fn is_test_fn_attr(attr: &Attribute) -> bool {
+    attr.path().segments.last().is_some_and(|seg| {
+        matches!(
+            seg.ident.to_string().as_str(),
+            "test" | "test_case" | "rstest"
+        )
+    })
+}
+
+#[must_use]
+pub fn has_ignore_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "ignore")
+    })
+}
+
+pub(super) fn attr_path_string(path: &syn::Path) -> String {
+    path.segments
+        .iter()
+        .map(|seg| seg.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::")
+}
+
+fn cfg_meta_has_test(meta: &Meta, include_not: bool) -> bool {
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    let mut found = false;
+    if list
+        .parse_nested_meta(|nested| {
+            if nested.path.is_ident("test") {
+                found = true;
+                return Ok(());
+            }
+            if (nested.path.is_ident("all") || nested.path.is_ident("any"))
+                && nested.input.peek(syn::token::Paren)
+            {
+                let inner;
+                let _ = syn::parenthesized!(inner in nested.input);
+                let ts: TokenStream = inner.parse()?;
+                if cfg_tokens_has_test(&ts, include_not) {
+                    found = true;
+                }
+            } else if include_not
+                && nested.path.is_ident("not")
+                && nested.input.peek(syn::token::Paren)
+            {
+                let inner;
+                let _ = syn::parenthesized!(inner in nested.input);
+                let ts: TokenStream = inner.parse()?;
+                if cfg_tokens_has_test(&ts, true) {
+                    found = true;
+                }
+            } else if nested.input.peek(syn::token::Paren) {
+                let inner;
+                let _ = syn::parenthesized!(inner in nested.input);
+                drop(inner.parse::<TokenStream>()?);
+            } else if nested.input.peek(syn::Token![=]) {
+                drop(nested.value()?.parse::<Expr>()?);
+            }
+            Ok(())
+        })
+        .is_err()
+    {
+        return false;
+    }
+    found
+}
+
+fn cfg_tokens_has_test(ts: &TokenStream, include_not: bool) -> bool {
+    let mut group = Group::new(Delimiter::Parenthesis, ts.clone());
+    group.set_span(proc_macro2::Span::call_site());
+    let ident = proc_macro2::Ident::new("cfg", proc_macro2::Span::call_site());
+    let wrapped: TokenStream = [TokenTree::Ident(ident), TokenTree::Group(group)]
+        .into_iter()
+        .collect();
+    syn::parse2::<syn::MetaList>(wrapped)
+        .is_ok_and(|ml| cfg_meta_has_test(&Meta::List(ml), include_not))
+}
+
+fn strip_doc_attrs(attrs: &mut Vec<Attribute>) {
+    attrs.retain(|attr| !attr.path().is_ident("doc"));
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParenContext {
+    TopOrBlock,
+    ParenPlain,
+    ParenCall,
+}
+
+fn pop_trailing<T, P>(punct: &mut Punctuated<T, P>) {
+    if punct.trailing_punct() {
+        drop(punct.pop_punct());
+    }
+}
+
+fn normalize_token_stream(ts: TokenStream, ctx: ParenContext) -> TokenStream {
+    let raw: Vec<TokenTree> = ts.into_iter().collect();
+    let mut out: Vec<TokenTree> = Vec::with_capacity(raw.len());
+    let mut prev_was_call = false;
+
+    for tt in raw {
+        let next_is_call = match &tt {
+            TokenTree::Ident(_) => true,
+            TokenTree::Punct(p) => p.as_char() == '!',
+            _ => false,
+        };
+        let transformed = match tt {
+            TokenTree::Group(group) => {
+                let delim = group.delimiter();
+                let child_ctx = if delim == Delimiter::Parenthesis {
+                    if prev_was_call {
+                        ParenContext::ParenCall
+                    } else {
+                        ParenContext::ParenPlain
+                    }
+                } else {
+                    ParenContext::TopOrBlock
+                };
+                let inner = normalize_token_stream(group.stream(), child_ctx);
+                let mut new_group = Group::new(delim, inner);
+                new_group.set_span(group.span());
+                TokenTree::Group(new_group)
+            }
+            other => other,
+        };
+        out.push(transformed);
+        prev_was_call = next_is_call;
+    }
+
+    let ends_with_comma = matches!(out.last(), Some(TokenTree::Punct(p)) if p.as_char() == ',');
+    if ends_with_comma {
+        let comma_count = out
+            .iter()
+            .filter(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == ','))
+            .count();
+        let preserve_one_tuple = ctx == ParenContext::ParenPlain && comma_count == 1;
+        if !preserve_one_tuple {
+            drop(out.pop());
+        }
+    }
+    out.into_iter().collect()
+}
+
+impl VisitMut for NormalizeVisitor {
+    fn visit_file_mut(&mut self, file: &mut File) {
+        strip_doc_attrs(&mut file.attrs);
+        visit_mut::visit_file_mut(self, file);
+    }
+
+    fn visit_item_mut(&mut self, item: &mut Item) {
+        if let Some(attrs) = item_attrs_mut(item) {
+            strip_doc_attrs(attrs);
+        }
+        match item {
+            Item::Struct(s) => match &mut s.fields {
+                syn::Fields::Named(f) => pop_trailing(&mut f.named),
+                syn::Fields::Unnamed(f) => pop_trailing(&mut f.unnamed),
+                syn::Fields::Unit => {}
+            },
+            Item::Enum(e) => pop_trailing(&mut e.variants),
+            _ => {}
+        }
+        visit_mut::visit_item_mut(self, item);
+    }
+
+    fn visit_impl_item_mut(&mut self, item: &mut ImplItem) {
+        if let Some(attrs) = impl_item_attrs_mut(item) {
+            strip_doc_attrs(attrs);
+        }
+        visit_mut::visit_impl_item_mut(self, item);
+    }
+
+    fn visit_trait_item_mut(&mut self, item: &mut TraitItem) {
+        if let Some(attrs) = trait_item_attrs_mut(item) {
+            strip_doc_attrs(attrs);
+        }
+        visit_mut::visit_trait_item_mut(self, item);
+    }
+
+    fn visit_foreign_item_mut(&mut self, item: &mut ForeignItem) {
+        if let Some(attrs) = foreign_item_attrs_mut(item) {
+            strip_doc_attrs(attrs);
+        }
+        visit_mut::visit_foreign_item_mut(self, item);
+    }
+
+    fn visit_field_mut(&mut self, field: &mut syn::Field) {
+        strip_doc_attrs(&mut field.attrs);
+        visit_mut::visit_field_mut(self, field);
+    }
+
+    fn visit_variant_mut(&mut self, variant: &mut syn::Variant) {
+        strip_doc_attrs(&mut variant.attrs);
+        match &mut variant.fields {
+            syn::Fields::Named(f) => pop_trailing(&mut f.named),
+            syn::Fields::Unnamed(f) => pop_trailing(&mut f.unnamed),
+            syn::Fields::Unit => {}
+        }
+        visit_mut::visit_variant_mut(self, variant);
+    }
+
+    fn visit_arm_mut(&mut self, arm: &mut syn::Arm) {
+        strip_doc_attrs(&mut arm.attrs);
+        visit_mut::visit_arm_mut(self, arm);
+    }
+
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if let Stmt::Local(local) = stmt {
+            strip_doc_attrs(&mut local.attrs);
+        }
+        visit_mut::visit_stmt_mut(self, stmt);
+    }
+
+    fn visit_signature_mut(&mut self, sig: &mut syn::Signature) {
+        pop_trailing(&mut sig.inputs);
+        visit_mut::visit_signature_mut(self, sig);
+    }
+
+    fn visit_generics_mut(&mut self, generics: &mut syn::Generics) {
+        pop_trailing(&mut generics.params);
+        visit_mut::visit_generics_mut(self, generics);
+    }
+
+    fn visit_angle_bracketed_generic_arguments_mut(
+        &mut self,
+        args: &mut syn::AngleBracketedGenericArguments,
+    ) {
+        pop_trailing(&mut args.args);
+        visit_mut::visit_angle_bracketed_generic_arguments_mut(self, args);
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        match expr {
+            Expr::Call(e) => pop_trailing(&mut e.args),
+            Expr::MethodCall(e) => pop_trailing(&mut e.args),
+            Expr::Array(e) => pop_trailing(&mut e.elems),
+            Expr::Struct(e) => pop_trailing(&mut e.fields),
+            Expr::Closure(e) => pop_trailing(&mut e.inputs),
+            Expr::Tuple(e) if e.elems.len() != 1 => pop_trailing(&mut e.elems),
+            _ => {}
+        }
+        visit_mut::visit_expr_mut(self, expr);
+    }
+
+    fn visit_type_mut(&mut self, ty: &mut Type) {
+        if let Type::Tuple(t) = ty
+            && t.elems.len() != 1
+        {
+            pop_trailing(&mut t.elems);
+        }
+        visit_mut::visit_type_mut(self, ty);
+    }
+
+    fn visit_pat_mut(&mut self, pat: &mut Pat) {
+        match pat {
+            Pat::Tuple(p) if p.elems.len() != 1 => pop_trailing(&mut p.elems),
+            Pat::TupleStruct(p) => pop_trailing(&mut p.elems),
+            Pat::Slice(p) => pop_trailing(&mut p.elems),
+            Pat::Struct(p) => pop_trailing(&mut p.fields),
+            _ => {}
+        }
+        visit_mut::visit_pat_mut(self, pat);
+    }
+
+    fn visit_use_tree_mut(&mut self, tree: &mut syn::UseTree) {
+        if let syn::UseTree::Group(g) = tree {
+            pop_trailing(&mut g.items);
+        }
+        visit_mut::visit_use_tree_mut(self, tree);
+    }
+
+    fn visit_macro_mut(&mut self, mac: &mut syn::Macro) {
+        let tokens = std::mem::take(&mut mac.tokens);
+        mac.tokens = normalize_token_stream(tokens, ParenContext::TopOrBlock);
+        visit_mut::visit_macro_mut(self, mac);
+    }
+}
+
+fn item_attrs_mut(item: &mut Item) -> Option<&mut Vec<Attribute>> {
+    match item {
+        Item::Const(i) => Some(&mut i.attrs),
+        Item::Enum(i) => Some(&mut i.attrs),
+        Item::ExternCrate(i) => Some(&mut i.attrs),
+        Item::Fn(i) => Some(&mut i.attrs),
+        Item::ForeignMod(i) => Some(&mut i.attrs),
+        Item::Impl(i) => Some(&mut i.attrs),
+        Item::Macro(i) => Some(&mut i.attrs),
+        Item::Mod(i) => Some(&mut i.attrs),
+        Item::Static(i) => Some(&mut i.attrs),
+        Item::Struct(i) => Some(&mut i.attrs),
+        Item::Trait(i) => Some(&mut i.attrs),
+        Item::TraitAlias(i) => Some(&mut i.attrs),
+        Item::Type(i) => Some(&mut i.attrs),
+        Item::Union(i) => Some(&mut i.attrs),
+        Item::Use(i) => Some(&mut i.attrs),
+        _ => None,
+    }
+}
+
+fn impl_item_attrs_mut(item: &mut ImplItem) -> Option<&mut Vec<Attribute>> {
+    match item {
+        ImplItem::Const(i) => Some(&mut i.attrs),
+        ImplItem::Fn(i) => Some(&mut i.attrs),
+        ImplItem::Macro(i) => Some(&mut i.attrs),
+        ImplItem::Type(i) => Some(&mut i.attrs),
+        _ => None,
+    }
+}
+
+fn trait_item_attrs_mut(item: &mut TraitItem) -> Option<&mut Vec<Attribute>> {
+    match item {
+        TraitItem::Const(i) => Some(&mut i.attrs),
+        TraitItem::Fn(i) => Some(&mut i.attrs),
+        TraitItem::Macro(i) => Some(&mut i.attrs),
+        TraitItem::Type(i) => Some(&mut i.attrs),
+        _ => None,
+    }
+}
+
+fn foreign_item_attrs_mut(item: &mut ForeignItem) -> Option<&mut Vec<Attribute>> {
+    match item {
+        ForeignItem::Fn(i) => Some(&mut i.attrs),
+        ForeignItem::Static(i) => Some(&mut i.attrs),
+        ForeignItem::Type(i) => Some(&mut i.attrs),
+        ForeignItem::Macro(i) => Some(&mut i.attrs),
+        _ => None,
+    }
+}

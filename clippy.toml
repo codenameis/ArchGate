@@ -1,0 +1,18 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = false
+
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 80
+too-many-arguments-threshold = 6
+max-fn-params-bools = 1
+max-struct-bools = 2
+
+disallowed-methods = [
+    { path = "std::process::exit", reason = "Return Result or ExitCode instead of calling std::process::exit." },
+    { path = "std::env::set_var", reason = "Process-global env mutation is forbidden; inject AgentEnv instead." },
+    { path = "std::env::remove_var", reason = "Process-global env mutation is forbidden; inject AgentEnv instead." },
+    { path = "std::thread::sleep", reason = "Avoid arbitrary sleeps; synchronize deterministically." },
+]

@@ -1,0 +1,337 @@
+use std::path::Path;
+
+use tempfile::TempDir;
+
+use archgate::audit::{
+    AuditBaselineMode, AuditError, AuditFormat, AuditOptions, AuditScopeMode, run_audit,
+};
+use archgate::scip::ScipMode;
+use archgate::vcs::GitMode;
+use archgate::workspace::{AgentEnv, WorkspaceError, WorkspacePaths};
+
+use crate::fixtures::{make_temp_crate, run_git, write_file};
+
+#[test]
+fn audit_helper_shattering_and_allow_debt_with_blame_age() {
+    let shatter_src = "fn step1(x: i32) -> i32 { x + 1 }\nfn step2(x: i32) -> i32 { x * 2 }\nfn step3(x: i32) -> i32 { x - 3 }\nfn five_args(a: i32, b: i32, c: i32, d: i32, e: i32) -> i32 { a + b + c + d + e }\nfn reused(x: i32) -> i32 { x + 7 }\nfn good_split(a: i32, b: i32, c: i32) -> i32 { a + b + c }\nfn rec(n: i32) -> i32 { if n <= 0 { 0 } else { rec(n - 1) } }\npub fn entry(v: i32) -> i32 {\n    let x = step1(v);\n    let y = step2(x);\n    let z = step3(y) + five_args(v, 1, 2, 3, 4);\n    reused(z) + reused(v)\n}\npub fn clean_caller(v: i32) -> i32 {\n    good_split(v, 1, 2) + rec(3)\n}\n";
+    let debt_src = "#[allow(dead_code)]\nfn unused_legacy() {}\n#[expect(clippy::cast_precision_loss, reason = \"bounded\")]\npub fn valid_cast(n: u64) -> f64 { n as f64 }\n";
+    let repo = make_temp_crate(
+        "hygiene_demo",
+        &[
+            ("src/lib.rs", "pub mod shatter;\npub mod debt;\n"),
+            ("src/shatter.rs", shatter_src),
+            ("src/debt.rs", debt_src),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::On,
+            now_unix_secs: Some(2_000_000_000),
+            max_hygiene: 20,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(res.exit_code, 1);
+    let shattered: Vec<&str> = res
+        .report
+        .hygiene
+        .iter()
+        .filter(|h| h.kind == "helper_shattering")
+        .map(|h| h.symbol.as_str())
+        .collect();
+    for expected in ["step1", "step2", "step3", "five_args"] {
+        assert!(
+            shattered.contains(&expected),
+            "missing {expected} in {shattered:?}"
+        );
+    }
+    assert!(!shattered.contains(&"reused"));
+    assert!(!shattered.contains(&"good_split"));
+    assert!(!shattered.contains(&"rec"));
+
+    let debts: Vec<_> = res
+        .report
+        .hygiene
+        .iter()
+        .filter(|h| h.kind == "allow_debt")
+        .collect();
+    assert_eq!(debts.len(), 1);
+    assert_eq!(debts[0].file, "src/debt.rs");
+    assert_eq!(debts[0].line, 1);
+    assert!(debts[0].age_days.is_some());
+}
+
+#[test]
+fn audit_shotgun_hidden_with_hot_fns_and_sibling_exclusion() {
+    let repo = make_temp_crate(
+        "shotgun_demo",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod guard;\n"),
+            ("src/a.rs", "pub fn hot_a() -> i32 {\n    1\n}\n"),
+            ("src/b.rs", "pub fn hot_b() -> i32 {\n    1\n}\n"),
+            ("src/guard.rs", "pub mod shell;\npub fn g() -> i32 { 1 }\n"),
+            ("src/guard/shell.rs", "pub fn sh() -> i32 { 1 }\n"),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "c1"]);
+
+    for n in 2..=4 {
+        write_file(
+            repo.path(),
+            "src/a.rs",
+            &format!("pub fn hot_a() -> i32 {{\n    {n}\n}}\n"),
+        );
+        write_file(
+            repo.path(),
+            "src/b.rs",
+            &format!("pub fn hot_b() -> i32 {{\n    {n}\n}}\n"),
+        );
+        run_git(repo.path(), &["add", "src/a.rs", "src/b.rs"]);
+        run_git(repo.path(), &["commit", "-m", &format!("ab{n}")]);
+    }
+    for n in 2..=4 {
+        write_file(
+            repo.path(),
+            "src/guard.rs",
+            &format!("pub mod shell;\npub fn g() -> i32 {{ {n} }}\n"),
+        );
+        write_file(
+            repo.path(),
+            "src/guard/shell.rs",
+            &format!("pub fn sh() -> i32 {{ {n} }}\n"),
+        );
+        run_git(repo.path(), &["add", "src/guard.rs", "src/guard/shell.rs"]);
+        run_git(repo.path(), &["commit", "-m", &format!("sib{n}")]);
+    }
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::On,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 1);
+    let hidden = res
+        .report
+        .shotgun
+        .iter()
+        .find(|s| s.rule_id == "SHOTGUN-HIDDEN")
+        .unwrap();
+    assert_eq!(hidden.files, vec!["src/a.rs", "src/b.rs"]);
+    assert_eq!(hidden.co_change_count, 4);
+    assert!(
+        hidden
+            .hot_fns
+            .iter()
+            .any(|h| h.function == "hot_a" && h.commit_count == 4)
+    );
+    assert!(
+        hidden
+            .hot_fns
+            .iter()
+            .any(|h| h.function == "hot_b" && h.commit_count == 4)
+    );
+    assert!(
+        !res.report
+            .shotgun
+            .iter()
+            .any(|s| s.files.contains(&"src/guard.rs".to_owned()))
+    );
+}
+
+#[test]
+fn audit_touched_only_isolation_and_zero_change_exit() {
+    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
+    let repo = make_temp_crate(
+        "touched_demo",
+        &[
+            ("src/lib.rs", "pub mod legacy;\npub mod clean;\n"),
+            ("src/legacy.rs", legacy_src),
+            ("src/clean.rs", "pub fn ok() -> i32 { 1 }\n"),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let zero_res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::TouchedOnly,
+            scip_mode: ScipMode::Auto,
+            git_mode: GitMode::On,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(zero_res.exit_code, 0);
+    assert_eq!(
+        zero_res.output,
+        "{\"status\":\"ok\",\"touched\":0,\"scip\":\"skipped_no_changes\",\"skipped\":[],\"cohesion\":[],\"shotgun\":[],\"hygiene\":[]}\n"
+    );
+
+    write_file(repo.path(), "src/clean.rs", "pub fn ok() -> i32 { 2 }\n");
+    let touched_clean = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::TouchedOnly,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::On,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(touched_clean.exit_code, 0);
+    assert_eq!(touched_clean.report.cohesion, Vec::new());
+}
+
+#[test]
+fn audit_baseline_write_guards_and_diff_ratchet() {
+    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
+    let repo = make_temp_crate(
+        "ratchet_demo",
+        &[
+            ("src/lib.rs", "pub mod legacy;\npub mod clean;\n"),
+            ("src/legacy.rs", legacy_src),
+            ("src/clean.rs", "pub fn ok() -> i32 { 1 }\n"),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let agent_deny = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            baseline_mode: AuditBaselineMode::Write,
+            unlock_config: true,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        agent_deny,
+        AuditError::Workspace(WorkspaceError::AgentForbiddenFlag(_))
+    ));
+
+    let missing_unlock = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            baseline_mode: AuditBaselineMode::Write,
+            unlock_config: false,
+            agent_env: AgentEnv::new(false),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(missing_unlock, AuditError::UnlockConfigRequired));
+
+    let diff_opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::On,
+        baseline_mode: AuditBaselineMode::Diff,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    run_audit(
+        &paths,
+        &AuditOptions {
+            baseline_mode: AuditBaselineMode::Write,
+            unlock_config: true,
+            agent_env: AgentEnv::new(false),
+            ..diff_opts.clone()
+        },
+    )
+    .unwrap();
+    assert!(paths.root.join(".archgate/baseline.json").is_file());
+
+    let diff_ok = run_audit(&paths, &diff_opts).unwrap();
+    assert_eq!(diff_ok.exit_code, 0);
+    assert_eq!(diff_ok.report.ratchet.as_ref().unwrap().new_count, 0);
+
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "pub mod legacy;\npub mod clean;\npub mod new_bad;\n",
+    );
+    write_file(repo.path(), "src/new_bad.rs", legacy_src);
+    let diff_new = run_audit(&paths, &diff_opts).unwrap();
+    assert_eq!(diff_new.exit_code, 1);
+    assert_eq!(diff_new.report.cohesion[0].primary_file(), "src/new_bad.rs");
+
+    write_file(repo.path(), "src/legacy.rs", "pub fn fixed() {}\n");
+    let resolved = run_audit(&paths, &diff_opts).unwrap();
+    assert_eq!(resolved.report.ratchet.as_ref().unwrap().resolved_count, 1);
+}
+
+#[test]
+fn archgate_self_audit_full_repo_is_clean() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = TempDir::new().unwrap();
+    for file in ["Cargo.toml", "Cargo.lock", "boundaries.toml"] {
+        let src = manifest_dir.join(file);
+        if src.is_file() {
+            std::fs::copy(src, tmp.path().join(file)).unwrap();
+        }
+    }
+    for folder in ["src", "tests"] {
+        for entry in walkdir::WalkDir::new(manifest_dir.join(folder)) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let rel = entry.path().strip_prefix(manifest_dir).unwrap();
+                let dest = tmp.path().join(rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Auto,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(res.output.lines().count(), 1);
+    let parsed: serde_json::Value = serde_json::from_str(res.output.trim()).unwrap();
+    assert_eq!(parsed["status"], "ok", "self-audit failed: {}", res.output);
+    assert_eq!(parsed["cohesion"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["shotgun"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["hygiene"].as_array().unwrap().len(), 0);
+    assert_eq!(res.exit_code, 0);
+}

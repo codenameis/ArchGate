@@ -1,0 +1,9 @@
+allow_prelude_glob = true
+receipt_extra_globs = ["templates/**"]
+
+[[zones]]
+name = "core"
+profile = "application"
+modules = ["core"]
+allow_depends_on = []
+allow_intra_zone = true

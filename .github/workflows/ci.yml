@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux linker dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, rust-analyzer
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install companion harness tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest,cargo-deny,ast-grep
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit & integration tests (nextest)
+        run: cargo nextest run --workspace --profile ci
+
+      - name: Run doc tests
+        run: cargo test --doc --workspace
+
+      - name: Run ast-grep Ironclad rules
+        run: ast-grep scan
+
+      - name: Run cargo-deny supply-chain check
+        run: cargo deny check
+
+      - name: Validate install.sh syntax
+        if: runner.os == 'Linux'
+        run: sh -n scripts/install.sh
+
+      - name: Validate install.ps1 syntax
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD/scripts/install.ps1", [ref]$null, [ref]$errs)
+          if ($errs -and $errs.Count -gt 0) {
+            $errs | Format-List
+            exit 1
+          }
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Self-dogfood boundary & audit (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          ./target/release/archgate --root . boundary --full
+          ./target/release/archgate --root . audit --full-repo --scip auto --format agent
+
+      - name: Self-dogfood boundary & audit (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\target\release\archgate.exe --root . boundary --full
+          .\target\release\archgate.exe --root . audit --full-repo --scip auto --format agent

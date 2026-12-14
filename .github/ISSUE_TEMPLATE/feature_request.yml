@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new invariant, hook check, compressor tier, or audit metric
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What failure mode, token overhead, or architectural drift does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Deterministic Design
+      description: How can this be checked deterministically (AST, graph, SCIP, Git history, Cargo JSON) without LLM heuristics?
+    validations:
+      required: true

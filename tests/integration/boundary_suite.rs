@@ -1,0 +1,269 @@
+use std::fmt::Write as _;
+use std::path::Path;
+
+use tempfile::TempDir;
+
+use archgate::boundary::{
+    BoundaryMode, BoundaryOptions, ConfigLockRequest, NetworkMode, ScopeEnforce, SnapshotAction,
+    ToolStrictness, run_boundary,
+};
+use archgate::vcs::GitMode;
+use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+use crate::fixtures::{make_temp_crate, run_git, write_file};
+
+fn full_boundary_opts() -> BoundaryOptions {
+    BoundaryOptions {
+        mode: BoundaryMode::Full,
+        max_issues: 12,
+        scope: ScopeEnforce::Off,
+        lock_tests: true,
+        config_lock: ConfigLockRequest::DefaultLocked,
+        snapshot: SnapshotAction::Keep,
+        strict_tools: ToolStrictness::Lenient,
+        network: NetworkMode::Offline,
+        git_mode: GitMode::Off,
+        agent_env: AgentEnv::new(true),
+    }
+}
+
+#[test]
+fn boundary_truncates_at_max_issues_and_writes_full_last_fail_log() {
+    let mut fields = String::new();
+    for i in 0..20 {
+        writeln!(fields, "    pub f{i}: i32,").unwrap();
+    }
+    let domain_src = format!("pub struct BigEntity {{\n{fields}}}\n");
+    let tmp = make_temp_crate(
+        "truncate_demo",
+        &[
+            ("src/lib.rs", "pub mod domain;\n"),
+            ("src/domain.rs", &domain_src),
+            (
+                "boundaries.toml",
+                "[[zones]]\nname = \"dom\"\nprofile = \"domain_model\"\nmodules = [\"domain\"]\n",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+
+    assert_eq!(res.exit_code, 1);
+    assert_eq!(res.violations.len(), 20);
+    assert!(res.violations.iter().all(|d| d.rule_id == "DDD-001"));
+    assert_eq!(res.output.lines().count(), 1);
+
+    let parsed: serde_json::Value = serde_json::from_str(res.output.trim()).unwrap();
+    assert_eq!(parsed["issues"].as_array().unwrap().len(), 12);
+    assert_eq!(parsed["truncated"], 8);
+    assert_eq!(parsed["raw"], ".archgate/last_fail.log");
+
+    let log_raw = std::fs::read_to_string(&paths.last_fail_log).unwrap();
+    let logged: Vec<serde_json::Value> = serde_json::from_str(&log_raw).unwrap();
+    assert_eq!(logged.len(), 20);
+}
+
+#[test]
+fn boundary_enforces_component_dag_cycles_hygiene_and_ironclad() {
+    let boundaries = r#"
+allow_prelude_glob = true
+[[zones]]
+name = "L2"
+profile = "application"
+modules = ["guard", "boundary", "parent", "domain"]
+allow_depends_on = []
+allow_intra_zone = false
+[[zones]]
+name = "dom"
+profile = "domain_model"
+modules = ["model"]
+allow_depends_on = []
+allow_intra_zone = true
+"#;
+    let tmp = make_temp_crate(
+        "arch_rules",
+        &[
+            ("boundaries.toml", boundaries),
+            (
+                "src/lib.rs",
+                "pub mod boundary;\npub mod guard;\npub mod model;\npub mod parent;\npub mod utils;\n",
+            ),
+            ("src/boundary.rs", "pub fn api() {}\n"),
+            (
+                "src/guard.rs",
+                "pub mod shell;\npub mod utils;\nuse crate::boundary::api;\nuse rayon::prelude::*;\nuse crate::boundary::*;\npub fn run() { api(); if cfg!(test) {} }\n",
+            ),
+            ("src/guard/shell.rs", "pub fn sh() {}\n"),
+            ("src/guard/utils.rs", "pub fn u() {}\n"),
+            ("src/utils.rs", "pub fn bad() {}\n"),
+            ("src/ghost.rs", "pub fn orphan() {}\n"),
+            (
+                "src/parent.rs",
+                "pub mod child;\n#[path = \"extra.rs\"]\npub mod custom;\npub struct ParentVal;\n",
+            ),
+            (
+                "src/parent/child.rs",
+                "use super::ParentVal;\npub fn c() -> ParentVal { ParentVal }\n",
+            ),
+            ("src/parent/extra.rs", "pub fn e() {}\n"),
+            (
+                "src/model.rs",
+                "#![allow(warnings)]\n#[expect(clippy::unwrap_used, reason = \"x\")]\npub struct User { pub id: u64 }\n",
+            ),
+            ("src/sub/mod.rs", "pub fn legacy() {}\n"),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    assert_eq!(res.exit_code, 1);
+
+    let msgs: Vec<String> = res
+        .violations
+        .iter()
+        .map(|d| format!("{}:{}:{}", d.rule_id, d.file, d.message))
+        .collect();
+    let joined = msgs.join("\n");
+
+    assert!(joined.contains("ARCH-001:src/guard.rs:intra-zone dependency `guard -> boundary`"));
+    assert!(!joined.contains("rayon::prelude::*"));
+    assert!(joined.contains("wildcard glob import `crate::boundary::*`"));
+    assert!(joined.contains("ARCH-002:src/parent/child.rs"));
+    assert!(joined.contains("ARCH-001:src/utils.rs"));
+    assert!(joined.contains("ARCH-001:src/guard/utils.rs"));
+    assert!(joined.contains("ARCH-001:src/sub/mod.rs"));
+    assert!(joined.contains("ARCH-001:src/ghost.rs"));
+    assert!(joined.contains("ARCH-001:src/parent.rs:#[path ="));
+    assert!(joined.contains("SCOPE-002:src/guard.rs"));
+    assert!(joined.contains("DDD-001:src/model.rs"));
+    assert!(joined.contains("ARCH-001:src/model.rs"));
+}
+
+#[test]
+fn boundary_enforces_test_lock_on_git_diff_and_allows_tokio_and_rstest() {
+    let repo = make_temp_crate(
+        "test_lock_boundary",
+        &[(
+            "src/lib.rs",
+            "pub fn f() -> i32 { 1 }\n#[cfg(all(test))]\nmod foo_tests {\n    #[test]\n    fn base() { assert_eq!(super::f(), 1); }\n}\n",
+        )],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let diff_opts = BoundaryOptions {
+        mode: BoundaryMode::Diff,
+        git_mode: GitMode::On,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "pub fn f() -> i32 { 1 }\n#[cfg(all(test))]\nmod foo_tests {\n    #[test]\n    fn base() { assert_eq!(super::f(), 1); }\n    #[tokio::test]\n    async fn t2() { assert_eq!(super::f(), 1); }\n    #[rstest]\n    fn t3() { assert_eq!(super::f(), 1); }\n}\n",
+    );
+    let ok_res = run_boundary(&paths, &diff_opts).unwrap();
+    assert_eq!(ok_res.exit_code, 0, "unexpected: {}", ok_res.output);
+
+    write_file(repo.path(), "src/lib.rs", "pub fn f() -> i32 { 1 }\n");
+    let bad_res = run_boundary(&paths, &diff_opts).unwrap();
+    assert_eq!(bad_res.exit_code, 1);
+    assert!(bad_res.violations.iter().any(|v| v.rule_id == "SCOPE-002"));
+}
+
+#[test]
+fn archgate_self_boundary_full_passes_with_zero_violations() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tmp = TempDir::new().unwrap();
+
+    for file in ["Cargo.toml", "Cargo.lock", "boundaries.toml"] {
+        let src = manifest_dir.join(file);
+        if src.is_file() {
+            std::fs::copy(src, tmp.path().join(file)).unwrap();
+        }
+    }
+    for folder in ["src", "tests"] {
+        for entry in walkdir::WalkDir::new(manifest_dir.join(folder)) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let rel = entry.path().strip_prefix(manifest_dir).unwrap();
+                let dest = tmp.path().join(rel);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    assert_eq!(res.exit_code, 0, "self-boundary failed:\n{}", res.output);
+    assert_eq!(res.output, "OK\n");
+    assert_eq!(res.violations, Vec::new());
+
+    archgate::vcs::save_nogit_snapshot(&paths).unwrap();
+    let res_with_baseline = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    assert_eq!(
+        res_with_baseline.exit_code, 0,
+        "self-boundary with baseline failed:\n{}",
+        res_with_baseline.output
+    );
+    assert_eq!(res_with_baseline.output, "OK\n");
+    assert_eq!(res_with_baseline.violations, Vec::new());
+}
+
+#[test]
+fn boundary_handles_readme_only_head_and_ignores_runtime_audit_log() {
+    let repo = TempDir::new().unwrap();
+    write_file(repo.path(), "README.md", "# Demo\n");
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "README.md"]);
+    run_git(repo.path(), &["commit", "-m", "initial commit"]);
+
+    write_file(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"readme_base\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "#[cfg(test)]\nmod tests {\n    use std::num::NonZeroU8;\n    fn helper() -> u8 { NonZeroU8::MIN.get() }\n    #[test]\n    fn it_works() { assert_eq!(helper(), 1); }\n}\n",
+    );
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        git_mode: GitMode::On,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+    let pre_commit = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(pre_commit.exit_code, 0, "{}", pre_commit.output);
+    assert_eq!(pre_commit.output, "OK\n");
+
+    write_file(
+        repo.path(),
+        "clippy.toml",
+        "too-many-lines-threshold = 80\n",
+    );
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "commit workspace"]);
+
+    write_file(
+        repo.path(),
+        ".agents/.state/audit_log.jsonl",
+        "{\"head_oid\":\"abc\",\"path\":\"src/lib.rs\"}\n",
+    );
+    let with_log = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(with_log.exit_code, 0, "{}", with_log.output);
+    assert_eq!(with_log.output, "OK\n");
+
+    write_file(repo.path(), "clippy.toml", "too-many-lines-threshold = 1\n");
+    let tampered = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(tampered.exit_code, 1);
+    assert!(tampered.violations.iter().any(|d| d.rule_id == "SCOPE-003"));
+}

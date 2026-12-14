@@ -1,0 +1,8 @@
+* @harness-owners
+Cargo.toml @harness-owners
+Cargo.lock @harness-owners
+boundaries.toml @harness-owners
+clippy.toml @harness-owners
+rust-toolchain.toml @harness-owners
+.agents/ @harness-owners
+.ast-grep/ @harness-owners

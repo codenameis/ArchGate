@@ -1,0 +1,30 @@
+name: Bug Report
+description: Report incorrect diagnostics, false positives/negatives, or security jail issues
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting an issue with ArchGate.
+  - type: input
+    id: version
+    attributes:
+      label: ArchGate & Toolchain Versions
+      description: Output of `archgate --version`, `rustc --version`, and OS/arch.
+      placeholder: "archgate 0.1.0 | rustc 1.85+ | Windows 11 x86_64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction Steps / Command
+      description: Exact command, `boundaries.toml` mode (`explicit` vs `zero_config`), and minimal sample crate.
+    validations:
+      required: true
+  - type: textarea
+    id: actual_vs_expected
+    attributes:
+      label: Observed vs. Expected Behavior
+      description: Include the JSON or 1-shot stderr output and `.archgate/last_fail.log` excerpt if relevant.
+    validations:
+      required: true

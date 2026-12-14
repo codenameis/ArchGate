@@ -1,0 +1,208 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use syn::{Item, Visibility};
+
+use crate::cohesion::VisibilityLeakFinding;
+use crate::git_history::{self, GitHistoryError};
+use crate::graph::WorkspaceGraph;
+use crate::policy::FileRole;
+use crate::vcs::GitMode;
+use crate::workspace::WorkspacePaths;
+
+use super::shotgun::is_same_component_pair;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HygieneFinding {
+    pub kind: String,
+    pub file: String,
+    pub line: usize,
+    pub symbol: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_days: Option<u64>,
+    pub message: String,
+}
+
+pub(super) struct HygieneInput<'a> {
+    pub(super) paths: &'a WorkspacePaths,
+    pub(super) graph: &'a WorkspaceGraph,
+    pub(super) visibility_leaks: &'a [VisibilityLeakFinding],
+    pub(super) scope_files: Option<&'a BTreeSet<String>>,
+    pub(super) max_hygiene: usize,
+    pub(super) now_unix_secs: i64,
+    pub(super) git_mode: GitMode,
+}
+
+pub(super) fn analyze_hygiene(
+    input: &HygieneInput<'_>,
+) -> Result<Vec<HygieneFinding>, GitHistoryError> {
+    let mut findings = Vec::new();
+
+    collect_shattering_and_allow_debt(input, &mut findings)?;
+    collect_single_consumer_shared(input, &mut findings);
+
+    for leak in input.visibility_leaks {
+        findings.push(HygieneFinding {
+            kind: "visibility_leak".to_owned(),
+            file: leak.file.clone(),
+            line: leak.line,
+            symbol: leak.symbol.clone(),
+            test_only: Some(leak.test_only),
+            age_days: None,
+            message: format!(
+                "{} symbol `{}` has zero external production consumers",
+                leak.scope, leak.symbol
+            ),
+        });
+    }
+
+    findings.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+    findings.truncate(input.max_hygiene);
+    Ok(findings)
+}
+
+fn collect_shattering_and_allow_debt(
+    input: &HygieneInput<'_>,
+    findings: &mut Vec<HygieneFinding>,
+) -> Result<(), GitHistoryError> {
+    for (rel_path, analyzed) in &input.graph.files {
+        if analyzed.role != FileRole::Prod {
+            continue;
+        }
+        if let Some(scope) = input.scope_files
+            && !scope.contains(rel_path)
+        {
+            continue;
+        }
+
+        for m in &analyzed.summary.helper_shattering {
+            findings.push(HygieneFinding {
+                kind: "helper_shattering".to_owned(),
+                file: rel_path.clone(),
+                line: 1,
+                symbol: m.fn_name.clone(),
+                test_only: None,
+                age_days: None,
+                message: format!(
+                    "single-use helper `{}` ({} lines, {} params) in `{}`",
+                    m.fn_name, m.body_lines, m.param_count, m.parent_fn
+                ),
+            });
+        }
+
+        for v in &analyzed.summary.rule_violations {
+            if v.rule_id != "IRONCLAD-001" && v.rule_id != "IRONCLAD-003" {
+                continue;
+            }
+            let age_days = git_history::blame_line_age_days(
+                input.paths,
+                rel_path,
+                v.line,
+                input.now_unix_secs,
+                input.git_mode,
+            )?
+            .map(|b| b.age_days);
+
+            findings.push(HygieneFinding {
+                kind: "allow_debt".to_owned(),
+                file: rel_path.clone(),
+                line: v.line,
+                symbol: v.rule_id.clone(),
+                test_only: None,
+                age_days,
+                message: v.message.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_single_consumer_shared(input: &HygieneInput<'_>, findings: &mut Vec<HygieneFinding>) {
+    let restricted_mods = collect_restricted_declared_modules(input);
+    if restricted_mods.is_empty() {
+        return;
+    }
+
+    let mut prod_importers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (rel_path, analyzed) in &input.graph.files {
+        if analyzed.role != FileRole::Prod {
+            continue;
+        }
+        for edge in &analyzed.summary.use_edges {
+            if edge.in_test_context || edge.root_segment != "crate" {
+                continue;
+            }
+            if let Some(target_mod) = edge.segments.get(1)
+                && let Some(target_file) = restricted_mods.get(target_mod)
+                && target_file != rel_path
+                && !is_same_component_pair(rel_path, target_file)
+            {
+                prod_importers
+                    .entry(target_file.clone())
+                    .or_default()
+                    .insert(rel_path.clone());
+            }
+        }
+    }
+
+    for (target_file, consumers) in prod_importers {
+        if let Some(scope) = input.scope_files
+            && !scope.contains(&target_file)
+        {
+            continue;
+        }
+        if consumers.len() == 1
+            && let Some(sole) = consumers.into_iter().next()
+        {
+            findings.push(HygieneFinding {
+                kind: "single_consumer_shared".to_owned(),
+                file: target_file.clone(),
+                line: 1,
+                symbol: target_file,
+                test_only: None,
+                age_days: None,
+                message: format!(
+                    "crate-private shared module has only one external consumer `{sole}`"
+                ),
+            });
+        }
+    }
+}
+
+fn collect_restricted_declared_modules(input: &HygieneInput<'_>) -> BTreeMap<String, String> {
+    let mut mods = BTreeMap::new();
+    for (rel_path, analyzed) in &input.graph.files {
+        if analyzed.role != FileRole::Prod
+            || (!rel_path.ends_with("/lib.rs") && rel_path != "src/lib.rs")
+        {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel_path)) else {
+            continue;
+        };
+        let Ok(ast) = syn::parse_file(&src) else {
+            continue;
+        };
+        let prefix = rel_path.strip_suffix("lib.rs").unwrap_or("");
+        for item in &ast.items {
+            if let Item::Mod(m) = item
+                && m.content.is_none()
+                && matches!(m.vis, Visibility::Restricted(_))
+            {
+                let name = m.ident.to_string();
+                let target_rel = format!("{prefix}{name}.rs");
+                if input.graph.files.contains_key(&target_rel) {
+                    mods.insert(name, target_rel);
+                }
+            }
+        }
+    }
+    mods
+}

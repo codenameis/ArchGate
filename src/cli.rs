@@ -1,0 +1,124 @@
+mod analysis_args;
+mod args;
+mod dispatch;
+mod hook_cmd;
+
+use std::ffi::OsString;
+use std::io::{BufWriter, Read, Write};
+use std::process::ExitCode;
+
+use clap::Parser;
+
+use args::{Cli, Command};
+
+pub fn run() -> ExitCode {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    let mut out_buf = BufWriter::new(stdout.lock());
+    let mut err_buf = BufWriter::new(stderr.lock());
+    run_with_io(
+        std::env::args_os(),
+        stdin.lock(),
+        &mut out_buf,
+        &mut err_buf,
+    )
+}
+
+pub fn run_with_io<I, T, R, W1, W2>(args: I, stdin: R, stdout: &mut W1, stderr: &mut W2) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    R: Read,
+    W1: Write,
+    W2: Write,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            let msg = err.to_string();
+            let write_res = if err.use_stderr() {
+                write_all_flushed(stderr, &msg)
+            } else {
+                write_all_flushed(stdout, &msg)
+            };
+            if write_res.is_err() {
+                return ExitCode::from(1);
+            }
+            return ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2));
+        }
+    };
+
+    let (code, out_str, err_str) = match cli.command() {
+        Command::Hook(hook_args) => {
+            let outcome =
+                hook_cmd::run_hook(cli.root(), cli.config(), cli.offline(), hook_args, stdin);
+            (outcome.exit_code, outcome.stdout, outcome.stderr)
+        }
+        other => {
+            let out =
+                dispatch::run_subcommand(cli.root(), cli.config().cloned(), cli.offline(), other);
+            (
+                out.exit_code(),
+                out.stdout().to_owned(),
+                out.stderr().to_owned(),
+            )
+        }
+    };
+
+    if write_all_flushed(stdout, &out_str).is_err() || write_all_flushed(stderr, &err_str).is_err()
+    {
+        return ExitCode::from(1);
+    }
+    ExitCode::from(code)
+}
+
+fn write_all_flushed<W: Write>(writer: &mut W, text: &str) -> std::io::Result<()> {
+    if !text.is_empty() {
+        writer.write_all(text.as_bytes())?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::process::ExitCode;
+
+    use super::run_with_io;
+
+    #[test]
+    fn cli_version_and_missing_explicit_config_behave_as_specified() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_io(
+            ["archgate", "--version"],
+            Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(String::from_utf8(out).unwrap().contains("archgate"));
+        assert_eq!(String::from_utf8(err).unwrap(), "");
+
+        let mut out_cfg = Vec::new();
+        let mut err_cfg = Vec::new();
+        let cfg_code = run_with_io(
+            [
+                "archgate",
+                "--config",
+                "nonexistent_boundaries.toml",
+                "boundary",
+            ],
+            Cursor::new(Vec::<u8>::new()),
+            &mut out_cfg,
+            &mut err_cfg,
+        );
+        assert_eq!(cfg_code, ExitCode::from(1));
+        assert_eq!(String::from_utf8(out_cfg).unwrap(), "");
+        let err_str = String::from_utf8(err_cfg).unwrap();
+        assert_eq!(err_str.lines().count(), 1);
+        assert!(err_str.contains("nonexistent_boundaries.toml"));
+    }
+}

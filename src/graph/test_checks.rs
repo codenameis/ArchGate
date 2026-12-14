@@ -1,0 +1,214 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use syn::spanned::Spanned;
+use syn::{Attribute, Block, Expr, File, ImplItem, Item, Meta, ReturnType, Stmt, Type};
+
+use crate::policy::RuleViolation;
+
+use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
+use super::test_assertions::inspect_block_assertions;
+
+const HELPER_PREFIXES: [&str; 4] = ["assert_", "check_", "verify_", "expect_"];
+
+#[must_use]
+pub fn check_fake_tests(file: &File) -> Vec<RuleViolation> {
+    let mut violations = Vec::new();
+    let empty_inherited = BTreeMap::new();
+    check_module_items(&file.items, &empty_inherited, false, &mut violations);
+    violations
+}
+
+fn check_module_items(
+    items: &[Item],
+    inherited: &BTreeMap<String, bool>,
+    in_test_mod: bool,
+    violations: &mut Vec<RuleViolation>,
+) {
+    let mut local_helpers = if in_test_mod {
+        inherited.clone()
+    } else {
+        BTreeMap::new()
+    };
+    collect_direct_helpers(items, &mut local_helpers);
+    inspect_direct_tests(items, &local_helpers, violations);
+
+    let next_inherited = if in_test_mod {
+        &local_helpers
+    } else {
+        inherited
+    };
+    for item in items {
+        if let Item::Mod(m) = item
+            && let Some((_, inner)) = &m.content
+        {
+            let child_in_test = in_test_mod || attrs_have_cfg_test(&m.attrs);
+            check_module_items(inner, next_inherited, child_in_test, violations);
+        }
+    }
+}
+
+fn collect_direct_helpers(items: &[Item], helpers: &mut BTreeMap<String, bool>) {
+    for item in items {
+        match item {
+            Item::Fn(f) if !f.attrs.iter().any(is_test_fn_attr) => {
+                register_helper(&f.sig, &f.block, helpers);
+            }
+            Item::Impl(imp) => {
+                for ii in &imp.items {
+                    if let ImplItem::Fn(f) = ii
+                        && !f.attrs.iter().any(is_test_fn_attr)
+                    {
+                        register_helper(&f.sig, &f.block, helpers);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_helpers_in_block(block: &Block, helpers: &mut BTreeMap<String, bool>) {
+    for stmt in &block.stmts {
+        if let Stmt::Item(Item::Fn(f)) = stmt
+            && !f.attrs.iter().any(is_test_fn_attr)
+        {
+            register_helper(&f.sig, &f.block, helpers);
+        }
+    }
+}
+
+fn register_helper(sig: &syn::Signature, block: &Block, helpers: &mut BTreeMap<String, bool>) {
+    let name = sig.ident.to_string();
+    if !HELPER_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+    {
+        return;
+    }
+    let no_helpers = BTreeMap::new();
+    let mut dummy = Vec::new();
+    let mut bindings = BTreeSet::new();
+    let valid_count = inspect_block_assertions(block, &mut bindings, &no_helpers, &mut dummy);
+    if valid_count > 0 && dummy.is_empty() {
+        helpers.insert(name, true);
+        return;
+    }
+    let is_unit = match &sig.output {
+        ReturnType::Default => true,
+        ReturnType::Type(_, ty) => matches!(&**ty, Type::Tuple(t) if t.elems.is_empty()),
+    };
+    if is_unit {
+        helpers.insert(name, false);
+    }
+}
+
+fn inspect_direct_tests(
+    items: &[Item],
+    local_helpers: &BTreeMap<String, bool>,
+    violations: &mut Vec<RuleViolation>,
+) {
+    for item in items {
+        match item {
+            Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
+                inspect_test_fn(
+                    &f.attrs,
+                    &f.sig.ident.to_string(),
+                    f.sig.ident.span().start().line,
+                    &f.block,
+                    local_helpers,
+                    violations,
+                );
+            }
+            Item::Impl(imp) => {
+                for ii in &imp.items {
+                    if let ImplItem::Fn(f) = ii
+                        && f.attrs.iter().any(is_test_fn_attr)
+                    {
+                        inspect_test_fn(
+                            &f.attrs,
+                            &f.sig.ident.to_string(),
+                            f.sig.ident.span().start().line,
+                            &f.block,
+                            local_helpers,
+                            violations,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn inspect_test_fn(
+    attrs: &[Attribute],
+    name: &str,
+    line: usize,
+    block: &Block,
+    global_helpers: &BTreeMap<String, bool>,
+    violations: &mut Vec<RuleViolation>,
+) {
+    let mut local_helpers = global_helpers.clone();
+    collect_helpers_in_block(block, &mut local_helpers);
+
+    let has_valid_should_panic = validate_should_panic(attrs, violations);
+    let mut literal_bindings = BTreeSet::new();
+    let valid_assertions =
+        inspect_block_assertions(block, &mut literal_bindings, &local_helpers, violations);
+
+    if valid_assertions == 0 && !has_valid_should_panic {
+        violations.push(RuleViolation {
+            rule_id: "FAKE-TEST-001".to_owned(),
+            line,
+            message: format!("test `{name}` has zero valid runtime assertions"),
+        });
+    }
+}
+
+fn validate_should_panic(attrs: &[Attribute], violations: &mut Vec<RuleViolation>) -> bool {
+    let mut has_valid = false;
+    for attr in attrs {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_none_or(|s| s.ident != "should_panic")
+        {
+            continue;
+        }
+        let line = attr.span().start().line;
+        let Meta::List(list) = &attr.meta else {
+            violations.push(RuleViolation {
+                rule_id: "FAKE-TEST-006".to_owned(),
+                line,
+                message: "should_panic attribute requires non-empty `expected` string".to_owned(),
+            });
+            continue;
+        };
+        let mut expected_non_empty = false;
+        let parsed_ok = list
+            .parse_nested_meta(|nested| {
+                if nested.path.is_ident("expected")
+                    && let Ok(Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    })) = nested.value()?.parse::<Expr>()
+                    && !s.value().trim().is_empty()
+                {
+                    expected_non_empty = true;
+                }
+                Ok(())
+            })
+            .is_ok();
+        if parsed_ok && expected_non_empty {
+            has_valid = true;
+        } else {
+            violations.push(RuleViolation {
+                rule_id: "FAKE-TEST-006".to_owned(),
+                line,
+                message: "should_panic attribute requires non-empty `expected` string".to_owned(),
+            });
+        }
+    }
+    has_valid
+}

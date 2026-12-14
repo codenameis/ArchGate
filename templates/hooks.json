@@ -1,0 +1,25 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "command": "archgate hook pre-edit"
+      },
+      {
+        "matcher": "Bash|Shell",
+        "command": "archgate hook pre-cmd"
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "command": "archgate hook post-audit"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "archgate hook stop"
+      }
+    ]
+  }
+}

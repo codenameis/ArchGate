@@ -1,0 +1,382 @@
+mod extract;
+mod normalize;
+pub mod rules;
+mod shattering;
+mod test_assertions;
+mod test_checks;
+mod walk;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use cargo_metadata::{MetadataCommand, Package, PackageId, TargetKind};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use walkdir::WalkDir;
+
+use crate::policy::{FileRole, LocalAstSummary, ModDecl};
+use crate::workspace::{
+    self, WorkspaceError, WorkspacePaths, encode_hex, path_to_slash_string,
+    strip_windows_verbatim_prefix,
+};
+
+pub use extract::parse_local_ast_summary;
+
+#[derive(Debug, Error)]
+pub enum GraphError {
+    #[error("graph I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
+    #[error("cargo metadata failed: {0}")]
+    Metadata(#[from] cargo_metadata::Error),
+    #[error("failed to parse Rust file {path}: {source}")]
+    Parse {
+        path: String,
+        #[source]
+        source: syn::Error,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedAstEntry {
+    pub sha256: String,
+    pub summary: LocalAstSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AstDiskCache {
+    pub entries: BTreeMap<String, CachedAstEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnalyzedFile {
+    pub rel_path: String,
+    pub sha256: String,
+    pub role: FileRole,
+    pub summary: LocalAstSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorkspaceGraph {
+    pub files: BTreeMap<String, AnalyzedFile>,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModuleOrigin {
+    CrateRoot,
+    Submodule,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraversalContext {
+    Prod,
+    Test,
+}
+
+struct GraphWalkState {
+    disk_cache: AstDiskCache,
+    parsed_files: BTreeMap<String, (String, LocalAstSummary)>,
+    reached_prod: BTreeSet<String>,
+    reached_test: BTreeSet<String>,
+    visited: BTreeSet<(String, bool)>,
+    cache_hits: usize,
+    cache_misses: usize,
+}
+
+pub fn analyze_workspace(paths: &WorkspacePaths) -> Result<WorkspaceGraph, GraphError> {
+    let mut state = GraphWalkState {
+        disk_cache: load_ast_cache(&paths.ast_cache)?,
+        parsed_files: BTreeMap::new(),
+        reached_prod: BTreeSet::new(),
+        reached_test: BTreeSet::new(),
+        visited: BTreeSet::new(),
+        cache_hits: 0,
+        cache_misses: 0,
+    };
+
+    let metadata = MetadataCommand::new()
+        .no_deps()
+        .current_dir(&paths.root)
+        .exec()?;
+    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
+    let ws_pkgs: Vec<&Package> = metadata
+        .packages
+        .iter()
+        .filter(|pkg| ws_ids.contains(&pkg.id))
+        .collect();
+
+    traverse_workspace_targets(paths, &ws_pkgs, &mut state)?;
+    let discovered = discover_package_rs_files(paths, &ws_pkgs)?;
+    for rel in discovered {
+        if !state.parsed_files.contains_key(&rel) {
+            drop(load_or_parse_file(paths, &rel, &mut state)?);
+        }
+    }
+
+    let files = assemble_analyzed_files(&state);
+    workspace::write_json_atomic(&paths.ast_cache, &state.disk_cache)?;
+    Ok(WorkspaceGraph {
+        files,
+        cache_hits: state.cache_hits,
+        cache_misses: state.cache_misses,
+    })
+}
+
+fn traverse_workspace_targets(
+    paths: &WorkspacePaths,
+    ws_pkgs: &[&Package],
+    state: &mut GraphWalkState,
+) -> Result<(), GraphError> {
+    for pkg in ws_pkgs {
+        for target in &pkg.targets {
+            let is_code_target = target.kind.iter().any(|k| {
+                matches!(
+                    k,
+                    TargetKind::Lib
+                        | TargetKind::ProcMacro
+                        | TargetKind::CDyLib
+                        | TargetKind::DyLib
+                        | TargetKind::RLib
+                        | TargetKind::StaticLib
+                        | TargetKind::Bin
+                        | TargetKind::Test
+                )
+            });
+            if !is_code_target {
+                continue;
+            }
+            let src_abs =
+                strip_windows_verbatim_prefix(target.src_path.as_std_path().to_path_buf());
+            if !src_abs.is_file() {
+                continue;
+            }
+            let rel = paths.resolve_jailed_path(&src_abs)?;
+            let ctx = if target.kind.iter().any(|k| matches!(k, TargetKind::Test)) {
+                TraversalContext::Test
+            } else {
+                TraversalContext::Prod
+            };
+            traverse_module_file(paths, &rel, ModuleOrigin::CrateRoot, ctx, state)?;
+        }
+    }
+    Ok(())
+}
+
+fn assemble_analyzed_files(state: &GraphWalkState) -> BTreeMap<String, AnalyzedFile> {
+    let mut files = BTreeMap::new();
+    for (rel_path, (sha256, summary)) in &state.parsed_files {
+        let role = if state.reached_prod.contains(rel_path) {
+            FileRole::Prod
+        } else if state.reached_test.contains(rel_path) {
+            FileRole::Test
+        } else {
+            FileRole::Unlinked
+        };
+        files.insert(
+            rel_path.clone(),
+            AnalyzedFile {
+                rel_path: rel_path.clone(),
+                sha256: sha256.clone(),
+                role,
+                summary: summary.clone(),
+            },
+        );
+    }
+    files
+}
+
+fn load_ast_cache(path: &Path) -> Result<AstDiskCache, GraphError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(AstDiskCache::default()),
+        Err(source) => Err(GraphError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn traverse_module_file(
+    paths: &WorkspacePaths,
+    rel_path: &str,
+    origin: ModuleOrigin,
+    ctx: TraversalContext,
+    state: &mut GraphWalkState,
+) -> Result<(), GraphError> {
+    let in_test = ctx == TraversalContext::Test;
+    if !state.visited.insert((rel_path.to_owned(), in_test)) {
+        return Ok(());
+    }
+    if in_test {
+        state.reached_test.insert(rel_path.to_owned());
+    } else {
+        state.reached_prod.insert(rel_path.to_owned());
+    }
+
+    let summary = load_or_parse_file(paths, rel_path, state)?;
+    let abs_file = paths.root.join(rel_path);
+    let parent_dir = abs_file.parent().unwrap_or(&paths.root);
+    let file_name = abs_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let search_dir = if origin == ModuleOrigin::CrateRoot || file_name == "mod.rs" {
+        parent_dir.to_path_buf()
+    } else {
+        let stem = abs_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        parent_dir.join(stem)
+    };
+
+    for decl in &summary.mod_decls {
+        traverse_mod_decl(paths, &search_dir, decl, ctx, state)?;
+    }
+    Ok(())
+}
+
+fn traverse_mod_decl(
+    paths: &WorkspacePaths,
+    search_dir: &Path,
+    decl: &ModDecl,
+    parent_ctx: TraversalContext,
+    state: &mut GraphWalkState,
+) -> Result<(), GraphError> {
+    let child_ctx = if parent_ctx == TraversalContext::Test || decl.is_cfg_test {
+        TraversalContext::Test
+    } else {
+        TraversalContext::Prod
+    };
+    if decl.is_inline {
+        let child_dir = decl
+            .path_attr
+            .as_ref()
+            .map_or_else(|| search_dir.join(&decl.name), |p| search_dir.join(p));
+        for child in &decl.children {
+            traverse_mod_decl(paths, &child_dir, child, child_ctx, state)?;
+        }
+        return Ok(());
+    }
+
+    let candidate = resolve_external_mod_file(search_dir, decl);
+    let Some(abs_child) = candidate else {
+        return Ok(());
+    };
+    let Ok(child_rel) = paths.resolve_jailed_path(&abs_child) else {
+        return Ok(());
+    };
+    traverse_module_file(paths, &child_rel, ModuleOrigin::Submodule, child_ctx, state)
+}
+
+fn resolve_external_mod_file(search_dir: &Path, decl: &ModDecl) -> Option<PathBuf> {
+    if let Some(path_attr) = &decl.path_attr {
+        let explicit = search_dir.join(path_attr);
+        return explicit.is_file().then_some(explicit);
+    }
+    let flat = search_dir.join(format!("{}.rs", decl.name));
+    if flat.is_file() {
+        return Some(flat);
+    }
+    let mod_rs = search_dir.join(&decl.name).join("mod.rs");
+    mod_rs.is_file().then_some(mod_rs)
+}
+
+fn load_or_parse_file(
+    paths: &WorkspacePaths,
+    rel_path: &str,
+    state: &mut GraphWalkState,
+) -> Result<LocalAstSummary, GraphError> {
+    if let Some((_, existing)) = state.parsed_files.get(rel_path) {
+        return Ok(existing.clone());
+    }
+
+    let abs_path = paths.root.join(rel_path);
+    let bytes = std::fs::read(&abs_path).map_err(|source| GraphError::Io {
+        path: abs_path,
+        source,
+    })?;
+    let sha256 = encode_hex(&Sha256::digest(&bytes));
+
+    if let Some(cached) = state.disk_cache.entries.get(rel_path)
+        && cached.sha256 == sha256
+    {
+        state.cache_hits += 1;
+        state
+            .parsed_files
+            .insert(rel_path.to_owned(), (sha256, cached.summary.clone()));
+        return Ok(cached.summary.clone());
+    }
+
+    state.cache_misses += 1;
+    let src = String::from_utf8_lossy(&bytes);
+    let summary = parse_local_ast_summary(&src).map_err(|source| GraphError::Parse {
+        path: rel_path.to_owned(),
+        source,
+    })?;
+    state.disk_cache.entries.insert(
+        rel_path.to_owned(),
+        CachedAstEntry {
+            sha256: sha256.clone(),
+            summary: summary.clone(),
+        },
+    );
+    state
+        .parsed_files
+        .insert(rel_path.to_owned(), (sha256, summary.clone()));
+    Ok(summary)
+}
+
+fn discover_package_rs_files(
+    paths: &WorkspacePaths,
+    ws_pkgs: &[&Package],
+) -> Result<BTreeSet<String>, GraphError> {
+    let mut found = BTreeSet::new();
+    for pkg in ws_pkgs {
+        let pkg_dir = strip_windows_verbatim_prefix(
+            pkg.manifest_path
+                .parent()
+                .map_or_else(|| paths.root.clone(), |p| p.as_std_path().to_path_buf()),
+        );
+        for sub in ["src", "tests"] {
+            let root_dir = pkg_dir.join(sub);
+            if !root_dir.is_dir() {
+                continue;
+            }
+            let walker = WalkDir::new(&root_dir).into_iter().filter_entry(|entry| {
+                let name = entry.file_name();
+                !(entry.file_type().is_dir()
+                    && (name == "templates"
+                        || name == "target"
+                        || name == ".archgate"
+                        || name == ".agents"
+                        || name == ".git"))
+            });
+            for entry_res in walker {
+                let entry = entry_res.map_err(|err| {
+                    let p = err.path().unwrap_or(&root_dir).to_path_buf();
+                    let source = err
+                        .into_io_error()
+                        .unwrap_or_else(|| std::io::Error::other("walkdir error"));
+                    GraphError::Io { path: p, source }
+                })?;
+                if entry.file_type().is_file()
+                    && entry.path().extension().is_some_and(|ext| ext == "rs")
+                    && let Ok(rel) = entry.path().strip_prefix(&paths.root)
+                {
+                    found.insert(path_to_slash_string(rel)?);
+                }
+            }
+        }
+    }
+    Ok(found)
+}

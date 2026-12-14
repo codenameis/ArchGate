@@ -1,0 +1,4 @@
+[toolchain]
+# Verified local stable toolchain: rustc 1.100.1 (Edition 2024 >= 1.85), zero network download
+channel = "stable"
+components = ["rustfmt", "clippy"]
