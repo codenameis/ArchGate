@@ -10,7 +10,7 @@
 
 ArchGate moves structural architecture enforcement, dependency-layer checks, hook-based edit/command guards, and compiler/test diagnostics out of probabilistic LLM context windows into a single native binary (`6.65 MB` stripped release build).
 
-- **Edition:** Rust 2024 (`rustc >= 1.85`)
+- **Edition:** Rust 2024 (`rustc >= 1.100.1`)
 - **Runtime:** Zero LLM calls, zero network access, zero `build.rs`
 - **License:** `MIT OR Apache-2.0`
 
@@ -125,7 +125,7 @@ With companion tools:
 sh scripts/install.sh --with-tools
 ```
 
-#### Build from Source (Rust `>= 1.85`, Edition 2024)
+#### Build from Source (Rust `>= 1.100.1`, Edition 2024)
 
 ```bash
 # Directly from GitHub

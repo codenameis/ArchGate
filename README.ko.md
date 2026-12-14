@@ -10,7 +10,7 @@
 
 ArchGate는 아키텍처 계층 경계 검증, 훅 기반 편집 및 명령 차단, 컴파일러와 테스트 진단 압축을 확률적 LLM 컨텍스트 밖으로 꺼내어 단일 네이티브 바이너리(`6.65 MB` 스트립 릴리스 빌드)로 결정론적으로 집행합니다.
 
-- **대상 에디션:** Rust 2024 (`rustc >= 1.85`)
+- **대상 에디션:** Rust 2024 (`rustc >= 1.100.1`)
 - **런타임 특성:** LLM 호출 0건, 네트워크 접근 0건, `build.rs` 0건
 - **라이선스:** `MIT OR Apache-2.0`
 
@@ -125,7 +125,7 @@ curl -fsSL https://raw.githubusercontent.com/codenameis/ArchGate/main/scripts/in
 sh scripts/install.sh --with-tools
 ```
 
-#### 소스에서 직접 빌드 (Rust `>= 1.85`, Edition 2024)
+#### 소스에서 직접 빌드 (Rust `>= 1.100.1`, Edition 2024)
 
 ```bash
 # GitHub에서 바로 설치

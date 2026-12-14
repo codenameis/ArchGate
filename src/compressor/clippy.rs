@@ -214,8 +214,7 @@ fn collect_secondary_spans(spans: &[Value]) -> Vec<SpanDetail> {
         let label = span
             .get("label")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or_default();
+            .map_or_default(str::trim);
         if label.is_empty() {
             continue;
         }

@@ -21,7 +21,7 @@ Thank you for contributing to ArchGate. Because ArchGate enforces strict archite
 
 ## Local Verification Before Opening a PR
 
-Install Rust (`>= 1.85`) and the companion tools (`cargo install --locked just ast-grep cargo-nextest cargo-deny && rustup component add rust-analyzer`), then run:
+Install Rust (`>= 1.100.1`) and the companion tools (`cargo install --locked just ast-grep cargo-nextest cargo-deny && rustup component add rust-analyzer`), then run:
 
 ```bash
 cargo fmt --all -- --check

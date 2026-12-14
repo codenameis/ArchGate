@@ -91,8 +91,7 @@ pub(super) fn analyze_visibility(
             };
             let ext_prod: BTreeSet<String> = prod_consumers
                 .get(&sym_key)
-                .map(|files| files.iter().filter(|f| *f != rel_path).cloned().collect())
-                .unwrap_or_default();
+                .map_or_default(|files| files.iter().filter(|f| *f != rel_path).cloned().collect());
             let has_test = test_consumers
                 .get(&sym_key)
                 .is_some_and(|files| !files.is_empty());

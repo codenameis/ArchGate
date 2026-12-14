@@ -54,8 +54,7 @@ fn extract_mod_decls(items: &[Item], summary: &mut LocalAstSummary) -> Vec<ModDe
             let children = m
                 .content
                 .as_ref()
-                .map(|(_, inner)| extract_mod_decls(inner, summary))
-                .unwrap_or_default();
+                .map_or_default(|(_, inner)| extract_mod_decls(inner, summary));
             decls.push(ModDecl {
                 name: m.ident.to_string(),
                 path_attr,

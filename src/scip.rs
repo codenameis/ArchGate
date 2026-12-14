@@ -248,7 +248,7 @@ pub fn probe_rust_analyzer(paths: &WorkspacePaths) -> bool {
 
 pub fn decode_scip_bytes(bytes: &[u8]) -> Result<ScipIndex, ScipError> {
     let raw = RawIndex::decode(bytes)?;
-    let project_root = raw.metadata.map(|m| m.project_root).unwrap_or_default();
+    let project_root = raw.metadata.map_or_default(|m| m.project_root);
     let documents = raw.documents.into_iter().map(normalize_document).collect();
     let external_symbols = raw
         .external_symbols

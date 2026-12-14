@@ -11,7 +11,7 @@ body:
     attributes:
       label: ArchGate & Toolchain Versions
       description: Output of `archgate --version`, `rustc --version`, and OS/arch.
-      placeholder: "archgate 0.1.0 | rustc 1.85+ | Windows 11 x86_64"
+      placeholder: "archgate 0.1.0 | rustc 1.100.1 | Windows 11 x86_64"
     validations:
       required: true
   - type: textarea
