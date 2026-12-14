@@ -49,7 +49,14 @@ pub(super) fn run_hook<R: Read>(
             guard::run_pre_edit(&paths, &payload, &opts)
         }
         HookCommand::PostAudit => run_post_audit_hook(root, args, stdin, code),
-        HookCommand::Stop => run_stop_hook(root, config, offline, code),
+        HookCommand::Stop => {
+            let stop_boundary_mode = if opts.agent_env.is_full_scan() {
+                BoundaryMode::Full
+            } else {
+                BoundaryMode::Diff
+            };
+            run_stop_hook(root, config, offline, code, stop_boundary_mode)
+        }
     }
 }
 
@@ -106,7 +113,13 @@ fn run_post_audit_hook<R: Read>(root: &Path, args: &HookArgs, stdin: R, code: u8
     }
 }
 
-fn run_stop_hook(root: &Path, config: Option<&PathBuf>, offline: bool, code: u8) -> HookOutcome {
+fn run_stop_hook(
+    root: &Path,
+    config: Option<&PathBuf>,
+    offline: bool,
+    code: u8,
+    boundary_mode: BoundaryMode,
+) -> HookOutcome {
     let paths = match WorkspacePaths::new(root, config.cloned()) {
         Ok(p) => p,
         Err(err) => return block_root_err(code, root, &err),
@@ -140,7 +153,7 @@ fn run_stop_hook(root: &Path, config: Option<&PathBuf>, offline: bool, code: u8)
     }
 
     let (pending_failures, dirty_files, receipt_extra_globs) =
-        collect_stop_boundary_findings(&paths, offline);
+        collect_stop_boundary_findings(&paths, offline, boundary_mode);
 
     match guard::evaluate_stop_gate(
         &paths,
@@ -166,9 +179,10 @@ fn run_stop_hook(root: &Path, config: Option<&PathBuf>, offline: bool, code: u8)
 fn collect_stop_boundary_findings(
     paths: &WorkspacePaths,
     offline: bool,
+    mode: BoundaryMode,
 ) -> (Vec<StopFailure>, BTreeSet<String>, Vec<String>) {
     let boundary_opts = BoundaryOptions {
-        mode: BoundaryMode::Diff,
+        mode,
         max_issues: 12,
         scope: ScopeEnforce::Off,
         lock_tests: true,

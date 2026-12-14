@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Always Full-Scan Mode (`ARCHGATE_FULL_SCAN=1`):** Upgrades default scopes for `boundary` (`--full`), `fast` (`--workspace`), `verify` (`--workspace`), `audit` (`--full-repo`), and `hook stop` (`--full`) globally across projects while respecting explicit `--diff` / `--touched-only` overrides.
+- Global environment configuration support (`-FullScan` in `scripts/install.ps1`, `--full-scan` in `scripts/install.sh`).
+
 ## [0.1.0] - 2026-12-14
 
 ### Added

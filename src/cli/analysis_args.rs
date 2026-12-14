@@ -84,8 +84,9 @@ impl FastArgs {
         agent_env: AgentEnv,
         offline: bool,
     ) -> BoundaryOptions {
+        let full = self.workspace || agent_env.is_full_scan();
         composite_boundary_options(
-            boundary_mode_from_flag(self.workspace),
+            boundary_mode_from_flag(full),
             self.max_issues,
             boundary_strictness(self.strict_tools),
             self.git,
@@ -94,10 +95,11 @@ impl FastArgs {
         )
     }
 
-    pub(super) fn to_fast_options(&self, offline: bool) -> FastOptions {
+    pub(super) fn to_fast_options(&self, agent_env: AgentEnv, offline: bool) -> FastOptions {
+        let full = self.workspace || agent_env.is_full_scan();
         FastOptions {
             max_issues: self.max_issues,
-            scope_mode: scope_mode_from_flag(self.workspace),
+            scope_mode: scope_mode_from_flag(full),
             git_mode: self.git.into(),
             strict_tools: comp_strictness(self.strict_tools),
             network: comp_network(offline),
@@ -128,8 +130,9 @@ impl VerifyArgs {
         agent_env: AgentEnv,
         offline: bool,
     ) -> BoundaryOptions {
+        let full = self.workspace || agent_env.is_full_scan();
         composite_boundary_options(
-            boundary_mode_from_flag(self.workspace),
+            boundary_mode_from_flag(full),
             self.max_issues,
             boundary_strictness(self.strict_tools),
             self.git,
@@ -138,10 +141,11 @@ impl VerifyArgs {
         )
     }
 
-    pub(super) fn to_fast_options(&self, offline: bool) -> FastOptions {
+    pub(super) fn to_fast_options(&self, agent_env: AgentEnv, offline: bool) -> FastOptions {
+        let full = self.workspace || agent_env.is_full_scan();
         FastOptions {
             max_issues: self.max_issues,
-            scope_mode: scope_mode_from_flag(self.workspace),
+            scope_mode: scope_mode_from_flag(full),
             git_mode: self.git.into(),
             strict_tools: comp_strictness(self.strict_tools),
             network: comp_network(offline),
@@ -149,12 +153,13 @@ impl VerifyArgs {
         }
     }
 
-    pub(super) fn to_verify_options(&self, offline: bool) -> VerifyOptions {
+    pub(super) fn to_verify_options(&self, agent_env: AgentEnv, offline: bool) -> VerifyOptions {
+        let full = self.workspace || agent_env.is_full_scan();
         VerifyOptions {
             max_issues: self.max_issues,
             max_fail_lines: self.max_fail_lines,
             max_assert_chars: self.max_assert_chars,
-            scope_mode: scope_mode_from_flag(self.workspace),
+            scope_mode: scope_mode_from_flag(full),
             git_mode: self.git.into(),
             strict_tools: comp_strictness(self.strict_tools),
             network: comp_network(offline),
@@ -250,8 +255,11 @@ impl AuditArgs {
     pub(super) fn to_audit_options(&self, agent_env: AgentEnv, offline: bool) -> AuditOptions {
         let scope_mode = if self.scope.full_repo {
             AuditScopeMode::FullRepo
+        } else if self.scope.touched_only {
+            AuditScopeMode::TouchedOnly
+        } else if agent_env.is_full_scan() {
+            AuditScopeMode::FullRepo
         } else {
-            let _ = self.scope.touched_only;
             AuditScopeMode::TouchedOnly
         };
         let baseline_mode = if self.baseline.write_baseline {

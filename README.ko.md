@@ -135,6 +135,39 @@ cargo install --locked --git https://github.com/codenameis/ArchGate
 cargo install --locked --path .
 ```
 
+### 전역 상시 전수검사 모드 (`ARCHGATE_FULL_SCAN=1`)
+
+한 번 설치해 두고 다른 Rust 프로젝트들에서도 별도 플래그 없이 상시 전수검사로 사용하려면 환경변수를 설정합니다.
+
+**Windows (PowerShell):**
+
+```powershell
+# 전역 설치 + User PATH 및 ARCHGATE_FULL_SCAN=1 환경변수 등록
+.\scripts\install.ps1 -FromSource -FullScan
+```
+
+또는 환경변수만 수동 등록:
+
+```powershell
+[Environment]::SetEnvironmentVariable("ARCHGATE_FULL_SCAN", "1", "User")
+```
+
+**Linux / macOS:**
+
+```bash
+export ARCHGATE_FULL_SCAN=1
+```
+
+`ARCHGATE_FULL_SCAN`이 활성화(`1`, `true`, `yes`, `on`, `full`)되면 인자 없는 기본 실행이 자동으로 전수검사로 동작합니다.
+
+| 명령어 | 기본 동작 (미설정) | `ARCHGATE_FULL_SCAN=1` 적용 시 | 명시적 우선순위 덮어쓰기 |
+| :--- | :--- | :--- | :--- |
+| `archgate boundary` | `--diff` (변경분) | `--full` (저장소 전체) | `--diff` |
+| `archgate fast` | dirty 패키지 | `--workspace` | `-` |
+| `archgate verify` | dirty + 역의존 | `--workspace` | `-` |
+| `archgate audit` | `--touched-only` | `--full-repo` | `--touched-only` |
+| `archgate hook stop` | diff 경계 검사 | 전체 경계 검사 | `-` |
+
 ### 기본 워크플로
 
 ```bash

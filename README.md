@@ -135,6 +135,39 @@ cargo install --locked --git https://github.com/codenameis/ArchGate
 cargo install --locked --path .
 ```
 
+### Global Always-Full-Scan Mode (`ARCHGATE_FULL_SCAN=1`)
+
+To use ArchGate across any Rust repository on your machine with full-repository scans enabled by default:
+
+**Windows (PowerShell):**
+
+```powershell
+# Install globally + configure User PATH & ARCHGATE_FULL_SCAN=1
+.\scripts\install.ps1 -FromSource -FullScan
+```
+
+Or configure the environment variable manually:
+
+```powershell
+[Environment]::SetEnvironmentVariable("ARCHGATE_FULL_SCAN", "1", "User")
+```
+
+**Linux / macOS:**
+
+```bash
+export ARCHGATE_FULL_SCAN=1
+```
+
+When `ARCHGATE_FULL_SCAN` is truthy (`1`, `true`, `yes`, `on`, `full`), bare commands automatically escalate:
+
+| Command | Default (`ARCHGATE_FULL_SCAN` unset) | With `ARCHGATE_FULL_SCAN=1` | Explicit Override |
+| :--- | :--- | :--- | :--- |
+| `archgate boundary` | `--diff` (dirty scope) | `--full` (entire repo) | `--diff` |
+| `archgate fast` | dirty packages | `--workspace` | `-` |
+| `archgate verify` | dirty + rdeps | `--workspace` | `-` |
+| `archgate audit` | `--touched-only` | `--full-repo` | `--touched-only` |
+| `archgate hook stop` | diff boundary | full boundary | `-` |
+
 ### Typical Workflow
 
 ```bash

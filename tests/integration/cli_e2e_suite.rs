@@ -335,3 +335,103 @@ fn cli_e2e_agent_env_blocks_privileged_flags() {
         assert_ne!(stderr_str(&out).trim(), "");
     }
 }
+
+#[test]
+fn cli_e2e_full_scan_boundary_and_stop() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"e2e_full_boundary\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(tmp.path(), "src/lib.rs", "pub const fn ok() -> i32 { 1 }\n");
+    write_file(
+        tmp.path(),
+        "src/orphan.rs",
+        "pub const fn unreachable_orphan() -> i32 { 9 }\n",
+    );
+    write_file(
+        tmp.path(),
+        ".gitignore",
+        "target/\n.archgate/\n.agents/.state/\n",
+    );
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "initial commit"]);
+
+    let env_off = [("ARCHGATE_FULL_SCAN", "0")];
+    let env_full = [("ARCHGATE_FULL_SCAN", "1")];
+
+    let b_off = run_bin(tmp.path(), &["boundary"], None, &env_off);
+    assert_eq!(b_off.status.code(), Some(0), "{}", stdout_str(&b_off));
+    assert_eq!(stdout_str(&b_off), "OK\n");
+
+    let b_full = run_bin(tmp.path(), &["boundary"], None, &env_full);
+    assert_eq!(b_full.status.code(), Some(1), "{}", stdout_str(&b_full));
+    assert!(stdout_str(&b_full).contains("ARCH-001"));
+
+    let b_override = run_bin(tmp.path(), &["boundary", "--diff"], None, &env_full);
+    assert_eq!(b_override.status.code(), Some(0));
+    assert_eq!(stdout_str(&b_override), "OK\n");
+
+    let stop_full = run_bin(tmp.path(), &["hook", "stop"], None, &env_full);
+    assert_eq!(stop_full.status.code(), Some(2));
+    assert!(stderr_str(&stop_full).contains("[BLOCK:ARCH-001]"));
+}
+
+#[test]
+fn cli_e2e_full_scan_audit_and_override() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"e2e_full_audit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "src/lib.rs",
+        concat!(
+            "#[cfg(feature = \"gpu\")] pub const fn gpu_a() -> i32 { 1 }\n",
+            "#[cfg(feature = \"gpu\")] pub const fn gpu_b() -> i32 { 2 }\n",
+            "#[cfg(feature = \"gpu\")] pub const fn gpu_c() -> i32 { 3 }\n",
+            "#[cfg(feature = \"gpu\")] pub const fn gpu_d() -> i32 { 4 }\n",
+            "pub const fn ok() -> i32 { 1 }\n",
+        ),
+    );
+    write_file(
+        tmp.path(),
+        ".gitignore",
+        "target/\n.archgate/\n.agents/.state/\n",
+    );
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "initial commit"]);
+
+    let env_off = [("ARCHGATE_FULL_SCAN", "0")];
+    let env_full = [("ARCHGATE_FULL_SCAN", "1")];
+
+    let a_off = run_bin(tmp.path(), &["audit", "--scip", "off"], None, &env_off);
+    assert_eq!(a_off.status.code(), Some(0));
+    let a_off_json: serde_json::Value = serde_json::from_str(stdout_str(&a_off).trim()).unwrap();
+    assert_eq!(a_off_json["touched"], 0);
+    assert_eq!(a_off_json["scip"], "skipped_no_changes");
+
+    let a_full = run_bin(tmp.path(), &["audit", "--scip", "off"], None, &env_full);
+    assert_eq!(a_full.status.code(), Some(1), "{}", stdout_str(&a_full));
+    let a_full_json: serde_json::Value = serde_json::from_str(stdout_str(&a_full).trim()).unwrap();
+    assert_eq!(a_full_json["status"], "issues");
+    assert!(a_full_json["touched"].is_null());
+    assert_eq!(a_full_json["cohesion"][0]["rule_id"], "COH-004");
+
+    let a_override = run_bin(
+        tmp.path(),
+        &["audit", "--touched-only", "--scip", "off"],
+        None,
+        &env_full,
+    );
+    assert_eq!(a_override.status.code(), Some(0));
+    let a_override_json: serde_json::Value =
+        serde_json::from_str(stdout_str(&a_override).trim()).unwrap();
+    assert_eq!(a_override_json["touched"], 0);
+    assert_eq!(a_override_json["scip"], "skipped_no_changes");
+}

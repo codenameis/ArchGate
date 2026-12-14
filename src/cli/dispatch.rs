@@ -162,7 +162,7 @@ fn run_fast_cmd(
     run_fast_pipeline(
         paths,
         &args.to_boundary_options(agent_env, offline),
-        &args.to_fast_options(offline),
+        &args.to_fast_options(agent_env, offline),
     )
 }
 
@@ -175,12 +175,12 @@ fn run_verify_cmd(
     let fast_out = run_fast_pipeline(
         paths,
         &args.to_boundary_options(agent_env, offline),
-        &args.to_fast_options(offline),
+        &args.to_fast_options(agent_env, offline),
     );
     if fast_out.exit_code != 0 {
         return fast_out;
     }
-    match compressor::run_verify_checks(paths, &args.to_verify_options(offline)) {
+    match compressor::run_verify_checks(paths, &args.to_verify_options(agent_env, offline)) {
         Ok(res) => CommandOutput {
             exit_code: res.exit_code,
             stdout: res.output,

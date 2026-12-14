@@ -19,24 +19,40 @@ pub struct LockPolicyFlags {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentEnv {
     agent_mode: bool,
+    full_scan: bool,
 }
 
 impl AgentEnv {
     #[must_use]
     pub fn from_process_env() -> Self {
-        let agent_mode = std::env::var_os("ARCHGATE_AGENT")
-            .is_some_and(|val| val == "1" || val.eq_ignore_ascii_case("true"));
-        Self { agent_mode }
+        Self {
+            agent_mode: read_truthy_env("ARCHGATE_AGENT"),
+            full_scan: read_truthy_env("ARCHGATE_FULL_SCAN"),
+        }
     }
 
     #[must_use]
     pub const fn new(agent_mode: bool) -> Self {
-        Self { agent_mode }
+        Self {
+            agent_mode,
+            full_scan: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_full_scan(mut self, full_scan: bool) -> Self {
+        self.full_scan = full_scan;
+        self
     }
 
     #[must_use]
     pub const fn is_agent(self) -> bool {
         self.agent_mode
+    }
+
+    #[must_use]
+    pub const fn is_full_scan(self) -> bool {
+        self.full_scan
     }
 
     #[must_use]
@@ -195,6 +211,19 @@ fn resolve_existing_prefix(cur: PathBuf, depth: usize) -> Result<PathBuf, Worksp
     }
 }
 
+fn read_truthy_env(name: &str) -> bool {
+    std::env::var_os(name)
+        .and_then(|val| val.into_string().ok())
+        .is_some_and(|raw| is_truthy_env_value(&raw))
+}
+
+fn is_truthy_env_value(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    ["1", "true", "yes", "on", "full"]
+        .iter()
+        .any(|expected| trimmed.eq_ignore_ascii_case(expected))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AgentEnv, LockPolicyFlags, WorkspacePaths, encode_hex, write_json_atomic};
@@ -218,5 +247,20 @@ mod tests {
         write_json_atomic(&paths.ast_cache, &json!({ "ok": true })).unwrap();
         let saved = std::fs::read_to_string(&paths.ast_cache).unwrap();
         assert!(saved.contains("\"ok\": true"));
+    }
+
+    #[test]
+    fn agent_env_full_scan_flag_parses_truthy_values() {
+        assert!(super::is_truthy_env_value("1"));
+        assert!(super::is_truthy_env_value(" TRUE "));
+        assert!(super::is_truthy_env_value("full"));
+        assert!(!super::is_truthy_env_value("0"));
+        assert!(!super::is_truthy_env_value("false"));
+
+        let base = AgentEnv::new(false);
+        assert!(!base.is_full_scan());
+        let full = base.with_full_scan(true);
+        assert!(full.is_full_scan());
+        assert!(!full.is_agent());
     }
 }

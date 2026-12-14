@@ -197,6 +197,10 @@ impl BoundaryArgs {
     ) -> BoundaryOptions {
         let mode = if self.scope_flags.full {
             BoundaryMode::Full
+        } else if self.scope_flags.diff {
+            BoundaryMode::Diff
+        } else if agent_env.is_full_scan() {
+            BoundaryMode::Full
         } else {
             BoundaryMode::Diff
         };

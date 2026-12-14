@@ -6,6 +6,7 @@ VERSION="latest"
 INSTALL_DIR="${HOME}/.local/bin"
 FROM_SOURCE=0
 WITH_TOOLS=0
+FULL_SCAN=0
 
 usage() {
     cat <<'EOF'
@@ -19,6 +20,7 @@ Options:
   --install-dir <DIR>   Destination bin directory. Default: ~/.local/bin
   --from-source         Build via `cargo install --locked` instead of release binary
   --with-tools          Also install just, ast-grep, cargo-nextest, cargo-mutants, cargo-deny, rust-analyzer
+  --full-scan           Print shell exports for global always-full-scan mode (ARCHGATE_FULL_SCAN=1)
   -h, --help            Show this help message
 EOF
 }
@@ -41,6 +43,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --with-tools)
             WITH_TOOLS=1
+            shift
+            ;;
+        --full-scan)
+            FULL_SCAN=1
             shift
             ;;
         -h|--help)
@@ -184,4 +190,14 @@ if [ "$WITH_TOOLS" -eq 1 ]; then
     if command -v rustup >/dev/null 2>&1; then
         rustup component add rust-analyzer
     fi
+fi
+
+if [ "$FULL_SCAN" -eq 1 ]; then
+    BIN_PATH="${INSTALL_DIR}/archgate"
+    if [ "$FROM_SOURCE" -eq 1 ] && command -v archgate >/dev/null 2>&1; then
+        BIN_PATH="$(command -v archgate)"
+    fi
+    printf '\nAdd the following lines to your shell profile (~/.bashrc, ~/.zshrc, or ~/.profile):\n'
+    printf '  export ARCHGATE_FULL_SCAN=1\n'
+    printf '  export ARCHGATE_BIN="%s"\n' "$BIN_PATH"
 fi

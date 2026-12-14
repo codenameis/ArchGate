@@ -4,6 +4,7 @@ param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "ArchGate\bin"),
     [switch]$FromSource,
     [switch]$WithTools,
+    [switch]$FullScan,
     [switch]$NoPathModify
 )
 
@@ -131,5 +132,19 @@ if ($WithTools) {
     Invoke-CheckedCommand -FilePath "cargo" -ArgumentList @("install", "--locked", "just", "ast-grep", "cargo-nextest", "cargo-mutants", "cargo-deny")
     if (Get-Command rustup -ErrorAction SilentlyContinue) {
         Invoke-CheckedCommand -FilePath "rustup" -ArgumentList @("component", "add", "rust-analyzer")
+    }
+}
+
+if ($FullScan) {
+    [Environment]::SetEnvironmentVariable("ARCHGATE_FULL_SCAN", "1", "User")
+    $env:ARCHGATE_FULL_SCAN = "1"
+    $resolvedCmd = Get-Command archgate -ErrorAction SilentlyContinue
+    if ($resolvedCmd) {
+        [Environment]::SetEnvironmentVariable("ARCHGATE_BIN", $resolvedCmd.Source, "User")
+        $env:ARCHGATE_BIN = $resolvedCmd.Source
+        Write-Host "Configured User env: ARCHGATE_FULL_SCAN=1, ARCHGATE_BIN=$($resolvedCmd.Source)"
+    }
+    else {
+        Write-Host "Configured User env: ARCHGATE_FULL_SCAN=1"
     }
 }
