@@ -1,0 +1,223 @@
+# ArchGate
+
+[![CI](https://github.com/codenameis/ArchGate/actions/workflows/ci.yml/badge.svg)](https://github.com/codenameis/ArchGate/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/codenameis/ArchGate)](https://github.com/codenameis/ArchGate/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#라이선스)
+
+[English](README.md) | **한국어**
+
+**Rust Edition 2024 워크스페이스를 위한 Zero-LLM, Zero-Network, Fail-Closed 검증 하네스 및 정적 아키텍처 오케스트레이터입니다.**
+
+ArchGate는 아키텍처 계층 경계 검증, 훅 기반 편집 및 명령 차단, 컴파일러와 테스트 진단 압축을 확률적 LLM 컨텍스트 밖으로 꺼내어 단일 네이티브 바이너리(`6.65 MB` 스트립 릴리스 빌드)로 결정론적으로 집행합니다.
+
+- **대상 에디션:** Rust 2024 (`rustc >= 1.85`)
+- **런타임 특성:** LLM 호출 0건, 네트워크 접근 0건, `build.rs` 0건
+- **라이선스:** `MIT OR Apache-2.0`
+
+---
+
+## 도입 배경
+
+기존 LLM 코딩 에이전트는 Rust 저장소를 검증할 때 전체 소스 트리를 컨텍스트에 올려 리뷰하거나, Cargo와 Clippy의 방대한 JSON 출력을 그대로 읽습니다. 두 방식 모두 반복마다 수만 토큰을 소모하면서도 계층 위반, 테스트 약화, 가짜 단언을 놓치기 쉽습니다.
+
+ArchGate는 이 검증을 AST(`syn`), 그래프(`petgraph`), SCIP(`rust-analyzer`), VCS, 1-Shot 진단 압축 파이프라인으로 통합합니다.
+
+1. **실행 전 사전 차단:** `pre-edit` 및 `pre-cmd` 훅이 파일이나 저장소 상태가 바뀌기 전에 메모리에서 정책 위반을 차단함.
+2. **인과 기반 신호 압축:** 통과 시 `OK\n`(`3바이트`)만 출력하고, 실패 시 전체 원본 로그를 `.archgate/last_fail.log`에 저장한 뒤 상한이 적용된 핵심 진단만 반환함.
+3. **정직한 도구 저하 보고:** 선택적 외부 도구(`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`)가 미설치된 경우 추측으로 대체하지 않고 `skipped`에 명시함.
+
+---
+
+## 토큰 및 컨텍스트 절감 벤치마크
+
+ArchGate 저장소 자체(`src/` `53`개 파일 / `15,210` LOC / `473,758 B`, `src/`+`tests/` `67`개 파일 / `18,689` LOC / `593,484 B`)를 대상으로 모든 외부 도구를 활성화한 상태에서 실측한 결과입니다 (`rustc 1.100.1`, `clippy`, `rust-analyzer 1.100.1`, `cargo-nextest 0.9.152`, `ast-grep 0.51.4`, `cargo-deny 0.22.3`).
+
+> **토큰 환산 기준:** 코드 토크나이저 표준 추정치(약 4 UTF-8 바이트당 1토큰)를 적용해 `Est. Tokens = ceil(Bytes / 4)`로 계산했습니다. 모든 바이트 수치는 `stdout + stderr` 합산 기준입니다.
+
+### 정상 통과 시 검증 비교
+
+| 검증 시나리오 | 기존 방식 (`바이트 / 추정 토큰`) | ArchGate (`바이트 / 추정 토큰`) | 절감률 |
+| :--- | ---: | ---: | ---: |
+| **소스 아키텍처 및 응집도 감사** (`53`파일) | `473,758 B` (`~118,440`) | `130 B` (`~33`) | **99.97%** |
+| **전체 소스 + 테스트 감사** (`67`파일) | `593,484 B` (`~148,371`) | `130 B` (`~33`) | **99.98%** |
+| **빠른 피드백 게이트** (`clippy` JSON) | `89,384 B` (`~22,346`) | `3 B` (`~1`) | **>99.99%** |
+| **전체 테스트 및 문서 게이트** (`clippy`+`nextest`+`doc`) | `186,078 B` (`~46,520`) | `3 B` (`~1`) | **>99.99%** |
+| **전체 리뷰 + 검증 사이클** | `659,836 B` (`~164,959`) | `133 B` (`~34`) | **99.98%** |
+
+### 실패 경로 신호 압축 (수정 전 자가 감사 실측)
+
+결함이 존재할 때도 터미널 출력을 상한 내로 압축하고 원본은 `.archgate/last_fail.log`에 보존합니다.
+
+| 실측 시나리오 | 기존 원본 출력 | ArchGate 압축 출력 | 절감률 |
+| :--- | ---: | ---: | ---: |
+| **공급망 라이선스 실패** (`cargo deny`) | `79,926 B` (`~19,982 tok`) | `55 B` (`~14 tok`) | **99.93%** |
+| **SCIP 감사 결함 27건** (응집도 17, 위생 10) | `473,758 B` (`~118,440 tok`) | `5,727 B` (`~1,432 tok`) | **98.79%** |
+
+<details>
+<summary>재현 가능한 벤치마크 명령어 (PowerShell)</summary>
+
+```powershell
+# 기존 원본 Cargo 출력 측정
+cargo clippy --workspace --all-targets --message-format=json -- -D warnings
+cargo nextest run --workspace --no-fail-fast
+cargo doc --no-deps --message-format=json -p archgate
+
+# ArchGate 릴리스 파이프라인 실행
+.\target\release\archgate.exe --root . boundary --full
+.\target\release\archgate.exe --root . fast --workspace
+.\target\release\archgate.exe --root . verify --workspace
+.\target\release\archgate.exe --root . audit --full-repo --scip on --format agent
+```
+
+</details>
+
+---
+
+## 아키텍처
+
+ArchGate는 [boundaries.toml](boundaries.toml)에 선언된 **5-Zone 단방향 DAG**를 스스로에게 적용합니다. 모든 `.rs` 파일은 450줄 이하로 유지되며, `mod.rs`와 수평 유틸리티 파일(`types.rs`, `utils.rs` 등)을 전면 금지합니다.
+
+| Zone | 소속 모듈 | 허용 의존성 | Zone 내부 참조 |
+| :--- | :--- | :--- | :---: |
+| **L0_core** | `policy`, `workspace` | 없음 | 허용 |
+| **L1_syntax_vcs** | `vcs`, `graph` | `L0_core` | 금지 |
+| **L2_engines** | `guard`, `boundary`, `compressor`, `scip`, `git_history`, `scaffold` | `L0_core`, `L1_syntax_vcs` | 금지 |
+| **L3a_analysis** | `cohesion`, `audit` | `L0_core` .. `L2_engines` | `audit -> cohesion` |
+| **L3b_shell** | `cli`, `main` | `L0_core` .. `L3a_analysis` | 허용 |
+
+- **L0_core:** 정책 파싱, Zero-Config 합성, 인메모리 편집 재구성, Path Jail, 무프로세스 Git OID 및 `tree_sha256` 계산.
+- **L1_syntax_vcs:** 임시 인덱스 기반 무오염 Git/No-Git diff, 동적 `FileRole` 그래프, AST 테스트 잠금 및 Ironclad 규칙 검사.
+- **L2_engines:** 훅 방화벽, 아키텍처/순환/DDD 검사, 1-Shot 진단 압축기, 순수 Rust SCIP 디코더, Git 이력 분석, 17종 템플릿 배포.
+- **L3a_analysis:** `COH-001..004` 응집도 엔진, 산탄총 수술 공변경 및 핫스팟 함수 상관 분석, 코드 위생, 단방향 베이스라인 래칫.
+- **L3b_shell:** CLI 파싱(`clap`), `BufWriter` 출력, 고속 훅 라우팅, 복합 검증 파이프라인 조합.
+
+---
+
+## 빠른 시작
+
+### 설치
+
+#### 사전 빌드 바이너리 설치 (권장)
+
+Windows(`x86_64`), Linux(`x86_64`), macOS(`aarch64`/`x86_64`)용 릴리스 바이너리와 `SHA256SUMS.txt`가 [GitHub Releases](https://github.com/codenameis/ArchGate/releases)에 배포됩니다.
+
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/codenameis/ArchGate/main/scripts/install.ps1 | iex
+```
+
+보조 도구 6종(`just`, `ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`) 함께 설치:
+
+```powershell
+.\scripts\install.ps1 -WithTools
+```
+
+**Linux / macOS:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/codenameis/ArchGate/main/scripts/install.sh | sh
+```
+
+보조 도구 함께 설치:
+
+```bash
+sh scripts/install.sh --with-tools
+```
+
+#### 소스에서 직접 빌드 (Rust `>= 1.85`, Edition 2024)
+
+```bash
+# GitHub에서 바로 설치
+cargo install --locked --git https://github.com/codenameis/ArchGate
+
+# 로컬 클론에서 설치
+cargo install --locked --path .
+```
+
+### 기본 워크플로
+
+```bash
+# 1. 토큰-슬림 하네스 설정 17종 배포 (기존 파일 보존)
+archgate init
+
+# 2. 아키텍처, 순환, DDD, Ironclad AST, diff 잠금 검증
+archgate boundary --full
+
+# 3. boundary + fmt + clippy JSON + ast-grep 실행 (통과 시 3바이트 OK\n)
+archgate fast --workspace
+
+# 4. fast + nextest/test + doctest + cargo doc 실행 및 검증 영수증 발급
+archgate verify --workspace
+
+# 5. 응집도, 산탄총 수술, 가시성 및 위생 감사 실행
+archgate audit --full-repo --scip auto --format agent
+```
+
+`boundaries.toml`이나 `.git`이 없는 Rust 크레이트에서도 Zero-Config 폴백으로 자동 동작합니다. 단, 명시적 `--config <FILE>` 경로가 존재하지 않으면 즉시 Fail-Closed 오류로 종료합니다.
+
+---
+
+## 명령어 레퍼런스
+
+### 전역 옵션
+
+- `--root <DIR>`: 대상 워크스페이스 루트 경로 (기본값: `.`)
+- `--config <FILE>`: 명시적 `boundaries.toml` 경로 (미존재 시 종료 코드 `1`)
+- `--offline`: Cargo 도구에 `--offline --locked`, `rust-analyzer`에 `CARGO_NET_OFFLINE=true` 강제 주입
+
+### 서브커맨드
+
+| 명령어 | 핵심 역할 | 통과 시 출력 |
+| :--- | :--- | :--- |
+| `init` | 내장 하네스 템플릿 17종 배포 및 드리프트 검사 | JSON 요약 |
+| `boundary` | 크레이트/Zone DAG, `tarjan_scc` 순환, `DDD-001`, Ironclad AST, 잠금 검증 | `OK\n` (3 B) |
+| `fast` | `boundary`, `cargo fmt --check`, `clippy` JSON, `ast-grep` 실행 | `OK\n` (3 B) |
+| `verify` | `fast`, `nextest`/`test`, `--doc`, `cargo doc` 실행 및 영수증 기록 | `OK\n` (3 B) |
+| `mutants` | `cargo mutants --in-diff` 실행 및 `MUT-001..003` 판정 | `OK\n` (3 B) |
+| `audit` | `COH-001..004`, `SHOTGUN-*`, 위생 검사, 베이스라인 래칫 실행 | 1줄 JSON |
+| `deny` | `cargo deny check` 실행 및 실패 시 원본 로그 분리 저장 | `OK\n` (3 B) |
+| `hook` | 고속 `pre-edit`, `pre-cmd`, `post-audit`, `stop` 게이트 | 0 B (무출력) |
+
+<details>
+<summary>서브커맨드별 상세 플래그</summary>
+
+- `init`: `--check`, `--dry-run`, `--force`, `--toolchain <VER>`
+- `boundary`: `--diff` | `--full`, `--max-issues <N>`, `--scope <FILE>`, `--lock-tests`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git <auto|on|off>`
+- `fast`: `--workspace`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
+- `verify`: `--workspace`, `--max-fail-lines <N>`, `--max-assert-chars <N>`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
+- `mutants`: `--mutants-jobs <N>`, `--mutants-timeout <S>`, `--max-mutants <N>`, `--strict-verify`, `--strict-tools`, `--git <auto|on|off>`
+- `audit`: `--touched-only` | `--full-repo`, `--top <N>`, `--max-hygiene <N>`, `--window-days <D>`, `--scip <auto|on|off>`, `--write-baseline` | `--diff-baseline`, `--unlock-config`, `--strict-tools`, `--git <auto|on|off>`, `--format <agent|human>`
+- `deny`: `--strict-tools`
+- `hook`: `<pre-edit|pre-cmd|post-audit|stop>`, `--block-exit-code <N>`, `--input <FILE>`
+
+</details>
+
+### 종료 코드
+
+| 코드 | 의미 |
+| :---: | :--- |
+| `0` | 게이트 통과, 또는 3/3 `ESCALATION.json` 조건 충족으로 `hook stop` 승인 |
+| `1` | 아키텍처, 린트, 테스트, 설정, 드리프트 위반 또는 권한 없는 플래그 거부 |
+| `2` | 훅 차단(`pre-edit`, `pre-cmd`, `stop`) 또는 변이 테스트 실패(`MUT-001`/`MUT-002`) |
+
+---
+
+## 보안 및 Fail-Closed 불변식
+
+- **에이전트 잠금 모드 (`ARCHGATE_AGENT=1`):** `lock_tests`와 `lock_config`를 강제 활성화하고 `--unlock-config`, `--snapshot-update`, `--write-baseline`, `init --force`를 종료 코드 `1`로 즉시 거부함.
+- **정규화 Path Jail:** 아직 생성되지 않은 대상 파일도 디스크 상 가장 깊은 조상 디렉터리를 정규화해 `..` 탈출, 심볼릭 링크, Windows NTFS 정션 우회를 차단함.
+- **Write-Once 범위 계약:** `.agents/.state/scope_contract.json`은 현재 `head_oid`와 정확히 일치해야 하며, 글롭 와일드카드(`*`)와 동일 커밋 내 덮어쓰기를 차단함.
+- **무프로세스 명령 방화벽:** 따옴표/이스케이프, 파이프 셸, `eval`, 명령 치환, 컴파일러 우회 환경변수(`RUSTFLAGS`, `RUSTC_WRAPPER`), 보호 파일 리다이렉션 및 최대 4단계 중첩 `-c`/`-e`를 스캔함.
+- **3/3 Stop 서킷브레이커:** `.archgate/verified_receipt.json`의 `tree_sha256`가 일치할 때까지 미검증 변경을 차단하며, 3회 연속 실패 후 일치하는 `failed_rule`이 기록된 `ESCALATION.json`만 예외 승인함.
+- **무오염 저장소 유지:** 미추적 파일 diff 추출 시 임시 `GIT_INDEX_FILE` 복사본만 사용해 실제 `.git/index`의 SHA-256을 1바이트도 변경하지 않음.
+
+---
+
+## 기여 안내
+
+5-Zone 아키텍처 규칙과 PR 전 검증 절차는 [CONTRIBUTING.md](CONTRIBUTING.md), 버전별 변경 내역은 [CHANGELOG.md](CHANGELOG.md), 보안 취약점 비공개 제보 절차는 [SECURITY.md](SECURITY.md)를 참고해 주시기 바랍니다.
+
+## 라이선스
+
+[Apache License, Version 2.0](LICENSE-APACHE) 또는 [MIT License](LICENSE-MIT) 중 선택하여 사용할 수 있는 듀얼 라이선스입니다.
