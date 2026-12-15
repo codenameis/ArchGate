@@ -12,7 +12,14 @@ max-struct-bools = 2
 
 disallowed-methods = [
     { path = "std::process::exit", reason = "Return Result or ExitCode instead of calling std::process::exit." },
-    { path = "std::env::set_var", reason = "Process-global env mutation is forbidden; inject AgentEnv instead." },
-    { path = "std::env::remove_var", reason = "Process-global env mutation is forbidden; inject AgentEnv instead." },
+    { path = "std::env::set_var", reason = "Process-global env mutation is forbidden; inject typed config." },
+    { path = "std::env::remove_var", reason = "Process-global env mutation is forbidden; inject typed config." },
     { path = "std::thread::sleep", reason = "Avoid arbitrary sleeps; synchronize deterministically." },
 ]
+
+# Optional for async/Tokio crates (uncomment along with await_holding_invalid_type = "deny"):
+# await-holding-invalid-types = [
+#     { path = "tokio::sync::MutexGuard", reason = "Drop async mutex guard before .await to prevent deadlock/starvation." },
+#     { path = "tokio::sync::RwLockReadGuard", reason = "Drop async RwLock read guard before .await." },
+#     { path = "tokio::sync::RwLockWriteGuard", reason = "Drop async RwLock write guard before .await." },
+# ]
