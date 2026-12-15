@@ -15,7 +15,10 @@ pub use proto::{
     RawDocument, RawIndex, RawMetadata, RawOccurrence, RawRelationship, RawSymbolInformation,
     RawToolInfo,
 };
-pub use signature::{ReceiverAccess, parse_receiver_access};
+pub use signature::{
+    ReceiverAccess, ScipTruncateType, classify_scip_use_target_is_trait, parse_receiver_access,
+    resolve_scip_truncate_receiver,
+};
 
 const SYMBOL_ROLE_DEFINITION: i32 = 0x1;
 const REL_REFERENCE: u8 = 0b0001;

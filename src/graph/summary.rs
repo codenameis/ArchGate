@@ -77,6 +77,75 @@ pub struct HelperShatteringMetric {
     pub excessive_params: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnTypeKind {
+    #[default]
+    Other,
+    Vec,
+    String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectCallFact {
+    pub segments: Vec<String>,
+    pub is_self_method: bool,
+    pub unconditional: bool,
+    pub line: usize,
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsWriteCallFact {
+    pub target: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusedParamFact {
+    pub name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProdFnFact {
+    pub name: String,
+    pub owner_type: Option<String>,
+    pub line: usize,
+    pub is_pub: bool,
+    pub is_trait_impl: bool,
+    pub params: Vec<String>,
+    pub direct_calls: Vec<DirectCallFact>,
+    pub direct_fs_writes: Vec<FsWriteCallFact>,
+    pub return_kind: ReturnTypeKind,
+    pub unused_underscore_params: Vec<UnusedParamFact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProdItemKindFact {
+    pub name: String,
+    pub is_trait: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReexportEntry {
+    pub alias: String,
+    pub segments: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnderscoreUseFact {
+    pub segments: Vec<String>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestOnlyImportFact {
+    pub symbol: String,
+    pub line: usize,
+    pub is_late_use: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
     pub prod_lines: usize,
@@ -92,4 +161,20 @@ pub struct LocalAstSummary {
     pub inactive_cfg_idents: BTreeSet<String>,
     pub rule_violations: Vec<RuleViolation>,
     pub helper_shattering: Vec<HelperShatteringMetric>,
+    #[serde(default)]
+    pub prod_fns: Vec<ProdFnFact>,
+    #[serde(default)]
+    pub prod_item_kinds: Vec<ProdItemKindFact>,
+    #[serde(default)]
+    pub reexport_edges: Vec<ReexportEntry>,
+    #[serde(default)]
+    pub underscore_uses: Vec<UnderscoreUseFact>,
+    #[serde(default)]
+    pub test_only_imports: Vec<TestOnlyImportFact>,
+    #[serde(default)]
+    pub security_lexer_line: Option<usize>,
+    #[serde(default)]
+    pub has_metamorphic_matrix_test: bool,
+    #[serde(default)]
+    pub test_imported_modules: Vec<String>,
 }

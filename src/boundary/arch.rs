@@ -7,7 +7,7 @@ use crate::policy::{
     self, BoundariesPolicy, Diagnostic, FileRole, Severity, ZoneConfig, ZoneProfile,
     is_banned_filename,
 };
-use crate::workspace::{WorkspaceDepIndex, workspace_packages};
+use crate::workspace::WorkspaceDepIndex;
 
 use super::cycles::{check_crate_cycles, find_scoped_graph_sccs};
 use super::layout::{
@@ -385,7 +385,7 @@ fn check_workspace_crate_deps(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let dep_index = WorkspaceDepIndex::new(metadata);
-    for pkg in workspace_packages(metadata) {
+    for &pkg in dep_index.packages() {
         let pkg_name = pkg.name.as_str();
         let Some(src_zone) = resolve_zone(policy, pkg_name, pkg_name) else {
             continue;

@@ -30,11 +30,10 @@ pub(super) fn find_scoped_graph_sccs(
 }
 
 pub(super) fn check_crate_cycles(metadata: &Metadata) -> Vec<Diagnostic> {
-    let ws_pkgs = workspace_packages(metadata);
     let dep_index = WorkspaceDepIndex::new(metadata);
 
     let mut edges = Vec::new();
-    for pkg in &ws_pkgs {
+    for &pkg in dep_index.packages() {
         let from = pkg.name.as_str().to_owned();
         for dep in &pkg.dependencies {
             if matches!(dep.kind, DependencyKind::Development) {

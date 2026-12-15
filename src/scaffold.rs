@@ -158,6 +158,11 @@ pub const fn template_count() -> usize {
     TEMPLATES.len()
 }
 
+#[must_use]
+pub fn managed_template_paths() -> Vec<&'static str> {
+    TEMPLATES.iter().map(|spec| spec.dest_rel).collect()
+}
+
 pub fn run_init(
     paths: &WorkspacePaths,
     opts: &ScaffoldOptions,

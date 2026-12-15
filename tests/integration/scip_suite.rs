@@ -260,3 +260,391 @@ fn scip_runner_respects_mode_and_probes_local_rust_analyzer() {
         assert!(matches!(on_err, ScipError::MissingRustAnalyzer));
     }
 }
+
+#[test]
+fn v61_signals_call_triangle_and_cqs_effect_positive_and_negative() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let lib_src = concat!(
+        "fn shared_helper(v: i32) -> i32 { v + 1 }\n",
+        "fn delegate_b(x: i32) -> i32 { shared_helper(x) }\n",
+        "pub fn caller_triangle(z: i32) -> i32 { delegate_b(z) + shared_helper(z) }\n",
+        "pub fn caller_diff_args(z: i32) -> i32 { delegate_b(z) + shared_helper(z + 1) }\n",
+        "pub fn caller_cond(z: i32, flag: bool) -> i32 {\n",
+        "    let extra = if flag { shared_helper(z) } else { 0 };\n",
+        "    delegate_b(z) + extra\n}\n",
+        "fn save_payload(p: &std::path::Path) -> std::io::Result<()> { std::fs::write(p, b\"x\") }\n",
+        "pub fn check_direct_write(p: &std::path::Path) -> std::io::Result<()> { std::fs::write(p, b\"y\") }\n",
+        "pub fn validate_one_hop(p: &std::path::Path) -> std::io::Result<()> { save_payload(p) }\n",
+        "pub fn is_pure_check(v: i32) -> bool { v > 0 }\n",
+    );
+    let repo = make_temp_crate("v61_tri_cqs", &[("src/lib.rs", lib_src)]);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::Off,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.report.status, "issues");
+    let sigs = res.report.signals.unwrap();
+    let tris: Vec<&str> = sigs
+        .iter()
+        .filter(|s| s.rule_id == "SIG-CALL-TRIANGLE-001")
+        .map(|s| s.detail.as_str())
+        .collect();
+    assert_eq!(tris, vec!["caller_triangle -> delegate_b -> shared_helper"]);
+    let cqs: Vec<&str> = sigs
+        .iter()
+        .filter(|s| s.rule_id == "SIG-CQS-EFFECT-001")
+        .map(|s| s.detail.as_str())
+        .collect();
+    assert!(cqs.contains(&"check_direct_write -> std::fs::write"));
+    assert!(cqs.contains(&"validate_one_hop -> save_payload"));
+    assert!(!cqs.iter().any(|d| d.contains("is_pure_check")));
+}
+
+#[test]
+fn v61_signals_cmd_swallow_and_post_truncate_ast_and_display_cap() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let lib_src = concat!(
+        "fn make_list() -> Result<Vec<i32>, ()> { Ok(vec![1, 2, 3]) }\n",
+        "pub fn cmd_cases(out: std::process::Output) -> Result<i32, ()> {\n",
+        "    let _ = out.status.success().then(|| 1);\n",
+        "    let _ = out.status.success().then_some(2);\n",
+        "    if out.status.success() { let _ = 1; }\n",
+        "    if out.status.success() { Ok(0) } else { Err(()) }\n}\n",
+        "pub fn trunc_cases() -> Result<(), ()> {\n",
+        "    let mut direct_vec = vec![1, 2];\n    direct_vec.truncate(1);\n",
+        "    let mut fn_vec = make_list()?;\n    fn_vec.truncate(1);\n",
+        "    let mut ok_str = String::from(\"hello\");\n    ok_str.truncate(2);\n",
+        "    let mut display_vec = vec![1, 2, 3];\n    let _len = display_vec.len();\n    display_vec.truncate(2);\n",
+        "    let mut ext_vec = ext::opaque();\n    ext_vec.truncate(1);\n    Ok(())\n}\n",
+    );
+    let repo = make_temp_crate("v61_expr_ast", &[("src/lib.rs", lib_src)]);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::Off,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 0);
+    let sigs = res.report.signals.unwrap();
+    let cmd_lines: Vec<usize> = sigs
+        .iter()
+        .filter(|s| s.rule_id == "SIG-CMD-SWALLOW-001")
+        .map(|s| s.line)
+        .collect();
+    assert_eq!(cmd_lines, vec![3, 4, 5]);
+    let truncs: Vec<&str> = sigs
+        .iter()
+        .filter(|s| s.rule_id == "SIG-POST-TRUNCATE-001")
+        .map(|s| s.detail.as_str())
+        .collect();
+    assert_eq!(truncs, vec!["direct_vec.truncate()", "fn_vec.truncate()"]);
+    assert!(
+        res.report
+            .skipped
+            .iter()
+            .any(|s| s == "SIG-POST-TRUNCATE-001:src/lib.rs:19:unresolved_receiver_without_scip")
+    );
+}
+
+#[test]
+fn v61_signals_post_truncate_scip_resolution_vec_vs_string() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit_with_scip};
+    use archgate::scip::RawOccurrence;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let lib_src = concat!(
+        "pub fn trunc_ext() {\n",
+        "    let mut ext_vec = ext::opaque();\n",
+        "    ext_vec.truncate(1);\n",
+        "    let mut ext_str = ext::opaque();\n",
+        "    ext_str.truncate(1);\n}\n",
+    );
+    let repo = make_temp_crate("v61_expr_scip", &[("src/lib.rs", lib_src)]);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let raw = RawIndex {
+        metadata: None,
+        documents: vec![RawDocument {
+            relative_path: "src/lib.rs".to_owned(),
+            occurrences: vec![
+                RawOccurrence {
+                    range: vec![2, 12, 20],
+                    symbol: "rust-analyzer cargo alloc 1.0 vec/Vec#truncate().".to_owned(),
+                    ..RawOccurrence::default()
+                },
+                RawOccurrence {
+                    range: vec![4, 12, 20],
+                    symbol: "rust-analyzer cargo alloc 1.0 string/String#truncate().".to_owned(),
+                    ..RawOccurrence::default()
+                },
+            ],
+            ..RawDocument::default()
+        }],
+        external_symbols: Vec::new(),
+    };
+    let mut bytes = Vec::new();
+    raw.encode(&mut bytes).unwrap();
+    let scip_idx = decode_scip_bytes(&bytes).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Auto,
+        git_mode: GitMode::Off,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit_with_scip(&paths, &opts, Some(&scip_idx)).unwrap();
+    assert_eq!(res.exit_code, 0);
+    let truncs: Vec<String> = res
+        .report
+        .signals
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-POST-TRUNCATE-001")
+        .map(|s| s.detail)
+        .collect();
+    assert!(truncs.iter().any(|d| d == "ext_vec.truncate()"));
+    assert!(!truncs.iter().any(|d| d == "ext_str.truncate()"));
+}
+
+#[test]
+fn v61_hygiene_test_only_import_underscore_use_unused_param_and_orphan() {
+    use crate::fixtures::write_file;
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+    use tempfile::TempDir;
+
+    let repo = TempDir::new().unwrap();
+    let fixtures = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"v61_hyg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep_crate = { path = \"dep_crate\" }\n",
+        ),
+        (
+            "dep_crate/Cargo.toml",
+            "[package]\nname=\"dep_crate\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        ),
+        ("dep_crate/src/lib.rs", "pub struct ExtNonTrait;\n"),
+        (
+            "src/types_mod.rs",
+            "pub struct NotATrait;\npub trait RealTrait { fn tm(&self, v: i32); }\n",
+        ),
+        ("src/lex.rs", "pub fn test_helper() {}\n"),
+        (
+            "src/other.rs",
+            "use crate::types_mod::{NotATrait, RealTrait};\npub fn keep_shared() { let _n = NotATrait; }\npub struct S;\nimpl RealTrait for S { fn tm(&self, _ok: i32) {} }\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod lex;\npub mod other;\npub mod types_mod;\nuse dep_crate as _;\nuse crate::types_mod::NotATrait as _;\nuse crate::types_mod::RealTrait as _;\nuse crate::lex::test_helper;\nfn priv_bad(_unused: i32) {}\npub(crate) fn crate_bad(_unused_c: i32) {}\npub(super) fn sup_bad(_unused_s: i32) {}\npub fn pub_ok(_ok_pub: i32) {}\nuse crate::other::keep_shared;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses() { super::test_helper(); super::keep_shared(); }\n}\n",
+        ),
+        (".agents/orphan.md", "orphan"),
+        (".agents/.state/runtime.json", "{}"),
+        (".agents/hooks.json", "{}"),
+    ];
+    for (rel, body) in fixtures {
+        write_file(repo.path(), rel, body);
+    }
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0);
+    let hygs = res.report.hygiene;
+    let has = |k: &str, sym: &str| hygs.iter().any(|h| h.kind == k && h.symbol.contains(sym));
+    assert!(has("HYG-TEST-ONLY-IMPORT-001", "test_helper"));
+    assert!(has("HYG-TEST-ONLY-IMPORT-001", "keep_shared"));
+    assert!(has("HYG-DEAD-UNDERSCORE-USE-001", "dep_crate"));
+    assert!(has("HYG-DEAD-UNDERSCORE-USE-001", "NotATrait"));
+    assert!(!has("HYG-DEAD-UNDERSCORE-USE-001", "RealTrait"));
+    assert!(has("HYG-UNUSED-PRIV-PARAM-001", "_unused"));
+    assert!(has("HYG-UNUSED-PRIV-PARAM-001", "_unused_c"));
+    assert!(has("HYG-UNUSED-PRIV-PARAM-001", "_unused_s"));
+    assert!(!has("HYG-UNUSED-PRIV-PARAM-001", "_ok_pub"));
+    assert!(!has("HYG-UNUSED-PRIV-PARAM-001", "_ok"));
+    assert!(has("HYG-HARNESS-ORPHAN-001", ".agents/orphan.md"));
+    assert!(!has(
+        "HYG-HARNESS-ORPHAN-001",
+        ".agents/.state/runtime.json"
+    ));
+    assert!(!has("HYG-HARNESS-ORPHAN-001", ".agents/hooks.json"));
+}
+
+#[test]
+fn v61_hygiene_scip_underscore_use_resolution() {
+    use crate::fixtures::write_file;
+    use archgate::audit::{
+        AuditFormat, AuditOptions, AuditScopeMode, HygieneFinding, run_audit, run_audit_with_scip,
+    };
+    use archgate::{scip::RawOccurrence, vcs::GitMode, workspace::AgentEnv};
+    use tempfile::TempDir;
+
+    let repo = TempDir::new().unwrap();
+    let r = repo.path();
+    let dep_toml = "[package]\nname=\"dep_crate\"\nversion=\"0.1.0\"\nedition=\"2024\"\n";
+    let root_toml = "[package]\nname=\"v61_hyg_b\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\ndep_crate={path=\"dep_crate\"}\n";
+    let dep_lib = "pub struct ExtNonTrait;\npub trait ExtTrait {}\n";
+    let root_lib = "use dep_crate::ExtNonTrait as _;\nuse dep_crate::ExtTrait as _;\n";
+    write_file(r, "Cargo.toml", root_toml);
+    write_file(r, "dep_crate/Cargo.toml", dep_toml);
+    write_file(r, "dep_crate/src/lib.rs", dep_lib);
+    write_file(r, "src/lib.rs", root_lib);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::Off,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let has_dead = |hyg: &[HygieneFinding], s: &str| {
+        hyg.iter()
+            .any(|h| h.kind == "HYG-DEAD-UNDERSCORE-USE-001" && h.symbol.contains(s))
+    };
+    assert!(!has_dead(
+        &run_audit(&paths, &opts).unwrap().report.hygiene,
+        "ExtNonTrait"
+    ));
+    let (occurrences, symbols): (Vec<_>, Vec<_>) =
+        [("ExtNonTrait", 0, 15, 26, 49), ("ExtTrait", 1, 15, 23, 53)]
+            .into_iter()
+            .map(|(n, ln, c0, c1, k)| {
+                (
+                    RawOccurrence {
+                        range: vec![ln, c0, c1],
+                        symbol: format!("dep_crate {n}#"),
+                        ..RawOccurrence::default()
+                    },
+                    RawSymbolInformation {
+                        symbol: format!("dep_crate {n}#"),
+                        kind: k,
+                        display_name: n.to_owned(),
+                        ..RawSymbolInformation::default()
+                    },
+                )
+            })
+            .unzip();
+    let raw = RawIndex {
+        documents: vec![RawDocument {
+            relative_path: "src/lib.rs".to_owned(),
+            occurrences,
+            symbols,
+            ..RawDocument::default()
+        }],
+        ..RawIndex::default()
+    };
+    let mut bytes = Vec::new();
+    raw.encode(&mut bytes).unwrap();
+    let scip_idx = decode_scip_bytes(&bytes).unwrap();
+    let with_scip = run_audit_with_scip(
+        &paths,
+        &AuditOptions {
+            scip_mode: ScipMode::Auto,
+            ..opts
+        },
+        Some(&scip_idx),
+    )
+    .unwrap();
+    assert!(has_dead(&with_scip.report.hygiene, "ExtNonTrait"));
+    assert!(!has_dead(&with_scip.report.hygiene, "ExtTrait"));
+}
+
+#[test]
+fn v61_hygiene_baseline_ratchet_and_lexer_matrix_clear() {
+    use crate::fixtures::write_file;
+    use archgate::audit::{
+        AuditBaselineMode, AuditFormat, AuditOptions, AuditScopeMode, run_audit,
+    };
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+    use tempfile::TempDir;
+
+    let lex_base = "pub fn norm(s: &str) -> String { for c in s.chars() { if c == '\\\\' {} } s.replace('\\\\', \"/\") }\n";
+    let repo = TempDir::new().unwrap();
+    write_file(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"v61_hyg_c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(repo.path(), "src/lex.rs", lex_base);
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "pub mod lex;\nfn priv_bad(_u: i32) {}\n",
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::Off,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert!(
+        res.report
+            .signals
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|s| s.rule_id == "SIG-SECURITY-LEXER-MATRIX-001" && s.file == "src/lex.rs")
+    );
+    let write_opts = AuditOptions {
+        baseline_mode: AuditBaselineMode::Write,
+        unlock_config: true,
+        agent_env: AgentEnv::new(false),
+        ..opts.clone()
+    };
+    run_audit(&paths, &write_opts).unwrap();
+    let diff_opts = AuditOptions {
+        baseline_mode: AuditBaselineMode::Diff,
+        ..opts.clone()
+    };
+    let clean = run_audit(&paths, &diff_opts).unwrap();
+    assert_eq!(clean.report.status, "ok");
+    assert_eq!(clean.report.hygiene.len(), 0);
+    assert_eq!(clean.report.signals.unwrap().len(), 0);
+    let lex_matrix = format!(
+        "{lex_base}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn matrix() {{ for s in [\"\\\\\", \"/\"] {{ for q in [\"\\\"\", \"'\"] {{ let _ = (s, q); }} }} }}\n}}\n"
+    );
+    write_file(repo.path(), "src/lex.rs", &lex_matrix);
+    let fixed = run_audit(&paths, &opts).unwrap();
+    assert!(
+        !fixed
+            .report
+            .signals
+            .unwrap()
+            .iter()
+            .any(|s| s.rule_id == "SIG-SECURITY-LEXER-MATRIX-001")
+    );
+}

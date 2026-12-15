@@ -1,5 +1,8 @@
 mod dual_loc;
 mod extract;
+mod fn_facts;
+mod lexer_facts;
+mod module_facts;
 mod normalize;
 mod prod_cheating;
 pub mod rules;
@@ -27,8 +30,10 @@ use crate::workspace::{
 
 pub use extract::parse_local_ast_summary;
 pub use summary::{
-    FnSpan, HelperShatteringMetric, LocalAstSummary, ModDecl, PubStructField, RestrictedPubSymbol,
-    RuleViolation, TypeMutSummary, UseEdge, UseGlobKind,
+    DirectCallFact, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary, ModDecl,
+    ProdFnFact, ProdItemKindFact, PubStructField, ReexportEntry, RestrictedPubSymbol,
+    ReturnTypeKind, RuleViolation, TestOnlyImportFact, TypeMutSummary, UnderscoreUseFact,
+    UnusedParamFact, UseEdge, UseGlobKind,
 };
 
 #[derive(Debug, Error)]
@@ -57,7 +62,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 3;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {

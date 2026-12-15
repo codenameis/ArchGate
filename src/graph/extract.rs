@@ -46,6 +46,9 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
         .extend(check_prod_test_cheating(&ast));
     summary.rule_violations.extend(check_fake_tests(&ast));
     summary.helper_shattering = analyze_helper_shattering(&ast);
+    super::fn_facts::extract_fn_facts(&ast, &mut summary);
+    super::module_facts::extract_module_facts(&ast, &mut summary);
+    super::lexer_facts::extract_lexer_facts(&ast, &mut summary);
     Ok(summary)
 }
 

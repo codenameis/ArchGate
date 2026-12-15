@@ -1,14 +1,16 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkspaceDepIndex<'a> {
+    packages: Vec<&'a cargo_metadata::Package>,
     manifest_to_pkg: std::collections::BTreeMap<String, &'a cargo_metadata::Package>,
     by_name: std::collections::BTreeMap<&'a str, &'a cargo_metadata::Package>,
 }
 
 impl<'a> WorkspaceDepIndex<'a> {
     pub(crate) fn new(metadata: &'a cargo_metadata::Metadata) -> Self {
+        let packages = workspace_packages(metadata);
         let mut manifest_to_pkg = std::collections::BTreeMap::new();
         let mut by_name = std::collections::BTreeMap::new();
-        for pkg in workspace_packages(metadata) {
+        for &pkg in &packages {
             by_name.insert(pkg.name.as_str(), pkg);
             if let Some(dir) = pkg.manifest_path.parent() {
                 let clean = super::strip_windows_verbatim_prefix(dir.as_std_path().to_path_buf());
@@ -17,9 +19,14 @@ impl<'a> WorkspaceDepIndex<'a> {
             }
         }
         Self {
+            packages,
             manifest_to_pkg,
             by_name,
         }
+    }
+
+    pub(crate) fn packages(&self) -> &[&'a cargo_metadata::Package] {
+        &self.packages
     }
 
     pub(crate) fn resolve(

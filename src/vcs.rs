@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::policy::NetworkMode;
 use crate::workspace::{
     WorkspaceDepIndex, WorkspaceError, WorkspacePaths, load_workspace_metadata, normalize_rel_path,
-    path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages,
+    path_to_slash_string, strip_windows_verbatim_prefix,
 };
 
 use nogit::is_excluded_vcs_path;
@@ -198,9 +198,10 @@ pub(crate) fn dirty_packages_and_rdeps_with_metadata(
     metadata: &Metadata,
     dirty_files: &BTreeSet<String>,
 ) -> Result<DirtyPackages, VcsError> {
-    let ws_pkgs = workspace_packages(metadata);
+    let dep_index = WorkspaceDepIndex::new(metadata);
+    let ws_pkgs = dep_index.packages();
     let mut pkg_dirs: Vec<(String, String)> = Vec::with_capacity(ws_pkgs.len());
-    for pkg in &ws_pkgs {
+    for pkg in ws_pkgs {
         let manifest_dir = strip_windows_verbatim_prefix(
             pkg.manifest_path
                 .parent()
@@ -222,8 +223,7 @@ pub(crate) fn dirty_packages_and_rdeps_with_metadata(
         }
     }
 
-    let dep_index = WorkspaceDepIndex::new(metadata);
-    let rdeps_adj = build_rdeps_adj(&ws_pkgs, &dep_index);
+    let rdeps_adj = build_rdeps_adj(ws_pkgs, &dep_index);
     let transitive_workspace_rdeps = collect_transitive_rdeps(&dirty_pkgs, &rdeps_adj);
     Ok(DirtyPackages {
         dirty_pkgs,

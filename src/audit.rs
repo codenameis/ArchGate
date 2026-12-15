@@ -1,7 +1,13 @@
 mod baseline;
+mod expr_signals;
+mod graph_signals;
 mod hygiene;
+mod hygiene_rules;
+mod mod_index;
+mod report;
 mod shotgun;
 mod signals;
+mod truncate_signal;
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -127,19 +133,16 @@ pub struct AuditResult {
     pub report: AuditReport,
 }
 
-enum AuditContext {
-    ZeroTouched(Box<AuditResult>),
-    Ready {
-        graph: WorkspaceGraph,
-        dirty_prod: Option<BTreeSet<String>>,
-    },
+struct PreparedAudit {
+    graph: WorkspaceGraph,
+    dirty_prod: Option<BTreeSet<String>>,
 }
 
 fn prepare_audit_context_with_ctx(
     paths: &WorkspacePaths,
     opts: &AuditOptions,
     ctx: &WorkspaceContext,
-) -> Result<AuditContext, AuditError> {
+) -> Result<Option<PreparedAudit>, AuditError> {
     if opts.baseline_mode == AuditBaselineMode::Write {
         opts.agent_env
             .check_privileged_action(PrivilegedAction::WriteBaseline)?;
@@ -153,19 +156,17 @@ fn prepare_audit_context_with_ctx(
         let dirty = ctx.vcs.dirty_files(paths)?;
         let prod = filter_dirty_prod(&dirty, &graph);
         if prod.is_empty() && opts.baseline_mode != AuditBaselineMode::Write {
-            return Ok(AuditContext::ZeroTouched(Box::new(
-                build_zero_touched_result(opts.format)?,
-            )));
+            return Ok(None);
         }
-        Ok(AuditContext::Ready {
+        Ok(Some(PreparedAudit {
             graph,
             dirty_prod: Some(prod),
-        })
+        }))
     } else {
-        Ok(AuditContext::Ready {
+        Ok(Some(PreparedAudit {
             graph,
             dirty_prod: None,
-        })
+        }))
     }
 }
 
@@ -179,9 +180,10 @@ pub(crate) fn run_audit_with_ctx(
     opts: &AuditOptions,
     ctx: &WorkspaceContext,
 ) -> Result<AuditResult, AuditError> {
-    let (graph, dirty_prod) = match prepare_audit_context_with_ctx(paths, opts, ctx)? {
-        AuditContext::ZeroTouched(early) => return Ok(*early),
-        AuditContext::Ready { graph, dirty_prod } => (graph, dirty_prod),
+    let Some(PreparedAudit { graph, dirty_prod }) =
+        prepare_audit_context_with_ctx(paths, opts, ctx)?
+    else {
+        return report::build_zero_touched_result(opts.format);
     };
 
     let scip_status = scip::run_rust_analyzer_scip(
@@ -192,22 +194,22 @@ pub(crate) fn run_audit_with_ctx(
             network: opts.network,
         },
     )?;
-
-    let scip_exec = match &scip_status {
-        ScipStatus::Loaded(idx) => AuditScipExec {
-            index: Some(idx),
-            label: "loaded",
-            skipped: Vec::new(),
-        },
-        ScipStatus::SkippedNoScip { .. } => AuditScipExec {
-            index: None,
-            label: "skipped_no_scip",
-            skipped: if opts.scip_mode == ScipMode::Off {
+    let (index, label, skipped) = match &scip_status {
+        ScipStatus::Loaded(idx) => (Some(idx), "loaded", Vec::new()),
+        ScipStatus::SkippedNoScip { .. } => (
+            None,
+            "skipped_no_scip",
+            if opts.scip_mode == ScipMode::Off {
                 Vec::new()
             } else {
                 vec!["rust-analyzer".to_owned()]
             },
-        },
+        ),
+    };
+    let scip_exec = AuditScipExec {
+        index,
+        label,
+        skipped,
     };
     execute_audit_core(paths, opts, ctx, &graph, dirty_prod.as_ref(), scip_exec)
 }
@@ -218,19 +220,18 @@ pub fn run_audit_with_scip(
     injected_scip: Option<&ScipIndex>,
 ) -> Result<AuditResult, AuditError> {
     let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
-    let (graph, dirty_prod) = match prepare_audit_context_with_ctx(paths, opts, &ctx)? {
-        AuditContext::ZeroTouched(early) => return Ok(*early),
-        AuditContext::Ready { graph, dirty_prod } => (graph, dirty_prod),
-    };
-
-    let label = if injected_scip.is_some() {
-        "loaded"
-    } else {
-        "skipped_no_scip"
+    let Some(PreparedAudit { graph, dirty_prod }) =
+        prepare_audit_context_with_ctx(paths, opts, &ctx)?
+    else {
+        return report::build_zero_touched_result(opts.format);
     };
     let scip_exec = AuditScipExec {
         index: injected_scip,
-        label,
+        label: if injected_scip.is_some() {
+            "loaded"
+        } else {
+            "skipped_no_scip"
+        },
         skipped: Vec::new(),
     };
     execute_audit_core(paths, opts, &ctx, &graph, dirty_prod.as_ref(), scip_exec)
@@ -246,17 +247,21 @@ type StreamedProd = (
     cohesion::CohesionReport,
     std::collections::BTreeMap<String, String>,
     Vec<SignalFinding>,
+    BTreeSet<String>,
 );
 
 fn stream_prod_files(
     paths: &WorkspacePaths,
     graph: &WorkspaceGraph,
+    mod_idx: &mod_index::WorkspaceModIndex<'_>,
     scope_files: Option<&BTreeSet<String>>,
     scip: Option<&ScipIndex>,
 ) -> StreamedProd {
     let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip, scope_files);
     let mut restricted_mods = std::collections::BTreeMap::new();
     let mut signals = Vec::new();
+    let mut extra_skipped = BTreeSet::new();
+    let ret_table = mod_index::WorkspaceReturnTable::new(graph, mod_idx);
     let need_all_prod = scip.is_some();
 
     for (rel_path, analyzed) in &graph.files {
@@ -282,11 +287,23 @@ fn stream_prod_files(
         }
         if in_scope {
             signals::inspect_file_signals(rel_path, &ast, &mut signals);
+            expr_signals::inspect_file_expr_signals(
+                rel_path,
+                &ast,
+                &ret_table,
+                scip,
+                &mut signals,
+                &mut extra_skipped,
+            );
         }
     }
 
-    signals::sort_signals(&mut signals);
-    (cohesion_stream.finish(), restricted_mods, signals)
+    (
+        cohesion_stream.finish(),
+        restricted_mods,
+        signals,
+        extra_skipped,
+    )
 }
 
 fn execute_audit_core(
@@ -298,10 +315,12 @@ fn execute_audit_core(
     scip_exec: AuditScipExec<'_>,
 ) -> Result<AuditResult, AuditError> {
     let policy_mode = baseline::resolve_policy_mode_with_metadata(paths, &ctx.metadata)?;
-    let (cohesion_rep, restricted_mods, mut signals) =
-        stream_prod_files(paths, graph, scope_files, scip_exec.index);
+    let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
+    let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
+        stream_prod_files(paths, graph, &mod_idx, scope_files, scip_exec.index);
+    graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
+    signals::sort_signals(&mut signals);
     let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
-
     let hist_opts = GitHistoryOptions {
         window_days: opts.window_days,
         git_mode: opts.git_mode,
@@ -316,7 +335,6 @@ fn execute_audit_core(
         &coh003_pairs,
         scope_files,
     );
-
     let now_secs = opts.now_unix_secs.unwrap_or_else(current_unix_seconds);
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
         paths,
@@ -328,91 +346,34 @@ fn execute_audit_core(
         now_unix_secs: now_secs,
         git_mode: opts.git_mode,
     })?;
-    let mut cohesion = cohesion_rep.findings;
-    let ratchet = match opts.baseline_mode {
-        AuditBaselineMode::Write => {
-            baseline::write_baseline(paths, &cohesion, &shotgun, &hygiene, &signals)?;
-            None
-        }
-        AuditBaselineMode::Diff => Some(baseline::apply_baseline_diff(
-            paths,
-            &mut cohesion,
-            &mut shotgun,
-            &mut hygiene,
-            &mut signals,
-        )?),
-        AuditBaselineMode::None => None,
+    let v61_ctx = hygiene_rules::V61HygieneCtx {
+        graph,
+        metadata: &ctx.metadata,
+        mod_idx: &mod_idx,
+        scip: scip_exec.index,
+        scope_files,
     };
-
-    let has_blocking_issues = !(cohesion.is_empty()
-        && shotgun.is_empty()
-        && hygiene.iter().all(|h| h.kind == "file_bloat"));
-    let has_any_findings = has_blocking_issues || !hygiene.is_empty() || !signals.is_empty();
-
-    shotgun.truncate(opts.top);
-    hygiene.truncate(opts.max_hygiene);
+    hygiene_rules::append_v61_hygiene(paths, &v61_ctx, &mut hygiene)?;
+    hygiene.sort_by(|a, b| {
+        (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
+    });
     shotgun::attach_hot_fns(paths, &ctx.vcs, &mut shotgun, &hist_opts)?;
-    let report = AuditReport {
-        status: if has_any_findings { "issues" } else { "ok" }.to_owned(),
-        touched: None,
-        policy_mode: Some(policy_mode),
-        git_mode: Some(git_mode_label(history.status).to_owned()),
-        scip: scip_exec.label.to_owned(),
-        skipped: scip_exec.skipped,
-        cohesion,
+    let mut skipped = scip_exec.skipped;
+    for item in extra_skipped {
+        if !skipped.contains(&item) {
+            skipped.push(item);
+        }
+    }
+    let collected = report::CollectedAuditFindings {
+        cohesion: cohesion_rep.findings,
         shotgun,
         hygiene,
-        signals: Some(signals),
-        ratchet,
+        signals,
+        skipped,
+        policy_mode,
+        git_status: history.status,
     };
-
-    let output = format_audit_output(&report, opts.format)?;
-    Ok(AuditResult {
-        exit_code: u8::from(has_blocking_issues),
-        output,
-        report,
-    })
-}
-
-fn build_zero_touched_result(format: AuditFormat) -> Result<AuditResult, AuditError> {
-    let report = AuditReport {
-        status: "ok".to_owned(),
-        touched: Some(0),
-        policy_mode: None,
-        git_mode: None,
-        scip: "skipped_no_changes".to_owned(),
-        skipped: Vec::new(),
-        cohesion: Vec::new(),
-        shotgun: Vec::new(),
-        hygiene: Vec::new(),
-        signals: None,
-        ratchet: None,
-    };
-    let output = format_audit_output(&report, format)?;
-    Ok(AuditResult {
-        exit_code: 0,
-        output,
-        report,
-    })
-}
-
-fn format_audit_output(report: &AuditReport, format: AuditFormat) -> Result<String, AuditError> {
-    match format {
-        AuditFormat::Agent => {
-            let mut line = serde_json::to_string(report)?;
-            line.push('\n');
-            Ok(line)
-        }
-        AuditFormat::Human => Ok(format!(
-            "status={} scip={} cohesion={} shotgun={} hygiene={} signals={}\n",
-            report.status,
-            report.scip,
-            report.cohesion.len(),
-            report.shotgun.len(),
-            report.hygiene.len(),
-            report.signals.as_ref().map_or(0, Vec::len),
-        )),
-    }
+    report::finalize_audit_report(paths, opts, scip_exec.label, collected)
 }
 
 fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeSet<String> {
@@ -423,15 +384,6 @@ fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeS
             .is_some_and(|f| f.role == FileRole::Prod)
     };
     dirty.iter().filter(is_prod).cloned().collect()
-}
-
-const fn git_mode_label(status: git_history::GitHistoryStatus) -> &'static str {
-    match status {
-        git_history::GitHistoryStatus::Available => "git",
-        git_history::GitHistoryStatus::NoGit => "nogit",
-        git_history::GitHistoryStatus::UnbornHead => "unborn",
-        git_history::GitHistoryStatus::Disabled => "off",
-    }
 }
 
 fn current_unix_seconds() -> i64 {
