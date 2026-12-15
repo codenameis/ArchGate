@@ -1,7 +1,10 @@
+mod dual_loc;
 mod extract;
 mod normalize;
+mod prod_cheating;
 pub mod rules;
 mod shattering;
+mod summary;
 mod test_assertions;
 mod test_checks;
 mod walk;
@@ -10,19 +13,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use cargo_metadata::{MetadataCommand, Package, PackageId, TargetKind};
+use cargo_metadata::{Metadata, Package, TargetKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use walkdir::WalkDir;
 
-use crate::policy::{FileRole, LocalAstSummary, ModDecl};
+use crate::policy::{FileRole, NetworkMode};
 use crate::workspace::{
-    self, WorkspaceError, WorkspacePaths, encode_hex, path_to_slash_string,
-    strip_windows_verbatim_prefix,
+    self, WorkspaceError, WorkspacePaths, encode_hex, load_workspace_metadata,
+    path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages,
 };
 
 pub use extract::parse_local_ast_summary;
+pub use summary::{
+    FnSpan, HelperShatteringMetric, LocalAstSummary, ModDecl, PubStructField, RestrictedPubSymbol,
+    RuleViolation, TypeMutSummary, UseEdge, UseGlobKind,
+};
 
 #[derive(Debug, Error)]
 pub enum GraphError {
@@ -50,7 +57,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 2;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {
@@ -106,6 +113,14 @@ struct GraphWalkState {
 }
 
 pub fn analyze_workspace(paths: &WorkspacePaths) -> Result<WorkspaceGraph, GraphError> {
+    let metadata = load_workspace_metadata(&paths.root, NetworkMode::Online)?;
+    analyze_workspace_with_metadata(paths, &metadata)
+}
+
+pub(crate) fn analyze_workspace_with_metadata(
+    paths: &WorkspacePaths,
+    metadata: &Metadata,
+) -> Result<WorkspaceGraph, GraphError> {
     let mut state = GraphWalkState {
         disk_cache: load_ast_cache(&paths.ast_cache)?,
         parsed_files: BTreeMap::new(),
@@ -116,16 +131,7 @@ pub fn analyze_workspace(paths: &WorkspacePaths) -> Result<WorkspaceGraph, Graph
         cache_misses: 0,
     };
 
-    let metadata = MetadataCommand::new()
-        .no_deps()
-        .current_dir(&paths.root)
-        .exec()?;
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
-    let ws_pkgs: Vec<&Package> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
-        .collect();
+    let ws_pkgs = workspace_packages(metadata);
 
     traverse_workspace_targets(paths, &ws_pkgs, &mut state)?;
     let discovered = discover_package_rs_files(paths, &ws_pkgs)?;

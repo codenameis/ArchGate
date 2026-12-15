@@ -11,8 +11,8 @@ use crate::scaffold::{OverwritePolicy, ScaffoldMode, ScaffoldOptions};
 use crate::workspace::AgentEnv;
 
 use super::analysis_args::{
-    AuditArgs, CliGitMode, DenyArgs, FastArgs, MutantsArgs, VerifyArgs, boundary_network,
-    boundary_strictness, cli_git_to_git,
+    AuditArgs, CliGitMode, DenyArgs, FastArgs, MutantsArgs, VerifyArgs, cli_git_to_git,
+    network_mode, tool_strictness,
 };
 
 #[derive(Debug, Parser)]
@@ -153,19 +153,11 @@ struct BoundaryScopeFlags {
 }
 
 #[derive(Debug, Args)]
-struct BoundaryLockFlags {
-    #[arg(long)]
-    lock_tests: bool,
+struct BoundaryConfigLockFlags {
     #[arg(long, conflicts_with = "unlock_config")]
     lock_config: bool,
-}
-
-#[derive(Debug, Args)]
-struct BoundaryPrivilegedFlags {
     #[arg(long, conflicts_with = "lock_config")]
     unlock_config: bool,
-    #[arg(long)]
-    snapshot_update: bool,
 }
 
 #[derive(Debug, Args)]
@@ -185,9 +177,9 @@ pub(super) struct BoundaryArgs {
     #[arg(long, value_name = "FILE")]
     scope: Option<PathBuf>,
     #[command(flatten)]
-    locks: BoundaryLockFlags,
-    #[command(flatten)]
-    privileged: BoundaryPrivilegedFlags,
+    config_lock: BoundaryConfigLockFlags,
+    #[arg(long)]
+    snapshot_update: bool,
     #[command(flatten)]
     baseline: BoundaryBaselineFlags,
     #[arg(long)]
@@ -225,19 +217,18 @@ impl BoundaryArgs {
         } else {
             BoundaryMode::Diff
         };
-        let config_lock = if self.privileged.unlock_config {
+        let config_lock = if self.config_lock.unlock_config {
             ConfigLockRequest::Unlock
-        } else if self.locks.lock_config {
+        } else if self.config_lock.lock_config {
             ConfigLockRequest::Lock
         } else {
             ConfigLockRequest::DefaultLocked
         };
-        let snapshot = if self.privileged.snapshot_update {
+        let snapshot = if self.snapshot_update {
             SnapshotAction::Update
         } else {
             SnapshotAction::Keep
         };
-        let _ = self.locks.lock_tests;
         BoundaryOptions {
             mode,
             max_issues: self.max_issues,
@@ -249,8 +240,8 @@ impl BoundaryArgs {
             lock_tests: true,
             config_lock,
             snapshot,
-            strict_tools: boundary_strictness(self.strict_tools),
-            network: boundary_network(offline),
+            strict_tools: tool_strictness(self.strict_tools),
+            network: network_mode(offline),
             git_mode: cli_git_to_git(self.git),
             agent_env,
         }

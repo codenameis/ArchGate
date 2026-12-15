@@ -1,20 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
-use cargo_metadata::{DependencyKind, Metadata, Package, PackageId};
+use cargo_metadata::{DependencyKind, Metadata, TargetKind};
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use crate::policy::{self, Diagnostic, Severity};
-use crate::workspace::WorkspacePaths;
+use crate::policy::{self, Diagnostic, NetworkMode, Severity, ToolStrictness};
+use crate::workspace::{WorkspaceDepIndex, WorkspacePaths, workspace_packages};
 
 use super::layout::ModuleGraphEdge;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolStrictness {
-    Lenient,
-    Strict,
-}
 
 struct SccDiagnostic {
     diagnostic: Diagnostic,
@@ -36,22 +30,8 @@ pub(super) fn find_scoped_graph_sccs(
 }
 
 pub(super) fn check_crate_cycles(metadata: &Metadata) -> Vec<Diagnostic> {
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
-    let ws_pkgs: Vec<&Package> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
-        .collect();
-
-    let mut name_set: BTreeSet<String> = BTreeSet::new();
-    let mut manifest_to_name: BTreeMap<String, String> = BTreeMap::new();
-    for pkg in &ws_pkgs {
-        let pkg_name = pkg.name.as_str().to_owned();
-        name_set.insert(pkg_name.clone());
-        if let Some(dir) = pkg.manifest_path.parent() {
-            manifest_to_name.insert(dir.as_str().replace('\\', "/"), pkg_name);
-        }
-    }
+    let ws_pkgs = workspace_packages(metadata);
+    let dep_index = WorkspaceDepIndex::new(metadata);
 
     let mut edges = Vec::new();
     for pkg in &ws_pkgs {
@@ -60,22 +40,10 @@ pub(super) fn check_crate_cycles(metadata: &Metadata) -> Vec<Diagnostic> {
             if matches!(dep.kind, DependencyKind::Development) {
                 continue;
             }
-            let target = dep
-                .path
-                .as_ref()
-                .and_then(|p| {
-                    manifest_to_name
-                        .get(&p.as_str().replace('\\', "/"))
-                        .cloned()
-                })
-                .or_else(|| {
-                    (dep.source.is_none() && name_set.contains(dep.name.as_str()))
-                        .then(|| dep.name.clone())
-                });
-            if let Some(to) = target {
+            if let Some(target_pkg) = dep_index.resolve(dep) {
                 edges.push(ModuleGraphEdge {
                     from_mod: from.clone(),
-                    to_mod: to,
+                    to_mod: target_pkg.name.as_str().to_owned(),
                     weight: 1,
                     from_file: format!("{from}/Cargo.toml"),
                     line: 1,
@@ -166,6 +134,7 @@ pub(super) fn run_cargo_modules_acyclic(
     paths: &WorkspacePaths,
     metadata: &Metadata,
     strict_tools: ToolStrictness,
+    network: NetworkMode,
     skipped_tools: &mut Vec<String>,
 ) -> Vec<Diagnostic> {
     let available = Command::new("cargo-modules")
@@ -189,26 +158,18 @@ pub(super) fn run_cargo_modules_acyclic(
         return Vec::new();
     }
 
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
     let mut diagnostics = Vec::new();
-    for pkg in &metadata.packages {
-        if !ws_ids.contains(&pkg.id)
-            || !pkg.targets.iter().any(|t| {
-                t.kind
-                    .iter()
-                    .any(|k| matches!(k, cargo_metadata::TargetKind::Lib))
-            })
+    for pkg in workspace_packages(metadata) {
+        if !pkg
+            .targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| matches!(k, TargetKind::Lib)))
         {
             continue;
         }
+        let args = cargo_modules_dep_args(pkg.name.as_str(), network);
         let Ok(out) = Command::new("cargo-modules")
-            .args([
-                "dependencies",
-                "-p",
-                pkg.name.as_str(),
-                "--lib",
-                "--acyclic",
-            ])
+            .args(&args)
             .current_dir(&paths.root)
             .output()
         else {
@@ -233,4 +194,37 @@ pub(super) fn run_cargo_modules_acyclic(
         }
     }
     diagnostics
+}
+
+fn cargo_modules_dep_args(pkg_name: &str, network: NetworkMode) -> Vec<&str> {
+    let mut args = vec!["dependencies", "-p", pkg_name, "--lib", "--acyclic"];
+    if network == NetworkMode::Offline {
+        args.push("--offline");
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cargo_modules_dep_args;
+    use crate::policy::NetworkMode;
+
+    #[test]
+    fn cargo_modules_args_include_offline_when_requested() {
+        assert_eq!(
+            cargo_modules_dep_args("demo", NetworkMode::Offline),
+            vec![
+                "dependencies",
+                "-p",
+                "demo",
+                "--lib",
+                "--acyclic",
+                "--offline"
+            ]
+        );
+        assert_eq!(
+            cargo_modules_dep_args("demo", NetworkMode::Online),
+            vec!["dependencies", "-p", "demo", "--lib", "--acyclic"]
+        );
+    }
 }

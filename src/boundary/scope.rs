@@ -78,10 +78,7 @@ fn check_append_only_on_dirty(
         }
         let before = vcs.head_file_contents(paths, rel)?;
         let after = read_optional_file(&paths.root.join(rel))?;
-        let is_dedicated = rel.starts_with("tests/")
-            || rel.contains("/tests/")
-            || rel.ends_with("_tests.rs")
-            || rel.ends_with("_test.rs");
+        let is_dedicated = crate::workspace::is_dedicated_test_file(rel);
 
         if before.is_none() && after.is_none() {
             continue;

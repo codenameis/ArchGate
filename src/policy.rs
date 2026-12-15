@@ -1,8 +1,7 @@
-pub mod baseline;
-pub mod cargo_lock;
-pub mod pre_edit;
+mod baseline;
+mod cargo_lock;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -13,10 +12,41 @@ pub use baseline::{
 };
 pub use cargo_lock::{
     BANNED_FILENAMES, CargoLockError, ProtectedPathKind, RUNTIME_ARTIFACTS, check_cargo_toml_lock,
-    classify_protected_path, is_banned_filename, is_child_super_target, is_protected_path,
-    is_runtime_artifact, is_same_component_pair,
+    classify_protected_path, is_banned_filename, is_protected_path, is_runtime_artifact,
 };
-pub use pre_edit::{PreEditError, ReconstructedEdit, extract_payload_path, reconstruct_pre_edit};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStrictness {
+    Lenient,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkMode {
+    Online,
+    Offline,
+}
+
+#[must_use]
+pub fn normalize_rel_path(raw: &str) -> String {
+    let stripped_verbatim = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    };
+    let mut normalized = stripped_verbatim.replace('\\', "/");
+    if let Some(rest) = normalized.strip_prefix("//?/UNC/") {
+        normalized = format!("//{rest}");
+    } else if let Some(rest) = normalized.strip_prefix("//?/") {
+        normalized = rest.to_owned();
+    }
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_owned();
+    }
+    normalized
+}
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
@@ -192,11 +222,7 @@ pub struct ScopeContract {
 
 #[must_use]
 pub fn normalize_contract_entry(raw: &str) -> String {
-    let mut s = raw.replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_owned();
-    }
-    s
+    normalize_rel_path(raw.trim())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,99 +258,6 @@ pub enum FileRole {
     Prod,
     Test,
     Unlinked,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FnSpan {
-    pub name: String,
-    pub start_line: usize,
-    pub end_line: usize,
-    pub is_pub: bool,
-    pub is_test: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModDecl {
-    pub name: String,
-    pub path_attr: Option<String>,
-    pub is_cfg_test: bool,
-    pub is_inline: bool,
-    pub children: Vec<ModDecl>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UseGlobKind {
-    None,
-    NonPrelude,
-    Prelude,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UseEdge {
-    pub root_segment: String,
-    pub segments: Vec<String>,
-    pub glob_kind: UseGlobKind,
-    pub in_test_context: bool,
-    #[serde(default)]
-    pub line: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TypeMutSummary {
-    pub type_name: String,
-    pub mut_self_methods: BTreeSet<String>,
-    pub mut_field_accesses: BTreeSet<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RestrictedPubSymbol {
-    pub name: String,
-    pub scope: String,
-    pub line: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PubStructField {
-    pub struct_name: String,
-    pub field_name: String,
-    pub line: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleViolation {
-    pub rule_id: String,
-    pub line: usize,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub subkind: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HelperShatteringMetric {
-    pub fn_name: String,
-    pub parent_fn: String,
-    pub body_lines: usize,
-    pub param_count: usize,
-    pub chained_in_parent: bool,
-    pub excessive_params: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct LocalAstSummary {
-    pub prod_lines: usize,
-    pub total_lines: usize,
-    pub mod_decls: Vec<ModDecl>,
-    pub use_edges: Vec<UseEdge>,
-    pub has_path_mod: bool,
-    pub path_mod_lines: Vec<usize>,
-    pub fn_spans: Vec<FnSpan>,
-    pub type_mut_summaries: Vec<TypeMutSummary>,
-    pub restricted_pub_symbols: Vec<RestrictedPubSymbol>,
-    pub pub_struct_pub_fields: Vec<PubStructField>,
-    pub inactive_cfg_idents: BTreeSet<String>,
-    pub rule_violations: Vec<RuleViolation>,
-    pub helper_shattering: Vec<HelperShatteringMetric>,
 }
 
 #[cfg(test)]

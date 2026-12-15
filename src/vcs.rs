@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use cargo_metadata::{MetadataCommand, Package, PackageId};
+use cargo_metadata::{Metadata, Package};
 use tempfile::TempDir;
 use thiserror::Error;
 
+use crate::policy::NetworkMode;
 use crate::workspace::{
-    WorkspaceError, WorkspacePaths, path_to_slash_string, strip_windows_verbatim_prefix,
+    WorkspaceDepIndex, WorkspaceError, WorkspacePaths, load_workspace_metadata, normalize_rel_path,
+    path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages,
 };
 
 pub fn save_nogit_snapshot(paths: &WorkspacePaths) -> Result<(), VcsError> {
@@ -77,6 +79,22 @@ pub enum VcsBackend {
 pub struct DirtyPackages {
     pub dirty_pkgs: BTreeSet<String>,
     pub transitive_workspace_rdeps: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceContext {
+    pub metadata: Metadata,
+    pub vcs: VcsBackend,
+}
+
+pub fn build_workspace_context(
+    paths: &WorkspacePaths,
+    git_mode: GitMode,
+    network: NetworkMode,
+) -> Result<WorkspaceContext, VcsError> {
+    let metadata = load_workspace_metadata(&paths.root, network)?;
+    let vcs = probe_vcs(paths, git_mode)?;
+    Ok(WorkspaceContext { metadata, vcs })
 }
 
 pub fn probe_vcs(paths: &WorkspacePaths, mode: GitMode) -> Result<VcsBackend, VcsError> {
@@ -169,21 +187,17 @@ pub fn dirty_packages_and_rdeps(
     paths: &WorkspacePaths,
     dirty_files: &BTreeSet<String>,
 ) -> Result<DirtyPackages, VcsError> {
-    let metadata = MetadataCommand::new()
-        .no_deps()
-        .current_dir(&paths.root)
-        .exec()?;
+    let metadata = load_workspace_metadata(&paths.root, NetworkMode::Online)?;
+    dirty_packages_and_rdeps_with_metadata(paths, &metadata, dirty_files)
+}
 
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
-    let ws_pkgs: Vec<&Package> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
-        .collect();
-
+pub(crate) fn dirty_packages_and_rdeps_with_metadata(
+    paths: &WorkspacePaths,
+    metadata: &Metadata,
+    dirty_files: &BTreeSet<String>,
+) -> Result<DirtyPackages, VcsError> {
+    let ws_pkgs = workspace_packages(metadata);
     let mut pkg_dirs: Vec<(String, String)> = Vec::with_capacity(ws_pkgs.len());
-    let mut dir_to_name: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut name_set: BTreeSet<String> = BTreeSet::new();
     for pkg in &ws_pkgs {
         let manifest_dir = strip_windows_verbatim_prefix(
             pkg.manifest_path
@@ -196,10 +210,7 @@ pub fn dirty_packages_and_rdeps(
             .map(path_to_slash_string)
             .transpose()?
             .unwrap_or_default();
-        let pkg_name = pkg.name.as_str().to_owned();
-        pkg_dirs.push((rel_dir, pkg_name.clone()));
-        dir_to_name.insert(manifest_dir, pkg_name.clone());
-        name_set.insert(pkg_name);
+        pkg_dirs.push((rel_dir, pkg.name.as_str().to_owned()));
     }
 
     let mut dirty_pkgs = BTreeSet::new();
@@ -209,7 +220,8 @@ pub fn dirty_packages_and_rdeps(
         }
     }
 
-    let rdeps_adj = build_rdeps_adj(&ws_pkgs, &dir_to_name, &name_set);
+    let dep_index = WorkspaceDepIndex::new(metadata);
+    let rdeps_adj = build_rdeps_adj(&ws_pkgs, &dep_index);
     let transitive_workspace_rdeps = collect_transitive_rdeps(&dirty_pkgs, &rdeps_adj);
     Ok(DirtyPackages {
         dirty_pkgs,
@@ -219,26 +231,14 @@ pub fn dirty_packages_and_rdeps(
 
 fn build_rdeps_adj(
     ws_pkgs: &[&Package],
-    dir_to_name: &BTreeMap<PathBuf, String>,
-    name_set: &BTreeSet<String>,
+    dep_index: &WorkspaceDepIndex<'_>,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut rdeps_adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for pkg in ws_pkgs {
         for dep in &pkg.dependencies {
-            let target_name = dep
-                .path
-                .as_ref()
-                .and_then(|p| {
-                    let canon = strip_windows_verbatim_prefix(p.as_std_path().to_path_buf());
-                    dir_to_name.get(&canon).cloned()
-                })
-                .or_else(|| {
-                    (dep.source.is_none() && name_set.contains(dep.name.as_str()))
-                        .then(|| dep.name.clone())
-                });
-            if let Some(target) = target_name {
+            if let Some(target_pkg) = dep_index.resolve(dep) {
                 rdeps_adj
-                    .entry(target)
+                    .entry(target_pkg.name.as_str().to_owned())
                     .or_default()
                     .insert(pkg.name.as_str().to_owned());
             }
@@ -399,11 +399,7 @@ fn run_git_checked(
 }
 
 fn normalize_rel(rel: &str) -> String {
-    let mut s = rel.replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_owned();
-    }
-    s.trim_end_matches('/').to_owned()
+    normalize_rel_path(rel).trim_end_matches('/').to_owned()
 }
 
 use nogit::is_excluded_vcs_path;

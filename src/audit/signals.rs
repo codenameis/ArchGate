@@ -1,14 +1,9 @@
-use std::collections::BTreeSet;
-use std::path::Path;
-
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::{ParseStream, Parser};
 use syn::visit::{self, Visit};
 use syn::{Expr, ExprCall, ExprMethodCall, ImplItem, Item, Lit, Macro, TraitItem};
 
-use crate::graph::WorkspaceGraph;
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
-use crate::policy::FileRole;
 
 const MAX_MILLIS_POLL: u64 = 50;
 const MAX_MICROS_POLL: u64 = 50_000;
@@ -30,36 +25,26 @@ pub struct SignalFinding {
     pub message: String,
 }
 
-pub(super) fn analyze_signals(
-    root: &Path,
-    graph: &WorkspaceGraph,
-    scope_files: Option<&BTreeSet<String>>,
-) -> Vec<SignalFinding> {
-    let mut findings = Vec::new();
-    for (rel_path, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Prod || scope_files.is_some_and(|s| !s.contains(rel_path)) {
-            continue;
-        }
-        let Ok(src) = std::fs::read_to_string(root.join(rel_path)) else {
-            continue;
-        };
-        let Ok(ast) = syn::parse_file(&src) else {
-            continue;
-        };
-        if attrs_have_cfg_test(&ast.attrs) {
-            continue;
-        }
-        SignalVisitor {
-            file: rel_path,
-            loop_depth: 0,
-            findings: &mut findings,
-        }
-        .visit_file(&ast);
+pub(super) fn inspect_file_signals(
+    rel_path: &str,
+    ast: &syn::File,
+    findings: &mut Vec<SignalFinding>,
+) {
+    if attrs_have_cfg_test(&ast.attrs) {
+        return;
     }
+    SignalVisitor {
+        file: rel_path,
+        loop_depth: 0,
+        findings,
+    }
+    .visit_file(ast);
+}
+
+pub(super) fn sort_signals(findings: &mut [SignalFinding]) {
     findings.sort_by(|a, b| {
         (&a.file, a.line, &a.rule_id, &a.detail).cmp(&(&b.file, b.line, &b.rule_id, &b.detail))
     });
-    findings
 }
 
 struct SignalVisitor<'a> {
@@ -446,13 +431,37 @@ fn unwrap_parens_and_groups(mut expr: &Expr) -> &Expr {
 
 #[cfg(test)]
 mod tests {
+    use super::{SignalFinding, inspect_file_signals, sort_signals};
+    use crate::graph::{WorkspaceGraph, analyze_workspace};
+    use crate::policy::FileRole;
+    use crate::workspace::WorkspacePaths;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn analyze_signals(
+        root: &Path,
+        graph: &WorkspaceGraph,
+        scope_files: Option<&BTreeSet<String>>,
+    ) -> Vec<SignalFinding> {
+        let mut findings = Vec::new();
+        for (rel_path, analyzed) in &graph.files {
+            if analyzed.role != FileRole::Prod || scope_files.is_some_and(|s| !s.contains(rel_path))
+            {
+                continue;
+            }
+            if let Ok(src) = std::fs::read_to_string(root.join(rel_path))
+                && let Ok(ast) = syn::parse_file(&src)
+            {
+                inspect_file_signals(rel_path, &ast, &mut findings);
+            }
+        }
+        sort_signals(&mut findings);
+        findings
+    }
+
     #[test]
     fn w1_signals_while_polling_and_comma_omitted_select_block_arms() {
-        use super::analyze_signals;
-        use crate::graph::analyze_workspace;
-        use crate::workspace::WorkspacePaths;
-        use tempfile::TempDir;
-
         let src = r"
 pub async fn poll_and_select(running: bool) {
     while running {

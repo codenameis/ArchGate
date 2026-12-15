@@ -7,12 +7,7 @@ use thiserror::Error;
 use crate::graph::{self, GraphError};
 use crate::policy;
 use crate::vcs::{self, GitMode, VcsBackend, VcsError};
-use crate::workspace::WorkspacePaths;
-
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L2_engines"
-}
+use crate::workspace::{WorkspacePaths, normalize_rel_path};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 
@@ -109,7 +104,16 @@ pub fn collect_git_history(
     paths: &WorkspacePaths,
     opts: &GitHistoryOptions,
 ) -> Result<GitHistoryReport, GitHistoryError> {
-    if let Some(status) = unavailable_status(paths, opts.git_mode)? {
+    let vcs = vcs::probe_vcs(paths, opts.git_mode)?;
+    collect_git_history_with_vcs(paths, &vcs, opts)
+}
+
+pub(crate) fn collect_git_history_with_vcs(
+    paths: &WorkspacePaths,
+    vcs: &VcsBackend,
+    opts: &GitHistoryOptions,
+) -> Result<GitHistoryReport, GitHistoryError> {
+    if let Some(status) = unavailable_status_with_vcs(vcs, opts.git_mode) {
         return Ok(GitHistoryReport::empty(status));
     }
 
@@ -206,7 +210,19 @@ pub fn collect_fn_hotspots(
         return Ok(Vec::new());
     }
     let backend = vcs::probe_vcs(paths, opts.git_mode)?;
-    let VcsBackend::Git(env) = &backend else {
+    collect_fn_hotspots_with_vcs(paths, &backend, candidate_files, opts)
+}
+
+pub(crate) fn collect_fn_hotspots_with_vcs(
+    paths: &WorkspacePaths,
+    backend: &VcsBackend,
+    candidate_files: &[String],
+    opts: &GitHistoryOptions,
+) -> Result<Vec<FnHotspot>, GitHistoryError> {
+    if opts.git_mode == GitMode::Off || opts.max_line_log_fns == 0 {
+        return Ok(Vec::new());
+    }
+    let VcsBackend::Git(env) = backend else {
         return Ok(Vec::new());
     };
     if env.is_unborn {
@@ -221,7 +237,7 @@ pub fn collect_fn_hotspots(
         if invocations >= opts.max_line_log_fns {
             break;
         }
-        let norm = normalize_rel(rel);
+        let norm = normalize_rel_path(rel);
         let Some(head_src) = backend.head_file_contents(paths, &norm)? else {
             continue;
         };
@@ -267,11 +283,12 @@ pub fn blame_line_age_days(
     now_unix_secs: i64,
     git_mode: GitMode,
 ) -> Result<Option<BlameAge>, GitHistoryError> {
-    if unavailable_status(paths, git_mode)?.is_some() {
+    let vcs = vcs::probe_vcs(paths, git_mode)?;
+    if unavailable_status_with_vcs(&vcs, git_mode).is_some() {
         return Ok(None);
     }
 
-    let norm = normalize_rel(rel_path);
+    let norm = normalize_rel_path(rel_path);
     let line_spec = format!("{line},{line}");
     let out = run_git_checked(
         &paths.root,
@@ -285,17 +302,74 @@ pub fn blame_line_age_days(
             &norm,
         ],
     )?;
-
     let Some(author_timestamp) = parse_blame_author_time(&out) else {
         return Ok(None);
     };
-    let age_days = compute_age_days(author_timestamp, now_unix_secs);
     Ok(Some(BlameAge {
         file: norm,
         line,
         author_timestamp,
-        age_days,
+        age_days: compute_age_days(author_timestamp, now_unix_secs),
     }))
+}
+
+pub(crate) fn blame_file_line_ages(
+    paths: &WorkspacePaths,
+    vcs: &VcsBackend,
+    rel_path: &str,
+    now_unix_secs: i64,
+    git_mode: GitMode,
+) -> Result<Option<BTreeMap<usize, u64>>, GitHistoryError> {
+    if unavailable_status_with_vcs(vcs, git_mode).is_some() {
+        return Ok(None);
+    }
+    let norm = normalize_rel_path(rel_path);
+    let out = run_git_checked(&paths.root, &["blame", "--porcelain", "HEAD", "--", &norm])?;
+    let ages = parse_blame_porcelain_line_times(&out)
+        .into_iter()
+        .map(|(line, ts)| (line, compute_age_days(ts, now_unix_secs)))
+        .collect();
+    Ok(Some(ages))
+}
+
+#[must_use]
+fn parse_blame_porcelain_line_times(porcelain: &str) -> BTreeMap<usize, i64> {
+    let (mut commit_times, mut line_times) = (BTreeMap::new(), BTreeMap::new());
+    let (mut cur_oid, mut cur_line): (Option<String>, Option<usize>) = (None, None);
+    for raw in porcelain.lines() {
+        if raw.starts_with('\t') {
+            (cur_oid, cur_line) = (None, None);
+        } else if let Some(ts) = raw
+            .strip_prefix("author-time ")
+            .and_then(|s| s.trim().parse::<i64>().ok())
+        {
+            if let Some(oid) = &cur_oid {
+                commit_times.insert(oid.clone(), ts);
+            }
+            if let Some(ln) = cur_line {
+                line_times.insert(ln, ts);
+            }
+        } else if cur_line.is_none()
+            && let Some((oid, ln)) = parse_porcelain_header(raw)
+        {
+            if let Some(&ts) = commit_times.get(&oid) {
+                line_times.insert(ln, ts);
+            }
+            (cur_oid, cur_line) = (Some(oid), Some(ln));
+        }
+    }
+    line_times
+}
+
+fn parse_porcelain_header(line: &str) -> Option<(String, usize)> {
+    let mut parts = line.split_whitespace();
+    let oid = parts.next()?;
+    if oid.len() < 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let _orig_line = parts.next()?.parse::<usize>().ok()?;
+    let final_line = parts.next()?.parse::<usize>().ok()?;
+    Some((oid.to_owned(), final_line))
 }
 
 #[must_use]
@@ -312,17 +386,17 @@ pub fn compute_age_days(author_timestamp: i64, now_unix_secs: i64) -> u64 {
     u64::try_from(delta / SECONDS_PER_DAY).unwrap_or(0)
 }
 
-fn unavailable_status(
-    paths: &WorkspacePaths,
+fn unavailable_status_with_vcs(
+    backend: &VcsBackend,
     git_mode: GitMode,
-) -> Result<Option<GitHistoryStatus>, GitHistoryError> {
+) -> Option<GitHistoryStatus> {
     if git_mode == GitMode::Off {
-        return Ok(Some(GitHistoryStatus::Disabled));
+        return Some(GitHistoryStatus::Disabled);
     }
-    match vcs::probe_vcs(paths, git_mode)? {
-        VcsBackend::NoGit => Ok(Some(GitHistoryStatus::NoGit)),
-        VcsBackend::Git(env) if env.is_unborn => Ok(Some(GitHistoryStatus::UnbornHead)),
-        VcsBackend::Git(_) => Ok(None),
+    match backend {
+        VcsBackend::NoGit => Some(GitHistoryStatus::NoGit),
+        VcsBackend::Git(env) if env.is_unborn => Some(GitHistoryStatus::UnbornHead),
+        VcsBackend::Git(_) => None,
     }
 }
 
@@ -332,7 +406,7 @@ fn parse_numstat_rust_path(line: &str) -> Option<String> {
     let _deleted = parts.next()?;
     let raw_path = parts.next()?.trim();
     let resolved = resolve_git_rename_target(raw_path);
-    let norm = normalize_rel(&resolved);
+    let norm = normalize_rel_path(&resolved);
     if !is_tracked_rust_path(&norm) {
         return None;
     }
@@ -362,10 +436,6 @@ fn is_tracked_rust_path(norm: &str) -> bool {
         && !norm.contains("/target/")
 }
 
-fn normalize_rel(raw: &str) -> String {
-    raw.replace('\\', "/").trim_start_matches("./").to_owned()
-}
-
 fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, GitHistoryError> {
     let out = Command::new("git").args(args).current_dir(root).output()?;
     if !out.status.success() {
@@ -380,7 +450,10 @@ fn run_git_checked(root: &Path, args: &[&str]) -> Result<String, GitHistoryError
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_age_days, parse_blame_author_time, resolve_git_rename_target};
+    use super::{
+        compute_age_days, parse_blame_author_time, parse_blame_porcelain_line_times,
+        resolve_git_rename_target,
+    };
 
     #[test]
     fn rename_and_blame_helpers_parse_cleanly() {
@@ -393,5 +466,20 @@ mod tests {
         let ts = parse_blame_author_time(porcelain).unwrap();
         assert_eq!(ts, 1_700_000_000);
         assert_eq!(compute_age_days(ts, ts + 5 * 86_400 + 123), 5);
+    }
+
+    #[test]
+    fn porcelain_blame_cache_handles_repeat_commits_without_author_time() {
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+        let porcelain = format!(
+            "{oid_a} 1 1 1\nauthor Dev\nauthor-time 1700000100\nfilename src/a.rs\n\tline 1\n\
+             {oid_b} 2 2 1\nauthor Dev2\nauthor-time 1700000200\nfilename src/a.rs\n\tline 2\n\
+             {oid_a} 3 3\nfilename src/a.rs\n\tline 3\n"
+        );
+        let times = parse_blame_porcelain_line_times(&porcelain);
+        assert_eq!(times.get(&1), Some(&1_700_000_100));
+        assert_eq!(times.get(&2), Some(&1_700_000_200));
+        assert_eq!(times.get(&3), Some(&1_700_000_100));
     }
 }

@@ -44,37 +44,32 @@ struct ModuleAstFacts {
     fn_bodies_touch_state: bool,
 }
 
-pub(super) fn analyze_disconnected_islands(
-    parsed_files: &BTreeMap<String, File>,
-    scip: Option<&ScipIndex>,
-    scope_files: Option<&BTreeSet<String>>,
-) -> Vec<Coh002Finding> {
-    let Some(scip_idx) = scip else {
-        return Vec::new();
-    };
-    let doc_map: BTreeMap<&str, &ScipDocument> = scip_idx
-        .documents
-        .iter()
-        .map(|d| (d.relative_path.as_str(), d))
-        .collect();
+pub(super) struct IslandsIndex<'a> {
+    doc_map: BTreeMap<&'a str, &'a ScipDocument>,
+}
 
-    let mut findings = Vec::new();
-    for (rel_path, ast) in parsed_files {
-        if is_excluded_module_path(rel_path) {
-            continue;
-        }
-        if let Some(scope) = scope_files
-            && !scope.contains(rel_path)
-        {
-            continue;
-        }
-        if let Some(&doc) = doc_map.get(rel_path.as_str())
-            && let Some(finding) = analyze_single_module(rel_path, ast, doc)
-        {
-            findings.push(finding);
-        }
+impl<'a> IslandsIndex<'a> {
+    pub(super) fn new(scip: Option<&'a ScipIndex>) -> Self {
+        let doc_map = scip.map_or_else(BTreeMap::new, |idx| {
+            idx.documents
+                .iter()
+                .map(|d| (d.relative_path.as_str(), d))
+                .collect()
+        });
+        Self { doc_map }
     }
-    findings
+}
+
+pub(super) fn analyze_file_islands(
+    rel_path: &str,
+    ast: &File,
+    idx: &IslandsIndex<'_>,
+) -> Option<Coh002Finding> {
+    if is_excluded_module_path(rel_path) {
+        return None;
+    }
+    let doc = idx.doc_map.get(rel_path).copied()?;
+    analyze_single_module(rel_path, ast, doc)
 }
 
 fn is_excluded_module_path(rel_path: &str) -> bool {

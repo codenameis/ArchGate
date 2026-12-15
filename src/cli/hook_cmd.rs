@@ -9,7 +9,6 @@ use crate::boundary::{
     SnapshotAction, ToolStrictness,
 };
 use crate::guard::{self, HookOutcome, StopCheckInput, StopFailure};
-use crate::policy;
 use crate::vcs::GitMode;
 use crate::workspace::{AgentEnv, WorkspacePaths};
 
@@ -83,7 +82,7 @@ fn run_post_audit_hook<R: Read>(root: &Path, args: &HookArgs, stdin: R, code: u8
 
     let raw_path = if trimmed.starts_with('{') {
         let unwrapped = unwrap_tool_input_json_if_wrapped(trimmed);
-        match policy::extract_payload_path(&unwrapped) {
+        match guard::extract_payload_path(&unwrapped) {
             Ok(p) => p,
             Err(err) => {
                 return HookOutcome::block(

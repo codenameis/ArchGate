@@ -1,4 +1,5 @@
-pub mod integrity;
+mod cargo_meta;
+mod integrity;
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -6,6 +7,12 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::policy::BaselineDoc;
 
+pub use crate::policy::normalize_rel_path;
+pub(crate) use cargo_meta::WorkspaceDepIndex;
+pub use cargo_meta::{
+    is_child_super_target, is_dedicated_test_file, is_same_component_pair, load_workspace_metadata,
+    summarize_packages, workspace_packages,
+};
 pub use integrity::{
     PrivilegedAction, WorkspaceError, encode_hex, has_receipt_tracked_change,
     is_receipt_tracked_path, path_to_slash_string, write_bytes_atomic, write_json_atomic,

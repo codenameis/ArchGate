@@ -1,5 +1,5 @@
-pub mod proto;
-pub mod signature;
+mod proto;
+mod signature;
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -8,15 +8,14 @@ use prost::Message;
 use tempfile::TempDir;
 use thiserror::Error;
 
-use crate::workspace::WorkspacePaths;
+use crate::workspace::{WorkspacePaths, normalize_rel_path};
 
-use proto::{RawDocument, RawIndex, RawOccurrence, RawRelationship, RawSymbolInformation};
+pub use crate::policy::{NetworkMode as ScipNetworkMode, ToolStrictness as ScipToolStrictness};
+pub use proto::{
+    RawDocument, RawIndex, RawMetadata, RawOccurrence, RawRelationship, RawSymbolInformation,
+    RawToolInfo,
+};
 pub use signature::{ReceiverAccess, parse_receiver_access};
-
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L2_engines"
-}
 
 const SYMBOL_ROLE_DEFINITION: i32 = 0x1;
 const REL_REFERENCE: u8 = 0b0001;
@@ -47,18 +46,6 @@ pub enum ScipMode {
     Auto,
     On,
     Off,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScipToolStrictness {
-    Lenient,
-    Strict,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScipNetworkMode {
-    Online,
-    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +80,7 @@ pub enum ScipSymbolKey {
 impl ScipSymbolKey {
     #[must_use]
     pub fn from_raw(file: &str, raw_symbol: &str) -> Self {
-        let norm_file = file.replace('\\', "/");
+        let norm_file = normalize_rel_path(file);
         if raw_symbol.starts_with("local ") {
             Self::Local {
                 file: norm_file,
@@ -264,7 +251,7 @@ pub fn decode_scip_bytes(bytes: &[u8]) -> Result<ScipIndex, ScipError> {
 }
 
 fn normalize_document(doc: RawDocument) -> ScipDocument {
-    let relative_path = doc.relative_path.replace('\\', "/");
+    let relative_path = normalize_rel_path(&doc.relative_path);
     let occurrences = doc
         .occurrences
         .into_iter()

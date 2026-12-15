@@ -2,10 +2,11 @@ use std::path::Path;
 
 use tempfile::TempDir;
 
+use archgate::guard::reconstruct_pre_edit;
 use archgate::policy::{
     CargoLockError, PackageTargetSummary, PolicyError, PolicyMode, ProtectedPathKind, ZoneProfile,
     check_cargo_toml_lock, classify_protected_path, is_banned_filename, is_protected_path,
-    is_runtime_artifact, load_or_synthesize_policy, parse_boundaries_toml, reconstruct_pre_edit,
+    is_runtime_artifact, load_or_synthesize_policy, parse_boundaries_toml,
 };
 use archgate::workspace::{
     AgentEnv, LockPolicyFlags, PrivilegedAction, WorkspaceError, WorkspacePaths,

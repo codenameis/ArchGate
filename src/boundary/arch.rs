@@ -1,12 +1,13 @@
 use std::collections::BTreeSet;
 
-use cargo_metadata::{DependencyKind, Metadata, PackageId};
+use cargo_metadata::{DependencyKind, Metadata};
 
-use crate::graph::{AnalyzedFile, WorkspaceGraph};
+use crate::graph::{AnalyzedFile, UseGlobKind, WorkspaceGraph};
 use crate::policy::{
-    self, BoundariesPolicy, Diagnostic, FileRole, Severity, UseGlobKind, ZoneConfig, ZoneProfile,
+    self, BoundariesPolicy, Diagnostic, FileRole, Severity, ZoneConfig, ZoneProfile,
     is_banned_filename,
 };
+use crate::workspace::{WorkspaceDepIndex, workspace_packages};
 
 use super::cycles::{check_crate_cycles, find_scoped_graph_sccs};
 use super::layout::{
@@ -380,15 +381,12 @@ fn check_zone_transition(
 
 fn check_workspace_crate_deps(
     metadata: &Metadata,
-    pkgs: &[PkgInfo],
+    _pkgs: &[PkgInfo],
     policy: &BoundariesPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
-    for pkg in &metadata.packages {
-        if !ws_ids.contains(&pkg.id) {
-            continue;
-        }
+    let dep_index = WorkspaceDepIndex::new(metadata);
+    for pkg in workspace_packages(metadata) {
         let pkg_name = pkg.name.as_str();
         let Some(src_zone) = resolve_zone(policy, pkg_name, pkg_name) else {
             continue;
@@ -412,19 +410,7 @@ fn check_workspace_crate_deps(
                     )),
                 });
             }
-            let dep_ws = dep
-                .path
-                .as_ref()
-                .and_then(|p| {
-                    let abs = p.as_str().replace('\\', "/");
-                    pkgs.iter().find(|k| k.manifest_abs == abs)
-                })
-                .or_else(|| {
-                    (dep.source.is_none())
-                        .then(|| pkgs.iter().find(|k| k.name == dep.name))
-                        .flatten()
-                });
-            if let Some(target_pkg) = dep_ws
+            if let Some(target_pkg) = dep_index.resolve(dep)
                 && let Some(dst_zone) = resolve_zone(policy, &target_pkg.name, &target_pkg.name)
             {
                 check_zone_transition(

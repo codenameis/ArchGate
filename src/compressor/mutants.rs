@@ -393,5 +393,5 @@ fn format_mutant_failure_lines(
 }
 
 fn normalize_path(raw: &str) -> String {
-    raw.replace('\\', "/").trim_start_matches("./").to_owned()
+    crate::workspace::normalize_rel_path(raw)
 }

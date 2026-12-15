@@ -63,9 +63,7 @@ fn boundary_truncates_at_max_issues_and_writes_full_last_fail_log() {
     assert_eq!(logged.len(), 20);
 }
 
-#[test]
-fn boundary_enforces_component_dag_cycles_hygiene_and_ironclad() {
-    let boundaries = r#"
+const ARCH_RULES_BOUNDARIES: &str = r#"
 allow_prelude_glob = true
 [[zones]]
 name = "L2"
@@ -80,10 +78,13 @@ modules = ["model"]
 allow_depends_on = []
 allow_intra_zone = true
 "#;
+
+#[test]
+fn boundary_enforces_component_dag_cycles_hygiene_and_ironclad() {
     let tmp = make_temp_crate(
         "arch_rules",
         &[
-            ("boundaries.toml", boundaries),
+            ("boundaries.toml", ARCH_RULES_BOUNDARIES),
             (
                 "src/lib.rs",
                 "pub mod boundary;\npub mod guard;\npub mod model;\npub mod parent;\npub mod utils;\n",
@@ -99,11 +100,19 @@ allow_intra_zone = true
             ("src/ghost.rs", "pub fn orphan() {}\n"),
             (
                 "src/parent.rs",
-                "pub mod child;\n#[path = \"extra.rs\"]\npub mod custom;\npub struct ParentVal;\n",
+                "pub mod child;\npub mod sib_a;\npub mod sib_b;\n#[path = \"extra.rs\"]\npub mod custom;\npub struct ParentVal;\n",
             ),
             (
                 "src/parent/child.rs",
                 "use super::ParentVal;\npub fn c() -> ParentVal { ParentVal }\n",
+            ),
+            (
+                "src/parent/sib_a.rs",
+                "use super::sib_b::b_val;\npub fn a_val() -> i32 { b_val() }\n",
+            ),
+            (
+                "src/parent/sib_b.rs",
+                "use super::sib_a::a_val;\npub fn b_val() -> i32 { a_val() }\n",
             ),
             ("src/parent/extra.rs", "pub fn e() {}\n"),
             (
@@ -127,7 +136,11 @@ allow_intra_zone = true
     assert!(joined.contains("ARCH-001:src/guard.rs:intra-zone dependency `guard -> boundary`"));
     assert!(!joined.contains("rayon::prelude::*"));
     assert!(joined.contains("wildcard glob import `crate::boundary::*`"));
-    assert!(joined.contains("ARCH-002:src/parent/child.rs"));
+    assert!(!joined.contains("ARCH-002:src/parent/child.rs"));
+    assert!(
+        joined.contains("ARCH-002:src/parent/sib_a.rs")
+            || joined.contains("ARCH-002:src/parent/sib_b.rs")
+    );
     assert!(joined.contains("ARCH-001:src/utils.rs"));
     assert!(joined.contains("ARCH-001:src/guard/utils.rs"));
     assert!(joined.contains("ARCH-001:src/sub/mod.rs"));
@@ -136,6 +149,35 @@ allow_intra_zone = true
     assert!(joined.contains("SCOPE-002:src/guard.rs"));
     assert!(joined.contains("DDD-001:src/model.rs"));
     assert!(joined.contains("ARCH-001:src/model.rs"));
+}
+
+#[test]
+fn w2_indirect_parent_child_external_cycle_triggers_arch_002() {
+    let indirect_tmp = make_temp_crate(
+        "indirect_parent_cycle",
+        &[
+            ("src/lib.rs", "pub mod other;\npub mod parent;\n"),
+            ("src/parent.rs", "pub mod child;\npub struct ParentVal;\n"),
+            (
+                "src/parent/child.rs",
+                "use super::ParentVal;\npub fn c() -> ParentVal { crate::other::bounce(); ParentVal }\n",
+            ),
+            (
+                "src/other.rs",
+                "pub fn bounce() { let _ = std::any::type_name::<crate::parent::ParentVal>(); }\n",
+            ),
+        ],
+    );
+    let indirect_paths = WorkspacePaths::new(indirect_tmp.path(), None).unwrap();
+    let indirect_res = run_boundary(&indirect_paths, &full_boundary_opts()).unwrap();
+    assert!(
+        indirect_res
+            .violations
+            .iter()
+            .any(|v| v.rule_id == "ARCH-002"),
+        "expected indirect cycle parent -> parent::child -> other -> parent: {:?}",
+        indirect_res.violations
+    );
 }
 
 #[test]

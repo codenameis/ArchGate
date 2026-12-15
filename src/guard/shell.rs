@@ -9,11 +9,6 @@ use super::shell_rules::{
 
 const MAX_SCAN_DEPTH: usize = 4;
 
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L2_engines"
-}
-
 pub(super) fn scan_command(cmd: &str, depth: usize) -> Result<(), ShellViolation> {
     if depth > MAX_SCAN_DEPTH {
         return Err(block(

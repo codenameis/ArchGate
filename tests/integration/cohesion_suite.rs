@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use archgate::cohesion::{CohesionFinding, WritePartitionPattern, analyze_cohesion};
 use archgate::graph::analyze_workspace;
-use archgate::scip::proto::{RawDocument, RawIndex, RawOccurrence, RawSymbolInformation};
-use archgate::scip::{ScipIndex, decode_scip_bytes};
+use archgate::scip::{
+    RawDocument, RawIndex, RawOccurrence, RawSymbolInformation, ScipIndex, decode_scip_bytes,
+};
 use archgate::workspace::WorkspacePaths;
 use prost::Message;
 

@@ -1,5 +1,6 @@
+mod pre_edit;
 mod pre_edit_rules;
-pub mod shell;
+mod shell;
 mod shell_lex;
 mod shell_rules;
 mod stop;
@@ -10,19 +11,14 @@ use std::path::Path;
 
 use thiserror::Error;
 
-use crate::policy;
 use crate::workspace::{AgentEnv, LockPolicyFlags, WorkspaceError, WorkspacePaths};
 
 pub use crate::policy::ScopeContract;
+pub use pre_edit::{PreEditError, ReconstructedEdit, extract_payload_path, reconstruct_pre_edit};
 pub use stop::{
     AUDIT_LOG_SCHEMA_VERSION, AuditEventKind, AuditLogRecord, StopCheckInput, StopDecision,
     StopFailure, StopGateError,
 };
-
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L2_engines"
-}
 
 #[derive(Debug, Error)]
 pub enum GuardError {
@@ -190,7 +186,7 @@ fn resolve_and_reconstruct(
     payload_json: &str,
     exit_code: u8,
 ) -> Result<(String, Option<String>, String), HookOutcome> {
-    let raw_path = policy::extract_payload_path(payload_json).map_err(|err| {
+    let raw_path = pre_edit::extract_payload_path(payload_json).map_err(|err| {
         HookOutcome::block(
             exit_code,
             "HOOK_PAYLOAD_INVALID",
@@ -225,8 +221,8 @@ fn resolve_and_reconstruct(
         )
     })?;
 
-    let reconstructed =
-        policy::reconstruct_pre_edit(payload_json, before_opt.as_deref()).map_err(|err| {
+    let reconstructed = pre_edit::reconstruct_pre_edit(payload_json, before_opt.as_deref())
+        .map_err(|err| {
             HookOutcome::block(
                 exit_code,
                 "HOOK_PAYLOAD_INVALID",

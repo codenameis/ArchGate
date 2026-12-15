@@ -137,27 +137,11 @@ fn is_over_baseline_cap(
     *count > max_allowed
 }
 
-pub(super) fn resolve_policy_mode(paths: &WorkspacePaths) -> Result<PolicyMode, PolicyError> {
-    let Ok(metadata) = cargo_metadata::MetadataCommand::new()
-        .no_deps()
-        .current_dir(&paths.root)
-        .exec()
-    else {
-        return Ok(PolicyMode::ZeroConfig);
-    };
-    let ws_ids: BTreeSet<_> = metadata.workspace_members.iter().collect();
-    let pkgs: Vec<policy::PackageTargetSummary> = metadata
-        .packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
-        .map(|pkg| policy::PackageTargetSummary {
-            name: pkg.name.as_str().to_owned(),
-            has_lib_or_proc_macro: pkg.targets.iter().any(|t| {
-                t.kind.contains(&cargo_metadata::TargetKind::Lib)
-                    || t.kind.contains(&cargo_metadata::TargetKind::ProcMacro)
-            }),
-        })
-        .collect();
+pub(super) fn resolve_policy_mode_with_metadata(
+    paths: &WorkspacePaths,
+    metadata: &cargo_metadata::Metadata,
+) -> Result<PolicyMode, PolicyError> {
+    let pkgs = workspace::summarize_packages(metadata);
     let pol = policy::load_or_synthesize_policy(
         paths.explicit_config.as_deref(),
         &paths.boundaries_toml,

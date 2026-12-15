@@ -17,11 +17,6 @@ pub use write_partition::{Coh001Finding, WritePartition, WritePartitionPattern};
 
 use write_partition::{MutMethodEffects, StructWriteFacts};
 
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L3a_analysis"
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "rule_id")]
 pub enum CohesionFinding {
@@ -64,6 +59,75 @@ pub struct CohesionReport {
     pub scip_used: bool,
 }
 
+pub struct CohesionStream<'a> {
+    write_idx: write_partition::WritePartitionIndex<'a>,
+    islands_idx: islands::IslandsIndex<'a>,
+    visibility: visibility::VisibilityStream<'a>,
+    scope_files: Option<&'a BTreeSet<String>>,
+    coh001: Vec<CohesionFinding>,
+    coh002: Vec<CohesionFinding>,
+    coh004: Vec<CohesionFinding>,
+    scip_used: bool,
+}
+
+impl<'a> CohesionStream<'a> {
+    #[must_use]
+    pub fn new(
+        graph: &'a WorkspaceGraph,
+        scip: Option<&'a ScipIndex>,
+        scope_files: Option<&'a BTreeSet<String>>,
+    ) -> Self {
+        Self {
+            write_idx: write_partition::WritePartitionIndex::new(graph, scip),
+            islands_idx: islands::IslandsIndex::new(scip),
+            visibility: visibility::VisibilityStream::new(graph, scip),
+            scope_files,
+            coh001: Vec::new(),
+            coh002: Vec::new(),
+            coh004: Vec::new(),
+            scip_used: scip.is_some(),
+        }
+    }
+
+    pub fn visit_prod_file(&mut self, rel_path: &str, ast: &syn::File) {
+        let in_scope = self.scope_files.is_none_or(|s| s.contains(rel_path));
+        if in_scope {
+            for facts in write_partition::collect_file_write_facts(rel_path, ast, &self.write_idx) {
+                if let Some(finding) = evaluate_struct_partitions(facts) {
+                    self.coh001.push(CohesionFinding::WritePartition(finding));
+                }
+            }
+            if let Some(f) = islands::analyze_file_islands(rel_path, ast, &self.islands_idx) {
+                self.coh002.push(CohesionFinding::DisconnectedIslands(f));
+            }
+        }
+        self.visibility.visit_file(rel_path, ast, in_scope);
+        if in_scope {
+            let mut cfg_out = Vec::new();
+            cfg_scatter::collect_file_cfg_scatter(rel_path, ast, &mut cfg_out);
+            for f in cfg_out {
+                self.coh004.push(CohesionFinding::CfgScattering(f));
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn finish(self) -> CohesionReport {
+        let vis = self.visibility.finish();
+        let mut findings = self.coh001;
+        findings.extend(self.coh002);
+        for f in vis.coh003 {
+            findings.push(CohesionFinding::RestrictedCoupling(f));
+        }
+        findings.extend(self.coh004);
+        CohesionReport {
+            findings,
+            visibility_leaks: vis.visibility_leaks,
+            scip_used: self.scip_used,
+        }
+    }
+}
+
 #[must_use]
 pub fn analyze_cohesion(
     root: &Path,
@@ -71,45 +135,21 @@ pub fn analyze_cohesion(
     scip: Option<&ScipIndex>,
     scope_files: Option<&BTreeSet<String>>,
 ) -> CohesionReport {
-    let parsed_files = parse_prod_asts(root, graph);
-    let mut findings = Vec::new();
-
-    for facts in write_partition::collect_write_facts(graph, &parsed_files, scip, scope_files) {
-        if let Some(finding) = evaluate_struct_partitions(facts) {
-            findings.push(CohesionFinding::WritePartition(finding));
-        }
-    }
-    for f in islands::analyze_disconnected_islands(&parsed_files, scip, scope_files) {
-        findings.push(CohesionFinding::DisconnectedIslands(f));
-    }
-    let vis = visibility::analyze_visibility(graph, &parsed_files, scip, scope_files);
-    for f in vis.coh003 {
-        findings.push(CohesionFinding::RestrictedCoupling(f));
-    }
-    for f in cfg_scatter::analyze_cfg_scattering(&parsed_files, scope_files) {
-        findings.push(CohesionFinding::CfgScattering(f));
-    }
-
-    CohesionReport {
-        findings,
-        visibility_leaks: vis.visibility_leaks,
-        scip_used: scip.is_some(),
-    }
-}
-
-fn parse_prod_asts(root: &Path, graph: &WorkspaceGraph) -> BTreeMap<String, syn::File> {
-    let mut map = BTreeMap::new();
+    let mut stream = CohesionStream::new(graph, scip, scope_files);
     for (rel_path, analyzed) in &graph.files {
         if analyzed.role != FileRole::Prod {
+            continue;
+        }
+        if scip.is_none() && scope_files.is_some_and(|s| !s.contains(rel_path)) {
             continue;
         }
         if let Ok(src) = std::fs::read_to_string(root.join(rel_path))
             && let Ok(ast) = syn::parse_file(&src)
         {
-            map.insert(rel_path.clone(), ast);
+            stream.visit_prod_file(rel_path, &ast);
         }
     }
-    map
+    stream.finish()
 }
 
 fn evaluate_struct_partitions(facts: StructWriteFacts) -> Option<Coh001Finding> {

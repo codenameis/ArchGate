@@ -4,8 +4,9 @@ use std::path::Path;
 use cargo_metadata::{Metadata, TargetKind};
 use globset::{Glob, GlobSetBuilder};
 
-use crate::policy::PackageTargetSummary;
+use crate::policy::NetworkMode;
 use crate::vcs::DirtyPackages;
+use crate::workspace::normalize_rel_path;
 
 const ROOT_PROMOTE_FILES: [&str; 5] = [
     "Cargo.toml",
@@ -19,18 +20,6 @@ const ROOT_PROMOTE_FILES: [&str; 5] = [
 pub enum ScopeKind {
     Fast,
     Verify,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolStrictness {
-    Lenient,
-    Strict,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkMode {
-    Online,
-    Offline,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +74,7 @@ pub fn resolve_cargo_scope(input: &ScopeInput<'_>) -> Result<CargoScope, globset
     let extra_globs = glob_builder.build()?;
 
     for raw in input.dirty_files {
-        let norm = normalize_rel(raw);
+        let norm = normalize_rel_path(raw);
         if ROOT_PROMOTE_FILES.contains(&norm.as_str()) || extra_globs.is_match(&norm) {
             return Ok(CargoScope::Workspace);
         }
@@ -165,21 +154,6 @@ pub fn compress_fmt_check(raw_output: &str, root: &Path, max_issues: usize) -> S
     out.join("\n")
 }
 
-pub(super) fn summarize_packages(metadata: &Metadata) -> Vec<PackageTargetSummary> {
-    let ws_ids: BTreeSet<_> = metadata.workspace_members.iter().collect();
-    metadata
-        .packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
-        .map(|pkg| PackageTargetSummary {
-            name: pkg.name.as_str().to_owned(),
-            has_lib_or_proc_macro: pkg.targets.iter().any(|t| {
-                t.kind.contains(&TargetKind::Lib) || t.kind.contains(&TargetKind::ProcMacro)
-            }),
-        })
-        .collect()
-}
-
 pub(super) fn scoped_lib_packages(metadata: &Metadata, scope: &CargoScope) -> Vec<String> {
     let ws_ids: BTreeSet<_> = metadata.workspace_members.iter().collect();
     metadata
@@ -247,10 +221,6 @@ fn strip_prefix_ascii_ci<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     }
     let (head, tail) = value.split_at(prefix.len());
     head.eq_ignore_ascii_case(prefix).then_some(tail)
-}
-
-fn normalize_rel(raw: &str) -> String {
-    raw.replace('\\', "/").trim_start_matches("./").to_owned()
 }
 
 #[must_use]

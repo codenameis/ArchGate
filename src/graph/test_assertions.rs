@@ -5,9 +5,8 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, Pat, Stmt};
 
-use crate::policy::RuleViolation;
-
 use super::normalize::normalize_expr;
+use super::summary::RuleViolation;
 
 struct AssertionVisitor<'a> {
     literal_bindings: BTreeSet<String>,

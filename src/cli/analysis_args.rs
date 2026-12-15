@@ -1,18 +1,13 @@
 use clap::{Args, ValueEnum};
 
-use crate::audit::{
-    AuditBaselineMode, AuditFormat, AuditNetworkMode, AuditOptions, AuditScopeMode,
-    AuditToolStrictness,
-};
+use crate::audit::{AuditBaselineMode, AuditFormat, AuditOptions, AuditScopeMode};
 use crate::boundary::{
-    BoundaryMode, BoundaryOptions, ConfigLockRequest, NetworkMode as BoundaryNetworkMode,
-    ScopeEnforce, SnapshotAction, ToolStrictness as BoundaryToolStrictness,
+    BoundaryMode, BoundaryOptions, ConfigLockRequest, ScopeEnforce, SnapshotAction,
 };
 use crate::compressor::{
-    DenyOptions, FastOptions, MutantsOptions, NetworkMode as CompressorNetworkMode,
-    StrictVerifyMode, ToolStrictness as CompressorToolStrictness, VerifyOptions,
-    WorkspaceScopeMode,
+    DenyOptions, FastOptions, MutantsOptions, StrictVerifyMode, VerifyOptions, WorkspaceScopeMode,
 };
+use crate::policy::{NetworkMode, ToolStrictness};
 use crate::scip::ScipMode;
 use crate::vcs::GitMode;
 use crate::workspace::AgentEnv;
@@ -88,10 +83,10 @@ impl FastArgs {
         composite_boundary_options(
             boundary_mode_from_flag(full),
             self.max_issues,
-            boundary_strictness(self.strict_tools),
+            tool_strictness(self.strict_tools),
             self.git,
             agent_env,
-            boundary_network(offline),
+            network_mode(offline),
         )
     }
 
@@ -101,8 +96,8 @@ impl FastArgs {
             max_issues: self.max_issues,
             scope_mode: scope_mode_from_flag(full),
             git_mode: self.git.into(),
-            strict_tools: comp_strictness(self.strict_tools),
-            network: comp_network(offline),
+            strict_tools: tool_strictness(self.strict_tools),
+            network: network_mode(offline),
             enable_ast_grep: true,
         }
     }
@@ -134,10 +129,10 @@ impl VerifyArgs {
         composite_boundary_options(
             boundary_mode_from_flag(full),
             self.max_issues,
-            boundary_strictness(self.strict_tools),
+            tool_strictness(self.strict_tools),
             self.git,
             agent_env,
-            boundary_network(offline),
+            network_mode(offline),
         )
     }
 
@@ -147,8 +142,8 @@ impl VerifyArgs {
             max_issues: self.max_issues,
             scope_mode: scope_mode_from_flag(full),
             git_mode: self.git.into(),
-            strict_tools: comp_strictness(self.strict_tools),
-            network: comp_network(offline),
+            strict_tools: tool_strictness(self.strict_tools),
+            network: network_mode(offline),
             enable_ast_grep: true,
         }
     }
@@ -161,8 +156,8 @@ impl VerifyArgs {
             max_assert_chars: self.max_assert_chars,
             scope_mode: scope_mode_from_flag(full),
             git_mode: self.git.into(),
-            strict_tools: comp_strictness(self.strict_tools),
-            network: comp_network(offline),
+            strict_tools: tool_strictness(self.strict_tools),
+            network: network_mode(offline),
         }
     }
 }
@@ -189,13 +184,13 @@ impl MutantsArgs {
             jobs: self.mutants_jobs,
             timeout_secs: self.mutants_timeout,
             max_mutants: self.max_mutants,
-            strict_tools: comp_strictness(self.strict_tools),
+            strict_tools: tool_strictness(self.strict_tools),
             strict_verify: if self.strict_verify {
                 StrictVerifyMode::Strict
             } else {
                 StrictVerifyMode::Lenient
             },
-            network: comp_network(offline),
+            network: network_mode(offline),
             git_mode: self.git.into(),
         }
     }
@@ -218,14 +213,6 @@ struct AuditBaselineFlags {
 }
 
 #[derive(Debug, Args)]
-struct AuditPrivilegeFlags {
-    #[arg(long)]
-    unlock_config: bool,
-    #[arg(long)]
-    strict_tools: bool,
-}
-
-#[derive(Debug, Args)]
 pub(super) struct AuditArgs {
     #[command(flatten)]
     scope: AuditScopeFlags,
@@ -239,8 +226,10 @@ pub(super) struct AuditArgs {
     scip: CliScipMode,
     #[command(flatten)]
     baseline: AuditBaselineFlags,
-    #[command(flatten)]
-    privileged: AuditPrivilegeFlags,
+    #[arg(long)]
+    unlock_config: bool,
+    #[arg(long)]
+    strict_tools: bool,
     #[arg(long, value_enum, default_value_t = CliGitMode::Auto)]
     git: CliGitMode,
     #[arg(long, value_enum, default_value_t = CliAuditFormat::Agent)]
@@ -249,7 +238,7 @@ pub(super) struct AuditArgs {
 
 impl AuditArgs {
     pub(super) const fn unlock_requested(&self) -> bool {
-        self.privileged.unlock_config
+        self.unlock_config
     }
 
     pub(super) fn to_audit_options(&self, agent_env: AgentEnv, offline: bool) -> AuditOptions {
@@ -276,18 +265,10 @@ impl AuditArgs {
             window_days: self.window_days,
             scip_mode: self.scip.into(),
             baseline_mode,
-            unlock_config: self.privileged.unlock_config,
-            strict_tools: if self.privileged.strict_tools {
-                AuditToolStrictness::Strict
-            } else {
-                AuditToolStrictness::Lenient
-            },
+            unlock_config: self.unlock_config,
+            strict_tools: tool_strictness(self.strict_tools),
             git_mode: self.git.into(),
-            network: if offline {
-                AuditNetworkMode::Offline
-            } else {
-                AuditNetworkMode::Online
-            },
+            network: network_mode(offline),
             format: self.format.into(),
             agent_env,
             now_unix_secs: None,
@@ -304,8 +285,8 @@ pub(super) struct DenyArgs {
 impl DenyArgs {
     pub(super) const fn to_deny_options(&self, offline: bool) -> DenyOptions {
         DenyOptions {
-            strict_tools: comp_strictness(self.strict_tools),
-            network: comp_network(offline),
+            strict_tools: tool_strictness(self.strict_tools),
+            network: network_mode(offline),
         }
     }
 }
@@ -318,19 +299,19 @@ pub(super) const fn cli_git_to_git(git: CliGitMode) -> GitMode {
     }
 }
 
-pub(super) const fn boundary_strictness(strict: bool) -> BoundaryToolStrictness {
+pub(super) const fn tool_strictness(strict: bool) -> ToolStrictness {
     if strict {
-        BoundaryToolStrictness::Strict
+        ToolStrictness::Strict
     } else {
-        BoundaryToolStrictness::Lenient
+        ToolStrictness::Lenient
     }
 }
 
-pub(super) const fn boundary_network(offline: bool) -> BoundaryNetworkMode {
+pub(super) const fn network_mode(offline: bool) -> NetworkMode {
     if offline {
-        BoundaryNetworkMode::Offline
+        NetworkMode::Offline
     } else {
-        BoundaryNetworkMode::Online
+        NetworkMode::Online
     }
 }
 
@@ -345,10 +326,10 @@ const fn boundary_mode_from_flag(workspace: bool) -> BoundaryMode {
 const fn composite_boundary_options(
     mode: BoundaryMode,
     max_issues: usize,
-    strict_tools: BoundaryToolStrictness,
+    strict_tools: ToolStrictness,
     git: CliGitMode,
     agent_env: AgentEnv,
-    network: BoundaryNetworkMode,
+    network: NetworkMode,
 ) -> BoundaryOptions {
     BoundaryOptions {
         mode,
@@ -369,21 +350,5 @@ const fn scope_mode_from_flag(workspace: bool) -> WorkspaceScopeMode {
         WorkspaceScopeMode::FullWorkspace
     } else {
         WorkspaceScopeMode::DiffDirty
-    }
-}
-
-const fn comp_strictness(strict: bool) -> CompressorToolStrictness {
-    if strict {
-        CompressorToolStrictness::Strict
-    } else {
-        CompressorToolStrictness::Lenient
-    }
-}
-
-const fn comp_network(offline: bool) -> CompressorNetworkMode {
-    if offline {
-        CompressorNetworkMode::Offline
-    } else {
-        CompressorNetworkMode::Online
     }
 }

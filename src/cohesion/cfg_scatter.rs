@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use syn::{Attribute, Expr, File, Item, Meta, MetaList};
 
-const MIN_SCATTERED_CFG_ITEMS: usize = 4;
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ScatteredCfgItem {
     pub name: String,
@@ -18,23 +16,9 @@ pub struct Coh004Finding {
     pub items: Vec<ScatteredCfgItem>,
 }
 
-pub(super) fn analyze_cfg_scattering(
-    parsed_files: &BTreeMap<String, File>,
-    scope_files: Option<&BTreeSet<String>>,
-) -> Vec<Coh004Finding> {
-    let mut findings = Vec::new();
-    for (rel_path, ast) in parsed_files {
-        if let Some(scope) = scope_files
-            && !scope.contains(rel_path)
-        {
-            continue;
-        }
-        collect_file_cfg_scatter(rel_path, ast, &mut findings);
-    }
-    findings
-}
+const MIN_SCATTERED_CFG_ITEMS: usize = 4;
 
-fn collect_file_cfg_scatter(rel_path: &str, ast: &File, out: &mut Vec<Coh004Finding>) {
+pub(super) fn collect_file_cfg_scatter(rel_path: &str, ast: &File, out: &mut Vec<Coh004Finding>) {
     let mut groups: BTreeMap<String, Vec<ScatteredCfgItem>> = BTreeMap::new();
     for item in &ast.items {
         let Some((name, line, attrs)) = top_level_item_info(item) else {

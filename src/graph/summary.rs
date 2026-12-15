@@ -1,0 +1,95 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnSpan {
+    pub name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub is_pub: bool,
+    pub is_test: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModDecl {
+    pub name: String,
+    pub path_attr: Option<String>,
+    pub is_cfg_test: bool,
+    pub is_inline: bool,
+    pub children: Vec<ModDecl>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UseGlobKind {
+    None,
+    NonPrelude,
+    Prelude,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseEdge {
+    pub root_segment: String,
+    pub segments: Vec<String>,
+    pub glob_kind: UseGlobKind,
+    pub in_test_context: bool,
+    #[serde(default)]
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeMutSummary {
+    pub type_name: String,
+    pub mut_self_methods: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestrictedPubSymbol {
+    pub name: String,
+    pub scope: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubStructField {
+    pub struct_name: String,
+    pub field_name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleViolation {
+    pub rule_id: String,
+    pub line: usize,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subkind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperShatteringMetric {
+    pub fn_name: String,
+    pub parent_fn: String,
+    pub body_lines: usize,
+    pub param_count: usize,
+    pub chained_in_parent: bool,
+    pub excessive_params: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LocalAstSummary {
+    pub prod_lines: usize,
+    pub total_lines: usize,
+    pub mod_decls: Vec<ModDecl>,
+    pub use_edges: Vec<UseEdge>,
+    pub has_path_mod: bool,
+    pub path_mod_lines: Vec<usize>,
+    pub fn_spans: Vec<FnSpan>,
+    pub type_mut_summaries: Vec<TypeMutSummary>,
+    pub restricted_pub_symbols: Vec<RestrictedPubSymbol>,
+    pub pub_struct_pub_fields: Vec<PubStructField>,
+    pub inactive_cfg_idents: BTreeSet<String>,
+    pub rule_violations: Vec<RuleViolation>,
+    pub helper_shattering: Vec<HelperShatteringMetric>,
+}

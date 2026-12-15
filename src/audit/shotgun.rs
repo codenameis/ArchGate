@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::Metadata;
 
 use crate::git_history::{
-    GitHistoryError, GitHistoryOptions, GitHistoryReport, collect_fn_hotspots,
+    GitHistoryError, GitHistoryOptions, GitHistoryReport, collect_fn_hotspots_with_vcs,
 };
 use crate::graph::{AnalyzedFile, WorkspaceGraph};
-use crate::policy::{self, FileRole};
-use crate::workspace::{WorkspacePaths, strip_windows_verbatim_prefix};
+use crate::policy::FileRole;
+use crate::vcs::VcsBackend;
+use crate::workspace::{self, WorkspacePaths, strip_windows_verbatim_prefix};
 
 const MIN_COCHANGE_PAIR: usize = 3;
 const MIN_CHURN_HUB_COMMITS: usize = 5;
@@ -36,22 +37,24 @@ pub struct ShotgunFinding {
 
 pub(super) fn analyze_shotgun(
     paths: &WorkspacePaths,
+    metadata: &Metadata,
     graph: &WorkspaceGraph,
     history: &GitHistoryReport,
     coh003_pairs: &BTreeSet<(String, String)>,
+    scope_files: Option<&BTreeSet<String>>,
 ) -> Vec<ShotgunFinding> {
     if history.file_churn.is_empty() {
         return Vec::new();
     }
 
-    let static_edges = build_static_file_edges(&paths.root, graph);
+    let static_edges = build_static_file_edges(&paths.root, metadata, graph);
     let mut findings = Vec::new();
     let mut non_sibling_neighbors: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for pair in &history.co_changes {
         let a_prod = is_prod_file(graph, &pair.file_a);
         let b_prod = is_prod_file(graph, &pair.file_b);
-        if !a_prod || !b_prod || policy::is_same_component_pair(&pair.file_a, &pair.file_b) {
+        if !a_prod || !b_prod || workspace::is_same_component_pair(&pair.file_a, &pair.file_b) {
             continue;
         }
         non_sibling_neighbors
@@ -63,7 +66,10 @@ pub(super) fn analyze_shotgun(
             .or_default()
             .insert(pair.file_a.clone());
 
-        if pair.co_change_count < MIN_COCHANGE_PAIR {
+        if pair.co_change_count < MIN_COCHANGE_PAIR
+            || scope_files
+                .is_some_and(|scope| !scope.contains(&pair.file_a) && !scope.contains(&pair.file_b))
+        {
             continue;
         }
         let ordered = ordered_pair(&pair.file_a, &pair.file_b);
@@ -88,7 +94,10 @@ pub(super) fn analyze_shotgun(
     }
 
     for (file, &churn) in &history.file_churn {
-        if !is_prod_file(graph, file) || churn < MIN_CHURN_HUB_COMMITS {
+        if !is_prod_file(graph, file)
+            || churn < MIN_CHURN_HUB_COMMITS
+            || scope_files.is_some_and(|scope| !scope.contains(file))
+        {
             continue;
         }
         let neighbor_count = non_sibling_neighbors.get(file).map_or(0, BTreeSet::len);
@@ -116,6 +125,7 @@ pub(super) fn analyze_shotgun(
 
 pub(super) fn attach_hot_fns(
     paths: &WorkspacePaths,
+    vcs: &VcsBackend,
     findings: &mut [ShotgunFinding],
     hist_opts: &GitHistoryOptions,
 ) -> Result<(), GitHistoryError> {
@@ -132,7 +142,7 @@ pub(super) fn attach_hot_fns(
         return Ok(());
     }
 
-    let hotspots = collect_fn_hotspots(paths, &candidate_files, hist_opts)?;
+    let hotspots = collect_fn_hotspots_with_vcs(paths, vcs, &candidate_files, hist_opts)?;
     for f in findings.iter_mut() {
         for hs in &hotspots {
             if f.files.contains(&hs.file) {
@@ -149,9 +159,24 @@ pub(super) fn attach_hot_fns(
     Ok(())
 }
 
-fn build_static_file_edges(root: &Path, graph: &WorkspaceGraph) -> BTreeSet<(String, String)> {
+fn build_static_file_edges(
+    root: &Path,
+    metadata: &Metadata,
+    graph: &WorkspaceGraph,
+) -> BTreeSet<(String, String)> {
     let mut edges = BTreeSet::new();
-    let pkg_roots = discover_src_prefixes(root);
+    let pkg_roots = discover_src_prefixes(root, metadata);
+    let mut by_pkg_comp: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    for target_rel in graph.files.keys() {
+        let key = (
+            pkg_prefix_for_file(target_rel, &pkg_roots),
+            top_component_name(target_rel),
+        );
+        by_pkg_comp
+            .entry(key)
+            .or_default()
+            .push(target_rel.as_str());
+    }
 
     for (rel_path, analyzed) in &graph.files {
         if analyzed.role != FileRole::Prod {
@@ -165,12 +190,10 @@ fn build_static_file_edges(root: &Path, graph: &WorkspaceGraph) -> BTreeSet<(Str
             }
             if use_edge.root_segment == "crate"
                 && let Some(comp) = use_edge.segments.get(1)
+                && let Some(targets) = by_pkg_comp.get(&(src_prefix, comp.as_str()))
             {
-                for target_rel in graph.files.keys() {
-                    if target_rel != rel_path
-                        && pkg_prefix_for_file(target_rel, &pkg_roots) == src_prefix
-                        && top_component_name(target_rel) == *comp
-                    {
+                for &target_rel in targets {
+                    if target_rel != rel_path {
                         edges.insert(ordered_pair(rel_path, target_rel));
                     }
                 }
@@ -214,20 +237,15 @@ fn link_mod_decl_edges(
     }
 }
 
-fn discover_src_prefixes(root: &Path) -> Vec<String> {
-    let Ok(meta) = MetadataCommand::new().no_deps().current_dir(root).exec() else {
-        return Vec::new();
-    };
-    let ws_ids: BTreeSet<_> = meta.workspace_members.iter().collect();
-    meta.packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
+fn discover_src_prefixes(root: &Path, metadata: &Metadata) -> Vec<String> {
+    workspace::workspace_packages(metadata)
+        .into_iter()
         .filter_map(|pkg| {
             let dir = strip_windows_verbatim_prefix(
                 pkg.manifest_path.parent()?.as_std_path().to_path_buf(),
             );
             let rel = dir.strip_prefix(root).ok()?;
-            Some(rel.to_string_lossy().replace('\\', "/"))
+            Some(workspace::normalize_rel_path(&rel.to_string_lossy()))
         })
         .collect()
 }
@@ -264,5 +282,89 @@ fn ordered_pair(a: &str, b: &str) -> (String, String) {
         (a.to_owned(), b.to_owned())
     } else {
         (b.to_owned(), a.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::analyze_shotgun;
+    use crate::git_history::{CoChangePair, GitHistoryReport, GitHistoryStatus};
+    use crate::graph::analyze_workspace;
+    use crate::policy::NetworkMode;
+    use crate::workspace::{WorkspacePaths, load_workspace_metadata};
+    use std::collections::{BTreeMap, BTreeSet};
+    use tempfile::TempDir;
+
+    #[test]
+    fn shotgun_touched_only_filters_to_scoped_pairs_and_hubs() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"sg\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+        )
+        .unwrap();
+        for f in ["src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"] {
+            std::fs::write(tmp.path().join(f), "pub fn x() {}\n").unwrap();
+        }
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        let meta = load_workspace_metadata(&paths.root, NetworkMode::Online).unwrap();
+        let graph = analyze_workspace(&paths).unwrap();
+        let history = GitHistoryReport {
+            status: GitHistoryStatus::Available,
+            file_churn: BTreeMap::from([
+                ("src/a.rs".to_owned(), 6),
+                ("src/c.rs".to_owned(), 6),
+                ("src/d.rs".to_owned(), 1),
+            ]),
+            co_changes: vec![
+                CoChangePair {
+                    file_a: "src/a.rs".to_owned(),
+                    file_b: "src/b.rs".to_owned(),
+                    co_change_count: 3,
+                },
+                CoChangePair {
+                    file_a: "src/c.rs".to_owned(),
+                    file_b: "src/d.rs".to_owned(),
+                    co_change_count: 3,
+                },
+                CoChangePair {
+                    file_a: "src/a.rs".to_owned(),
+                    file_b: "src/c.rs".to_owned(),
+                    co_change_count: 1,
+                },
+                CoChangePair {
+                    file_a: "src/a.rs".to_owned(),
+                    file_b: "src/d.rs".to_owned(),
+                    co_change_count: 1,
+                },
+                CoChangePair {
+                    file_a: "src/b.rs".to_owned(),
+                    file_b: "src/c.rs".to_owned(),
+                    co_change_count: 1,
+                },
+            ],
+            skipped_bulk_commits: 0,
+        };
+        let scope = BTreeSet::from(["src/a.rs".to_owned()]);
+        let scoped = analyze_shotgun(
+            &paths,
+            &meta,
+            &graph,
+            &history,
+            &BTreeSet::new(),
+            Some(&scope),
+        );
+        assert!(
+            scoped
+                .iter()
+                .all(|f| f.files.iter().any(|p| p == "src/a.rs"))
+        );
+        assert_ne!(scoped.len(), 0);
     }
 }

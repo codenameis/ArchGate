@@ -302,10 +302,7 @@ fn check_rust_test_lock(
     before_opt: Option<&str>,
     after: &str,
 ) -> Result<(), PreEditBlock> {
-    let is_dedicated = rel_key.starts_with("tests/")
-        || rel_key.contains("/tests/")
-        || rel_key.ends_with("_tests.rs")
-        || rel_key.ends_with("_test.rs");
+    let is_dedicated = crate::workspace::is_dedicated_test_file(rel_key);
     let before_src = before_opt.unwrap_or("");
 
     match rules::check_append_only_tests(before_src, after, is_dedicated) {

@@ -6,6 +6,7 @@ use crate::audit;
 use crate::boundary::{self, BoundaryOptions};
 use crate::compressor::{self, FastOptions};
 use crate::scaffold::{self, ScaffoldMode};
+use crate::vcs::{self, WorkspaceContext};
 use crate::workspace::{AgentEnv, PrivilegedAction, WorkspacePaths};
 
 use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
@@ -159,11 +160,13 @@ fn run_fast_cmd(
     agent_env: AgentEnv,
     offline: bool,
 ) -> CommandOutput {
-    run_fast_pipeline(
-        paths,
-        &args.to_boundary_options(agent_env, offline),
-        &args.to_fast_options(agent_env, offline),
-    )
+    let boundary_opts = args.to_boundary_options(agent_env, offline);
+    let fast_opts = args.to_fast_options(agent_env, offline);
+    let ctx = match vcs::build_workspace_context(paths, fast_opts.git_mode, fast_opts.network) {
+        Ok(ctx) => ctx,
+        Err(err) => return err_output(&format!("error: {err}")),
+    };
+    run_fast_pipeline_with_ctx(paths, &boundary_opts, &fast_opts, &ctx)
 }
 
 fn run_verify_cmd(
@@ -172,15 +175,18 @@ fn run_verify_cmd(
     agent_env: AgentEnv,
     offline: bool,
 ) -> CommandOutput {
-    let fast_out = run_fast_pipeline(
-        paths,
-        &args.to_boundary_options(agent_env, offline),
-        &args.to_fast_options(agent_env, offline),
-    );
+    let boundary_opts = args.to_boundary_options(agent_env, offline);
+    let fast_opts = args.to_fast_options(agent_env, offline);
+    let verify_opts = args.to_verify_options(agent_env, offline);
+    let ctx = match vcs::build_workspace_context(paths, verify_opts.git_mode, verify_opts.network) {
+        Ok(ctx) => ctx,
+        Err(err) => return err_output(&format!("error: {err}")),
+    };
+    let fast_out = run_fast_pipeline_with_ctx(paths, &boundary_opts, &fast_opts, &ctx);
     if fast_out.exit_code != 0 {
         return fast_out;
     }
-    match compressor::run_verify_checks(paths, &args.to_verify_options(agent_env, offline)) {
+    match compressor::run_verify_checks_with_ctx(paths, &verify_opts, &ctx) {
         Ok(res) => CommandOutput {
             exit_code: res.exit_code,
             stdout: res.output,
@@ -190,12 +196,18 @@ fn run_verify_cmd(
     }
 }
 
-fn run_fast_pipeline(
+fn run_fast_pipeline_with_ctx(
     paths: &WorkspacePaths,
     boundary_opts: &BoundaryOptions,
     fast_opts: &FastOptions,
+    ctx: &WorkspaceContext,
 ) -> CommandOutput {
-    let b_res = match boundary::run_boundary(paths, boundary_opts) {
+    let b_res = match boundary::run_boundary_with_ctx(
+        paths,
+        boundary_opts,
+        crate::boundary::BoundaryBaselineAction::Apply,
+        ctx,
+    ) {
         Ok(res) => res,
         Err(err) => return err_output(&format!("error: {err}")),
     };
@@ -207,7 +219,7 @@ fn run_fast_pipeline(
         };
     }
 
-    match compressor::run_fast_checks(paths, fast_opts) {
+    match compressor::run_fast_checks_with_ctx(paths, fast_opts, ctx) {
         Ok(res) => CommandOutput {
             exit_code: res.exit_code,
             stdout: res.output,
@@ -230,7 +242,11 @@ fn run_audit_cmd(
     }
 
     let opts = args.to_audit_options(agent_env, offline);
-    match audit::run_audit(paths, &opts) {
+    let ctx = match vcs::build_workspace_context(paths, opts.git_mode, opts.network) {
+        Ok(ctx) => ctx,
+        Err(err) => return err_output(&format!("error: {err}")),
+    };
+    match audit::run_audit_with_ctx(paths, &opts, &ctx) {
         Ok(res) => CommandOutput {
             exit_code: res.exit_code,
             stdout: res.output,

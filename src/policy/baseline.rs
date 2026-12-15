@@ -105,7 +105,7 @@ impl BaselineDoc {
 
 #[must_use]
 pub fn boundary_key(rule_id: &str, subkind: &str, rel_path: &str) -> String {
-    let norm = normalize_rel_slash(rel_path);
+    let norm = super::normalize_rel_path(rel_path);
     format!("{rule_id}:{subkind}::{norm}")
 }
 
@@ -118,7 +118,7 @@ pub fn boundary_cycle_key(members: &[String]) -> String {
 }
 
 #[must_use]
-pub fn build_boundary_counts<'a>(
+pub(super) fn build_boundary_counts<'a>(
     keys: impl IntoIterator<Item = Option<&'a str>>,
 ) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
@@ -126,14 +126,6 @@ pub fn build_boundary_counts<'a>(
         *counts.entry(key.to_owned()).or_insert(0) += 1;
     }
     counts
-}
-
-fn normalize_rel_slash(rel_path: &str) -> String {
-    let mut normalized = rel_path.replace('\\', "/");
-    while let Some(stripped) = normalized.strip_prefix("./") {
-        normalized = stripped.to_owned();
-    }
-    normalized
 }
 
 #[cfg(test)]

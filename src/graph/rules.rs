@@ -1,10 +1,7 @@
 use proc_macro2::TokenStream;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{AttrStyle, Attribute, Expr, File, Item, Meta};
 use thiserror::Error;
-
-use crate::policy::RuleViolation;
 
 use super::walk::{AstNode, item_attrs, walk_file};
 
@@ -13,7 +10,9 @@ pub use super::normalize::{
     attrs_have_cfg_test, attrs_mention_cfg_test_anywhere, has_ignore_attr, is_test_fn_attr,
     normalize_expr, normalize_file,
 };
-pub use super::shattering::{analyze_helper_shattering, check_prod_test_cheating};
+pub use super::prod_cheating::check_prod_test_cheating;
+pub use super::shattering::analyze_helper_shattering;
+pub use super::summary::RuleViolation;
 pub use super::test_checks::check_fake_tests;
 
 const BANNED_EXPECT_LINTS: [&str; 38] = [
@@ -216,10 +215,10 @@ fn validate_added_test_item(item: &Item, violations: &mut Vec<RuleViolation>) {
 #[must_use]
 pub fn check_ironclad(file: &File) -> Vec<RuleViolation> {
     let mut violations = Vec::new();
-    walk_file(file, |node| match node {
-        AstNode::Attrs(attrs) => inspect_ironclad_attrs(attrs, &mut violations),
-        AstNode::Macro(mac) => inspect_ironclad_macro(mac, &mut violations),
-        AstNode::Expr(_) => {}
+    walk_file(file, |node| {
+        if let AstNode::Attrs(attrs) = node {
+            inspect_ironclad_attrs(attrs, &mut violations);
+        }
     });
     violations
 }
@@ -354,30 +353,6 @@ fn validate_expect_meta(
     }
 }
 
-fn inspect_ironclad_macro(mac: &syn::Macro, violations: &mut Vec<RuleViolation>) {
-    let Some(last) = mac.path.segments.last() else {
-        return;
-    };
-    let name = last.ident.to_string();
-    if name != "assert_eq" && name != "debug_assert_eq" {
-        return;
-    }
-    let Ok(args) = mac.parse_body_with(Punctuated::<Expr, syn::Token![,]>::parse_terminated) else {
-        return;
-    };
-    let mut iter = args.iter();
-    if let (Some(lhs), Some(rhs)) = (iter.next(), iter.next())
-        && normalize_expr(lhs) == normalize_expr(rhs)
-    {
-        violations.push(RuleViolation {
-            rule_id: "IRONCLAD-004".to_owned(),
-            line: mac.span().start().line,
-            message: format!("tautological {name}!(X, X) assertion"),
-            subkind: "tautological_assert".to_owned(),
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{RuleError, attrs_have_cfg_test, check_append_only_tests};
@@ -396,7 +371,7 @@ mod tests {
     #[test]
     fn w2_cfg_attr_unwrapping_blocks_bypasses_and_allows_valid_expect() {
         use super::{check_ironclad, has_ignore_attr};
-        use crate::policy::RuleViolation;
+        use crate::graph::RuleViolation;
 
         let blocked = [
             concat!("#", "[cfg_attr(all(), ", "allow", "(dead_code))] fn f() {}"),
@@ -441,7 +416,7 @@ mod tests {
     #[test]
     fn w2_fake_tests_visit_await_break_const_raw_addr() {
         use super::check_fake_tests;
-        use crate::policy::RuleViolation;
+        use crate::graph::RuleViolation;
 
         let empty: Vec<RuleViolation> = Vec::new();
         let valid_src = r"
@@ -511,10 +486,13 @@ trait Bar {
 ";
         let cheat_ast = syn::parse_file(cheat_src).unwrap();
         let violations = check_prod_test_cheating(&cheat_ast);
-        assert!(
-            violations.len() >= 6,
-            "expected >=6 SCOPE-002 violations across impl/trait items, got: {violations:?}"
-        );
+        assert_eq!(violations.len(), 4, "got: {violations:?}");
+        assert!(violations.iter().all(|v| v.subkind != "mutants_skip"));
+        let skips = super::check_ironclad(&cheat_ast)
+            .into_iter()
+            .filter(|v| v.rule_id == "IRONCLAD-002" && v.subkind == "mutants_skip")
+            .count();
+        assert_eq!(skips, 2);
 
         let scoped_src = r"
 struct Foo;

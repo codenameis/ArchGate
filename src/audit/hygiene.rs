@@ -5,9 +5,9 @@ use syn::{Item, Visibility};
 use crate::cohesion::VisibilityLeakFinding;
 use crate::git_history::{self, GitHistoryError};
 use crate::graph::WorkspaceGraph;
-use crate::policy::{self, FileRole};
-use crate::vcs::GitMode;
-use crate::workspace::WorkspacePaths;
+use crate::policy::FileRole;
+use crate::vcs::{GitMode, VcsBackend};
+use crate::workspace::{self, WorkspacePaths};
 
 const FILE_BLOAT_ADVISORY_PROD_LINES: usize = 450;
 const FILE_BLOAT_OVER_CAP_PROD_LINES: usize = 600;
@@ -34,8 +34,10 @@ pub struct HygieneFinding {
 
 pub(super) struct HygieneInput<'a> {
     pub(super) paths: &'a WorkspacePaths,
+    pub(super) vcs: &'a VcsBackend,
     pub(super) graph: &'a WorkspaceGraph,
     pub(super) visibility_leaks: &'a [VisibilityLeakFinding],
+    pub(super) restricted_mods: &'a BTreeMap<String, String>,
     pub(super) scope_files: Option<&'a BTreeSet<String>>,
     pub(super) now_unix_secs: i64,
     pub(super) git_mode: GitMode,
@@ -144,18 +146,24 @@ fn collect_shattering_and_allow_debt(
             });
         }
 
+        let mut file_blame_ages: Option<Option<BTreeMap<usize, u64>>> = None;
         for v in &analyzed.summary.rule_violations {
             if v.rule_id != "IRONCLAD-001" && v.rule_id != "IRONCLAD-003" {
                 continue;
             }
-            let age_days = git_history::blame_line_age_days(
-                input.paths,
-                rel_path,
-                v.line,
-                input.now_unix_secs,
-                input.git_mode,
-            )?
-            .map(|b| b.age_days);
+            let ages = if let Some(cached) = &file_blame_ages {
+                cached.as_ref()
+            } else {
+                let loaded = git_history::blame_file_line_ages(
+                    input.paths,
+                    input.vcs,
+                    rel_path,
+                    input.now_unix_secs,
+                    input.git_mode,
+                )?;
+                file_blame_ages.insert(loaded).as_ref()
+            };
+            let age_days = ages.and_then(|map| map.get(&v.line).copied());
 
             let symbol = if v.subkind.is_empty() {
                 v.rule_id.clone()
@@ -181,8 +189,7 @@ fn collect_shattering_and_allow_debt(
 }
 
 fn collect_single_consumer_shared(input: &HygieneInput<'_>, findings: &mut Vec<HygieneFinding>) {
-    let restricted_mods = collect_restricted_declared_modules(input);
-    if restricted_mods.is_empty() {
+    if input.restricted_mods.is_empty() {
         return;
     }
 
@@ -196,9 +203,9 @@ fn collect_single_consumer_shared(input: &HygieneInput<'_>, findings: &mut Vec<H
                 continue;
             }
             if let Some(target_mod) = edge.segments.get(1)
-                && let Some(target_file) = restricted_mods.get(target_mod)
+                && let Some(target_file) = input.restricted_mods.get(target_mod)
                 && target_file != rel_path
-                && !policy::is_same_component_pair(rel_path, target_file)
+                && !workspace::is_same_component_pair(rel_path, target_file)
             {
                 prod_importers
                     .entry(target_file.clone())
@@ -235,33 +242,26 @@ fn collect_single_consumer_shared(input: &HygieneInput<'_>, findings: &mut Vec<H
     }
 }
 
-fn collect_restricted_declared_modules(input: &HygieneInput<'_>) -> BTreeMap<String, String> {
-    let mut mods = BTreeMap::new();
-    for (rel_path, analyzed) in &input.graph.files {
-        if analyzed.role != FileRole::Prod
-            || (!rel_path.ends_with("/lib.rs") && rel_path != "src/lib.rs")
+pub(super) fn collect_lib_restricted_mods(
+    rel_path: &str,
+    ast: &syn::File,
+    graph: &WorkspaceGraph,
+    mods: &mut BTreeMap<String, String>,
+) {
+    if rel_path != "src/lib.rs" && !rel_path.ends_with("/lib.rs") {
+        return;
+    }
+    let prefix = rel_path.strip_suffix("lib.rs").unwrap_or("");
+    for item in &ast.items {
+        if let Item::Mod(m) = item
+            && m.content.is_none()
+            && matches!(m.vis, Visibility::Restricted(_))
         {
-            continue;
-        }
-        let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel_path)) else {
-            continue;
-        };
-        let Ok(ast) = syn::parse_file(&src) else {
-            continue;
-        };
-        let prefix = rel_path.strip_suffix("lib.rs").unwrap_or("");
-        for item in &ast.items {
-            if let Item::Mod(m) = item
-                && m.content.is_none()
-                && matches!(m.vis, Visibility::Restricted(_))
-            {
-                let name = m.ident.to_string();
-                let target_rel = format!("{prefix}{name}.rs");
-                if input.graph.files.contains_key(&target_rel) {
-                    mods.insert(name, target_rel);
-                }
+            let name = m.ident.to_string();
+            let target_rel = format!("{prefix}{name}.rs");
+            if graph.files.contains_key(&target_rel) {
+                mods.insert(name, target_rel);
             }
         }
     }
-    mods
 }

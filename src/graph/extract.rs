@@ -4,18 +4,16 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ImplItem, Item, TraitItem, Type, UseTree, Visibility};
 
-use crate::policy::{
-    FnSpan, LocalAstSummary, ModDecl, PubStructField, RestrictedPubSymbol, TypeMutSummary, UseEdge,
-    UseGlobKind,
-};
-
+use super::dual_loc::compute_dual_loc;
 use super::rules::{
     analyze_helper_shattering, attrs_have_cfg_test, check_fake_tests, check_ironclad,
     check_prod_test_cheating, is_test_fn_attr,
 };
-use super::walk::{
-    collect_self_field_mutations, compute_dual_loc, impl_item_attrs, item_attrs, trait_item_attrs,
+use super::summary::{
+    FnSpan, LocalAstSummary, ModDecl, PubStructField, RestrictedPubSymbol, TypeMutSummary, UseEdge,
+    UseGlobKind,
 };
+use super::walk::{impl_item_attrs, item_attrs, trait_item_attrs};
 
 pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error> {
     let ast = syn::parse_file(src)?;
@@ -25,7 +23,7 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
         total_lines,
         ..LocalAstSummary::default()
     };
-    let mut mut_map: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut mut_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     summary.mod_decls = extract_mod_decls(&ast.items, &mut summary);
     UseEdgeVisitor {
@@ -36,13 +34,10 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
 
     summary.type_mut_summaries = mut_map
         .into_iter()
-        .map(
-            |(type_name, (mut_self_methods, mut_field_accesses))| TypeMutSummary {
-                type_name,
-                mut_self_methods,
-                mut_field_accesses,
-            },
-        )
+        .map(|(type_name, mut_self_methods)| TypeMutSummary {
+            type_name,
+            mut_self_methods,
+        })
         .collect();
 
     summary.rule_violations.extend(check_ironclad(&ast));
@@ -83,7 +78,7 @@ fn extract_items_info(
     items: &[Item],
     in_test_ctx: bool,
     summary: &mut LocalAstSummary,
-    mut_map: &mut BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    mut_map: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     for item in items {
         let attrs = item_attrs(item).unwrap_or(&[]);
@@ -131,7 +126,7 @@ fn extract_impl_info(
     imp: &syn::ItemImpl,
     in_test_ctx: bool,
     summary: &mut LocalAstSummary,
-    mut_map: &mut BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    mut_map: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     let type_name = type_to_ident_name(&imp.self_ty);
     for ii in &imp.items {
@@ -149,9 +144,10 @@ fn extract_impl_info(
             });
             let is_mut_self = f.sig.receiver().is_some_and(|rec| rec.mutability.is_some());
             if is_mut_self {
-                let entry = mut_map.entry(type_name.clone()).or_default();
-                entry.0.insert(f.sig.ident.to_string());
-                collect_self_field_mutations(&f.block, &mut entry.1);
+                mut_map
+                    .entry(type_name.clone())
+                    .or_default()
+                    .insert(f.sig.ident.to_string());
             }
         }
     }
@@ -421,8 +417,8 @@ fn type_to_ident_name(ty: &Type) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::summary::UseGlobKind;
     use super::parse_local_ast_summary;
-    use crate::policy::UseGlobKind;
 
     #[test]
     fn extract_summarizes_uses_spans_mutations_visibility_and_cfg() {
@@ -447,8 +443,6 @@ fn unix_only() {}
         let mut_summary = &summary.type_mut_summaries[0];
         assert!(mut_summary.mut_self_methods.contains("bump"));
         assert!(mut_summary.mut_self_methods.contains("reset"));
-        assert!(mut_summary.mut_field_accesses.contains("count"));
-        assert!(mut_summary.mut_field_accesses.contains("secret"));
     }
 
     #[test]

@@ -2,9 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use syn::{Attribute, Block, Expr, File, ImplItem, Item, Meta, ReturnType, Stmt, Type};
 
-use crate::policy::RuleViolation;
-
 use super::normalize::{attrs_have_cfg_test, for_each_effective_meta, is_test_fn_attr};
+use super::summary::RuleViolation;
 use super::test_assertions::inspect_block_assertions;
 
 const HELPER_PREFIXES: [&str; 4] = ["assert_", "check_", "verify_", "expect_"];

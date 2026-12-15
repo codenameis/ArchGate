@@ -16,15 +16,6 @@ mod vcs_suite;
 
 #[test]
 fn stub_zones_and_cli_entry_are_linked_and_callable() {
-    assert_eq!(archgate::guard::zone_name(), "L2_engines");
-    assert_eq!(archgate::guard::shell::zone_name(), "L2_engines");
-    assert_eq!(archgate::boundary::zone_name(), "L2_engines");
-    assert_eq!(archgate::compressor::zone_name(), "L2_engines");
-    assert_eq!(archgate::scip::zone_name(), "L2_engines");
-    assert_eq!(archgate::git_history::zone_name(), "L2_engines");
-    assert_eq!(archgate::scaffold::zone_name(), "L2_engines");
-    assert_eq!(archgate::cohesion::zone_name(), "L3a_analysis");
-    assert_eq!(archgate::audit::zone_name(), "L3a_analysis");
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = archgate::cli::run_with_io(

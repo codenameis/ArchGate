@@ -1,9 +1,9 @@
-use archgate::graph::analyze_workspace;
 use archgate::graph::rules::{
     analyze_helper_shattering, check_append_only_tests, check_fake_tests, check_ironclad,
     check_prod_test_cheating,
 };
-use archgate::policy::{FileRole, RuleViolation};
+use archgate::graph::{RuleViolation, analyze_workspace};
+use archgate::policy::FileRole;
 use archgate::workspace::WorkspacePaths;
 
 use crate::fixtures::{make_temp_crate, write_file};

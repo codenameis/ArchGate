@@ -319,10 +319,7 @@ fn build_tree_globset(extra_globs: &[String]) -> Result<GlobSet, WorkspaceError>
 
 #[must_use]
 pub fn is_receipt_tracked_path(rel_path: &str, extra_matcher: &GlobSet) -> bool {
-    let mut norm = rel_path.replace('\\', "/");
-    while let Some(stripped) = norm.strip_prefix("./") {
-        norm = stripped.to_owned();
-    }
+    let norm = crate::policy::normalize_rel_path(rel_path);
     let is_rs = Path::new(&norm)
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));

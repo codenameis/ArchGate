@@ -1,13 +1,11 @@
-pub mod clippy;
-pub mod mutants;
+mod clippy;
+mod mutants;
 mod process;
-pub mod scope;
-pub mod test_slicer;
+mod scope;
+mod test_slicer;
 
 use std::io::ErrorKind;
-use std::path::Path;
 
-use cargo_metadata::Metadata;
 use tempfile::TempDir;
 
 use crate::graph;
@@ -15,6 +13,7 @@ use crate::policy::VerifiedReceipt;
 use crate::vcs;
 use crate::workspace::{self, WorkspacePaths};
 
+pub use crate::policy::{NetworkMode, ToolStrictness};
 pub use clippy::{CompressedDiagnostics, compress_cargo_json};
 pub use mutants::{
     MutantEvalReport, MutantException, MutantOutcome, MutantStatus, diff_intersects_prod_fn_body,
@@ -25,26 +24,33 @@ pub use process::{
     CompressorError, CompressorResult, DenyOptions, FastOptions, MutantsOptions, VerifyOptions,
 };
 pub use scope::{
-    CargoScope, NetworkMode, ScopeInput, ScopeKind, StrictVerifyMode, ToolStrictness,
-    WorkspaceScopeMode, append_cargo_offline_args, append_deny_offline_args,
-    append_mutants_offline_args, compress_ast_grep_json, compress_fmt_check, resolve_cargo_scope,
+    CargoScope, ScopeInput, ScopeKind, StrictVerifyMode, WorkspaceScopeMode,
+    append_cargo_offline_args, append_deny_offline_args, append_mutants_offline_args,
+    compress_ast_grep_json, compress_fmt_check, resolve_cargo_scope,
 };
 pub use test_slicer::{SlicedTestFailure, SlicedTestOutput, slice_test_output};
 
 use process::{
-    clear_fail_log, combined_output, ensure_trailing_newline, escape_regex_literal, probe_tool_ok,
-    read_mutants_outcomes, resolve_context, run_cmd, run_cmd_owned, write_fail_log,
+    clear_fail_log, combined_output, ensure_trailing_newline, execute_mutants_cmd,
+    missing_tool_result, probe_tool_ok, resolve_context_with_ctx, retry_timed_out_mutants, run_cmd,
+    run_cmd_owned, run_optional_ast_grep_failed, write_fail_log,
 };
 use scope::scoped_lib_packages;
 
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L2_engines"
-}
+use cargo_metadata::Metadata;
 
 pub fn run_fast_checks(
     paths: &WorkspacePaths,
     opts: &FastOptions,
+) -> Result<CompressorResult, CompressorError> {
+    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    run_fast_checks_with_ctx(paths, opts, &ctx)
+}
+
+pub(crate) fn run_fast_checks_with_ctx(
+    paths: &WorkspacePaths,
+    opts: &FastOptions,
+    ctx: &vcs::WorkspaceContext,
 ) -> Result<CompressorResult, CompressorError> {
     let fmt_out = run_cmd(paths, "cargo", &["fmt", "--all", "--", "--check"])?;
     if !fmt_out.status.success() {
@@ -58,8 +64,7 @@ pub fn run_fast_checks(
         });
     }
 
-    let (_, _, cargo_scope) =
-        resolve_context(paths, opts.git_mode, opts.scope_mode, ScopeKind::Fast)?;
+    let (_, cargo_scope) = resolve_context_with_ctx(paths, ctx, opts.scope_mode, ScopeKind::Fast)?;
     let mut clippy_args = vec!["clippy".to_owned()];
     clippy_args.extend(cargo_scope.to_cargo_args());
     clippy_args.extend([
@@ -115,8 +120,18 @@ pub fn run_verify_checks(
     paths: &WorkspacePaths,
     opts: &VerifyOptions,
 ) -> Result<CompressorResult, CompressorError> {
-    let (policy, metadata, cargo_scope) =
-        resolve_context(paths, opts.git_mode, opts.scope_mode, ScopeKind::Verify)?;
+    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    run_verify_checks_with_ctx(paths, opts, &ctx)
+}
+
+pub(crate) fn run_verify_checks_with_ctx(
+    paths: &WorkspacePaths,
+    opts: &VerifyOptions,
+    ctx: &vcs::WorkspaceContext,
+) -> Result<CompressorResult, CompressorError> {
+    let (policy, cargo_scope) =
+        resolve_context_with_ctx(paths, ctx, opts.scope_mode, ScopeKind::Verify)?;
+    let metadata = &ctx.metadata;
     let mut skipped_tools = Vec::new();
     let has_nextest = probe_tool_ok(&paths.root, "cargo", &["nextest", "--version"]);
     if !has_nextest {
@@ -154,7 +169,7 @@ pub fn run_verify_checks(
         });
     }
 
-    if let Some(fail) = run_doc_checks(paths, &metadata, &cargo_scope, opts, &skipped_tools)? {
+    if let Some(fail) = run_doc_checks(paths, metadata, &cargo_scope, opts, &skipped_tools)? {
         return Ok(fail);
     }
 
@@ -182,8 +197,8 @@ pub fn run_mutants_check(
         return Ok(missing_tool_result("cargo-mutants", opts.strict_tools));
     }
 
-    let vcs_backend = vcs::probe_vcs(paths, opts.git_mode)?;
-    let diff = vcs_backend.unified_diff(paths)?;
+    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    let diff = ctx.vcs.unified_diff(paths)?;
     let tmp = TempDir::new().map_err(|source| CompressorError::Io {
         path: paths.root.clone(),
         source,
@@ -209,7 +224,7 @@ pub fn run_mutants_check(
             });
         }
     };
-    let graph = graph::analyze_workspace(paths)?;
+    let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)?;
     let report =
         evaluate_mutant_outcomes(&outcomes, &exceptions, &diff, &graph, opts.strict_verify);
 
@@ -247,36 +262,6 @@ pub fn run_deny_check(
             skipped_tools: Vec::new(),
         })
     }
-}
-
-fn missing_tool_result(tool: &str, strict: ToolStrictness) -> CompressorResult {
-    let is_strict = strict == ToolStrictness::Strict;
-    CompressorResult {
-        exit_code: u8::from(is_strict),
-        output: if is_strict {
-            format!("missing required tool: {tool}\n")
-        } else {
-            "OK\n".to_owned()
-        },
-        skipped_tools: vec![tool.to_owned()],
-    }
-}
-
-fn run_optional_ast_grep_failed(
-    paths: &WorkspacePaths,
-    max_issues: usize,
-) -> Result<Option<String>, CompressorError> {
-    if !paths.root.join("sgconfig.yml").is_file() && !paths.root.join("sgconfig.yaml").is_file() {
-        return Ok(None);
-    }
-    let out = run_cmd(paths, "ast-grep", &["scan", "--json"])?;
-    if !out.status.success() {
-        let raw = combined_output(&out);
-        write_fail_log(paths, &raw)?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        return Ok(Some(compress_ast_grep_json(&stdout, max_issues)));
-    }
-    Ok(None)
 }
 
 fn run_doc_checks(
@@ -340,67 +325,12 @@ fn run_doc_checks(
     Ok(None)
 }
 
-fn execute_mutants_cmd(
-    paths: &WorkspacePaths,
-    diff_path: &Path,
-    out_dir: &Path,
-    opts: &MutantsOptions,
-    retry_filter: Option<&str>,
-) -> Result<Vec<MutantOutcome>, CompressorError> {
-    let mut args = vec![
-        "mutants".to_owned(),
-        "--in-diff".to_owned(),
-        diff_path.to_string_lossy().into_owned(),
-        "-o".to_owned(),
-        out_dir.to_string_lossy().into_owned(),
-        "--timeout".to_owned(),
-        opts.timeout_secs.to_string(),
-    ];
-    if retry_filter.is_some() {
-        args.push("-j".to_owned());
-        args.push("1".to_owned());
-    } else if let Some(jobs) = opts.jobs {
-        args.push("-j".to_owned());
-        args.push(jobs.to_string());
-    }
-    if let Some(re) = retry_filter {
-        args.push("--re".to_owned());
-        args.push(escape_regex_literal(re));
-    }
-    append_mutants_offline_args(&mut args, opts.network);
-
-    let out = run_cmd_owned(paths, "cargo", &args, None)?;
-    read_mutants_outcomes(out_dir, &out)
-}
-
-fn retry_timed_out_mutants(
-    paths: &WorkspacePaths,
-    diff_path: &Path,
-    tmp_root: &Path,
-    opts: &MutantsOptions,
-    outcomes: &mut [MutantOutcome],
-) -> Result<(), CompressorError> {
-    for (idx, item) in outcomes.iter_mut().enumerate() {
-        if item.status != MutantStatus::Timeout {
-            continue;
-        }
-        let retry_dir = tmp_root.join(format!("retry_{idx}"));
-        let retried =
-            execute_mutants_cmd(paths, diff_path, &retry_dir, opts, Some(&item.function))?;
-        if let Some(updated) = retried.into_iter().find(|r| {
-            r.file == item.file && r.function == item.function && r.replacement == item.replacement
-        }) {
-            item.status = updated.status;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::NetworkMode;
     use super::scope::{
-        NetworkMode, append_cargo_offline_args, append_deny_offline_args,
-        append_mutants_offline_args, compress_fmt_check,
+        append_cargo_offline_args, append_deny_offline_args, append_mutants_offline_args,
+        compress_fmt_check,
     };
     use std::path::Path;
 
@@ -425,33 +355,5 @@ mod tests {
             "Diff in C:\\repo\\src\\a.rs at line 4:\nDiff in C:\\repo\\src\\a.rs at line 9:\n";
         let compact = compress_fmt_check(fmt_raw, Path::new(r"C:\repo"), 12);
         assert_eq!(compact, "FMT src/a.rs\nfix: cargo fmt --all");
-    }
-
-    #[test]
-    fn w2_mutants_regex_escape_and_missing_outcomes_includes_stderr() {
-        use std::process::Command;
-
-        use tempfile::TempDir;
-
-        use super::CompressorError;
-        use super::process::{escape_regex_literal, read_mutants_outcomes};
-
-        assert_eq!(
-            escape_regex_literal("Foo::bar(a+b)[0]?*$"),
-            r"Foo::bar\(a\+b\)\[0\]\?\*\$"
-        );
-        let tmp = TempDir::new().unwrap();
-        let out = Command::new("cargo")
-            .arg("--definitely-invalid-flag-xyz")
-            .output()
-            .unwrap();
-        let err = read_mutants_outcomes(tmp.path(), &out).unwrap_err();
-        match err {
-            CompressorError::MutantsOutputMissing { stderr, .. } => {
-                assert_ne!(stderr.trim(), "");
-                assert!(stderr.contains("unexpected argument"), "stderr: {stderr}");
-            }
-            other => panic!("expected MutantsOutputMissing, got: {other:?}"),
-        }
     }
 }

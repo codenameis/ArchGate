@@ -32,122 +32,168 @@ pub(super) struct VisibilityAnalysis {
     pub(super) visibility_leaks: Vec<VisibilityLeakFinding>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CandidateKind {
-    Coh003Eligible,
-    LeakOnly,
-}
-
 struct RestrictedCandidate {
     name: String,
     line: usize,
     scope: String,
-    kind: CandidateKind,
+    coh003_eligible: bool,
 }
 
-pub(super) fn analyze_visibility(
-    graph: &WorkspaceGraph,
-    parsed_files: &BTreeMap<String, File>,
-    scip: Option<&ScipIndex>,
-    scope_files: Option<&BTreeSet<String>>,
-) -> VisibilityAnalysis {
-    let Some(scip_idx) = scip else {
-        return VisibilityAnalysis::default();
-    };
+pub(super) struct VisibilityStream<'a> {
+    scip: Option<&'a ScipIndex>,
+    graph: &'a WorkspaceGraph,
+    cfg_guarded_idents: BTreeSet<String>,
+    test_spans: BTreeMap<String, Vec<(usize, usize)>>,
+    candidates_by_file: BTreeMap<String, Vec<RestrictedCandidate>>,
+}
 
-    let cfg_guarded_idents = collect_cfg_guarded_idents(graph, parsed_files);
-    let test_spans = collect_inline_test_spans(parsed_files);
-    let (prod_consumers, test_consumers, def_index) =
-        index_scip_occurrences(scip_idx, graph, &test_spans);
+impl<'a> VisibilityStream<'a> {
+    pub(super) fn new(graph: &'a WorkspaceGraph, scip: Option<&'a ScipIndex>) -> Self {
+        let cfg_guarded_idents = graph
+            .files
+            .values()
+            .flat_map(|a| a.summary.inactive_cfg_idents.iter().cloned())
+            .collect();
+        Self {
+            scip,
+            graph,
+            cfg_guarded_idents,
+            test_spans: BTreeMap::new(),
+            candidates_by_file: BTreeMap::new(),
+        }
+    }
 
-    let mut out = VisibilityAnalysis::default();
-    for (rel_path, ast) in parsed_files {
-        if let Some(scope) = scope_files
-            && !scope.contains(rel_path)
+    pub(super) fn visit_file(&mut self, rel_path: &str, ast: &File, in_scope: bool) {
+        if self.scip.is_none() {
+            return;
+        }
+        CfgIdentCollector {
+            in_cfg: false,
+            idents: &mut self.cfg_guarded_idents,
+        }
+        .visit_file(ast);
+        let spans: Vec<(usize, usize)> = ast
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Mod(m) if attrs_have_cfg_test(&m.attrs) => {
+                    let sp = m.span();
+                    Some((sp.start().line, sp.end().line))
+                }
+                _ => None,
+            })
+            .collect();
+        if !spans.is_empty() {
+            self.test_spans.insert(rel_path.to_owned(), spans);
+        }
+        if !in_scope {
+            return;
+        }
+        let candidates = extract_file_candidates(ast);
+        if !candidates.is_empty() {
+            self.candidates_by_file
+                .insert(rel_path.to_owned(), candidates);
+        }
+    }
+
+    pub(super) fn finish(self) -> VisibilityAnalysis {
+        let Some(scip_idx) = self.scip else {
+            return VisibilityAnalysis::default();
+        };
+        let indexed = index_scip_occurrences(scip_idx, self.graph, &self.test_spans);
+        let mut out = VisibilityAnalysis::default();
+        for (rel_path, candidates) in self.candidates_by_file {
+            if let Some(doc_defs) = indexed.defs.get(&rel_path) {
+                score_file_candidates(
+                    &rel_path,
+                    candidates,
+                    &self.cfg_guarded_idents,
+                    doc_defs,
+                    &indexed,
+                    &mut out,
+                );
+            }
+        }
+        out
+    }
+}
+
+struct ScipConsumerIndex {
+    prod: ConsumerMap,
+    test: ConsumerMap,
+    defs: DocDefIndex,
+}
+
+fn extract_file_candidates(ast: &File) -> Vec<RestrictedCandidate> {
+    let mut facade_names = BTreeSet::new();
+    for item in &ast.items {
+        if let Item::Use(u) = item
+            && matches!(u.vis, Visibility::Public(_))
+        {
+            collect_use_idents(&u.tree, &mut facade_names);
+        }
+    }
+    let mut candidates = Vec::new();
+    collect_from_items(&ast.items, &facade_names, &mut candidates);
+    candidates
+}
+
+fn score_file_candidates(
+    rel_path: &str,
+    candidates: Vec<RestrictedCandidate>,
+    cfg_guarded_idents: &BTreeSet<String>,
+    doc_defs: &[(usize, String, ScipSymbolKey)],
+    consumers: &ScipConsumerIndex,
+    out: &mut VisibilityAnalysis,
+) {
+    for cand in candidates {
+        if cfg_guarded_idents.contains(&cand.name) {
+            continue;
+        }
+        let Some(sym_key) = doc_defs
+            .iter()
+            .find(|(ln, _, _)| *ln == cand.line)
+            .or_else(|| doc_defs.iter().find(|(_, name, _)| name == &cand.name))
+            .map(|(_, _, key)| key.clone())
+        else {
+            continue;
+        };
+        let ext_prod: BTreeSet<String> = consumers
+            .prod
+            .get(&sym_key)
+            .map_or_default(|files| files.iter().filter(|f| *f != rel_path).cloned().collect());
+        if cand.scope == "pub(super)"
+            && !ext_prod.is_empty()
+            && ext_prod
+                .iter()
+                .all(|c| crate::workspace::is_child_super_target(rel_path, c))
         {
             continue;
         }
-        let mut facade_names = BTreeSet::new();
-        for item in &ast.items {
-            if let Item::Use(u) = item
-                && matches!(u.vis, Visibility::Public(_))
-            {
-                collect_use_idents(&u.tree, &mut facade_names);
-            }
-        }
-        let mut candidates = Vec::new();
-        collect_from_items(&ast.items, &facade_names, &mut candidates);
-        let Some(doc_defs) = def_index.get(rel_path) else {
-            continue;
-        };
-
-        for cand in candidates {
-            if cfg_guarded_idents.contains(&cand.name) {
-                continue;
-            }
-            let Some(sym_key) = resolve_candidate_key(doc_defs, &cand) else {
-                continue;
-            };
-            let ext_prod: BTreeSet<String> = prod_consumers
-                .get(&sym_key)
-                .map_or_default(|files| files.iter().filter(|f| *f != rel_path).cloned().collect());
-            let has_test = test_consumers
-                .get(&sym_key)
-                .is_some_and(|files| !files.is_empty());
-
-            if is_same_component_delegation(&cand.scope, rel_path, &ext_prod) {
-                continue;
-            }
-
-            if ext_prod.len() == 1 && cand.kind == CandidateKind::Coh003Eligible {
-                if let Some(sole) = ext_prod.into_iter().next() {
-                    out.coh003.push(Coh003Finding {
-                        file: rel_path.clone(),
-                        line: cand.line,
-                        symbol: cand.name,
-                        scope: cand.scope,
-                        sole_consumer: sole,
-                    });
-                }
-            } else if ext_prod.is_empty() {
-                out.visibility_leaks.push(VisibilityLeakFinding {
-                    file: rel_path.clone(),
+        if ext_prod.len() == 1 && cand.coh003_eligible {
+            if let Some(sole) = ext_prod.into_iter().next() {
+                out.coh003.push(Coh003Finding {
+                    file: rel_path.to_owned(),
                     line: cand.line,
                     symbol: cand.name,
                     scope: cand.scope,
-                    test_only: has_test,
+                    sole_consumer: sole,
                 });
             }
+        } else if ext_prod.is_empty() {
+            let test_only = consumers
+                .test
+                .get(&sym_key)
+                .is_some_and(|files| !files.is_empty());
+            out.visibility_leaks.push(VisibilityLeakFinding {
+                file: rel_path.to_owned(),
+                line: cand.line,
+                symbol: cand.name,
+                scope: cand.scope,
+                test_only,
+            });
         }
     }
-    out
-}
-
-fn is_same_component_delegation(scope: &str, def_file: &str, consumers: &BTreeSet<String>) -> bool {
-    scope == "pub(super)"
-        && !consumers.is_empty()
-        && consumers
-            .iter()
-            .all(|c| crate::policy::is_child_super_target(def_file, c))
-}
-
-fn collect_cfg_guarded_idents(
-    graph: &WorkspaceGraph,
-    parsed_files: &BTreeMap<String, File>,
-) -> BTreeSet<String> {
-    let mut guarded: BTreeSet<String> = graph
-        .files
-        .values()
-        .flat_map(|a| a.summary.inactive_cfg_idents.iter().cloned())
-        .collect();
-    let mut cfg_collector = CfgIdentCollector {
-        in_cfg: false,
-        idents: &mut guarded,
-    };
-    for ast in parsed_files.values() {
-        cfg_collector.visit_file(ast);
-    }
-    guarded
 }
 
 struct CfgIdentCollector<'a> {
@@ -197,28 +243,6 @@ impl<'ast> Visit<'ast> for CfgIdentCollector<'_> {
     }
 }
 
-fn collect_inline_test_spans(
-    parsed: &BTreeMap<String, File>,
-) -> BTreeMap<String, Vec<(usize, usize)>> {
-    parsed
-        .iter()
-        .filter_map(|(rel_path, ast)| {
-            let spans: Vec<(usize, usize)> = ast
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    Item::Mod(m) if attrs_have_cfg_test(&m.attrs) => {
-                        let sp = m.span();
-                        Some((sp.start().line, sp.end().line))
-                    }
-                    _ => None,
-                })
-                .collect();
-            (!spans.is_empty()).then(|| (rel_path.clone(), spans))
-        })
-        .collect()
-}
-
 type ConsumerMap = BTreeMap<ScipSymbolKey, BTreeSet<String>>;
 type DocDefIndex = BTreeMap<String, Vec<(usize, String, ScipSymbolKey)>>;
 
@@ -246,9 +270,9 @@ fn index_scip_occurrences(
     scip: &ScipIndex,
     graph: &WorkspaceGraph,
     test_spans: &BTreeMap<String, Vec<(usize, usize)>>,
-) -> (ConsumerMap, ConsumerMap, DocDefIndex) {
-    let mut prod_consumers: ConsumerMap = BTreeMap::new();
-    let mut test_consumers: ConsumerMap = BTreeMap::new();
+) -> ScipConsumerIndex {
+    let mut prod: ConsumerMap = BTreeMap::new();
+    let mut test: ConsumerMap = BTreeMap::new();
     let mut defs: DocDefIndex = BTreeMap::new();
     let enclosing_by_sym: BTreeMap<ScipSymbolKey, ScipSymbolKey> = scip
         .documents
@@ -282,9 +306,9 @@ fn index_scip_occurrences(
                 .get(rel)
                 .is_some_and(|sp| sp.iter().any(|&(s, e)| line >= s && line <= e));
             let target = if role == FileRole::Prod && !in_test {
-                &mut prod_consumers
+                &mut prod
             } else {
-                &mut test_consumers
+                &mut test
             };
             target
                 .entry(occ.symbol.clone())
@@ -295,18 +319,7 @@ fn index_scip_occurrences(
             }
         }
     }
-    (prod_consumers, test_consumers, defs)
-}
-
-fn resolve_candidate_key(
-    doc_defs: &[(usize, String, ScipSymbolKey)],
-    cand: &RestrictedCandidate,
-) -> Option<ScipSymbolKey> {
-    doc_defs
-        .iter()
-        .find(|(ln, _, _)| *ln == cand.line)
-        .or_else(|| doc_defs.iter().find(|(_, name, _)| name == &cand.name))
-        .map(|(_, _, key)| key.clone())
+    ScipConsumerIndex { prod, test, defs }
 }
 
 fn collect_use_idents(tree: &UseTree, names: &mut BTreeSet<String>) {
@@ -336,30 +349,36 @@ fn collect_from_items(
                 }
             }
             Item::Struct(s) if !attrs_have_cfg_test(&s.attrs) => {
-                push_cand(
-                    &s.vis,
-                    &s.ident,
-                    CandidateKind::LeakOnly,
-                    Some(facade_names),
-                    out,
-                );
+                push_cand(&s.vis, &s.ident, false, Some(facade_names), out);
                 if let Fields::Named(named) = &s.fields {
-                    for f in &named.named {
-                        if let Some(id) = &f.ident {
-                            push_cand(&f.vis, id, CandidateKind::Coh003Eligible, None, out);
-                        }
+                    for id in named
+                        .named
+                        .iter()
+                        .filter_map(|f| f.ident.as_ref().map(|id| (&f.vis, id)))
+                    {
+                        push_cand(id.0, id.1, true, None, out);
                     }
                 }
             }
             Item::Fn(f) if !attrs_have_cfg_test(&f.attrs) => {
-                let kind = fn_candidate_kind(&f.sig);
-                push_cand(&f.vis, &f.sig.ident, kind, Some(facade_names), out);
+                push_cand(
+                    &f.vis,
+                    &f.sig.ident,
+                    sig_has_mut_param(&f.sig),
+                    Some(facade_names),
+                    out,
+                );
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) && imp.trait_.is_none() => {
                 for ii in &imp.items {
                     if let ImplItem::Fn(f) = ii {
-                        let kind = fn_candidate_kind(&f.sig);
-                        push_cand(&f.vis, &f.sig.ident, kind, Some(facade_names), out);
+                        push_cand(
+                            &f.vis,
+                            &f.sig.ident,
+                            sig_has_mut_param(&f.sig),
+                            Some(facade_names),
+                            out,
+                        );
                     }
                 }
             }
@@ -368,39 +387,22 @@ fn collect_from_items(
     }
 }
 
-fn fn_candidate_kind(sig: &syn::Signature) -> CandidateKind {
-    if sig_has_mut_param(sig) {
-        CandidateKind::Coh003Eligible
-    } else {
-        CandidateKind::LeakOnly
-    }
+fn sig_has_mut_param(sig: &syn::Signature) -> bool {
+    sig.inputs.iter().any(|arg| match arg {
+        FnArg::Receiver(r) => r.mutability.is_some(),
+        FnArg::Typed(pt) => type_contains_mut_ref(&pt.ty),
+    })
 }
 
 fn push_cand(
     vis: &Visibility,
     ident: &syn::Ident,
-    kind: CandidateKind,
+    coh003_eligible: bool,
     facade_names: Option<&BTreeSet<String>>,
     out: &mut Vec<RestrictedCandidate>,
 ) {
-    let Some(scope) = restricted_scope(vis) else {
-        return;
-    };
-    let name = ident.to_string();
-    if facade_names.is_some_and(|fac| fac.contains(&name)) {
-        return;
-    }
-    out.push(RestrictedCandidate {
-        name,
-        line: ident.span().start().line,
-        scope,
-        kind,
-    });
-}
-
-fn restricted_scope(vis: &Visibility) -> Option<String> {
     let Visibility::Restricted(res) = vis else {
-        return None;
+        return;
     };
     let path_str = res
         .path
@@ -409,14 +411,16 @@ fn restricted_scope(vis: &Visibility) -> Option<String> {
         .map(|s| s.ident.to_string())
         .collect::<Vec<_>>()
         .join("::");
-    Some(format!("pub({path_str})"))
-}
-
-fn sig_has_mut_param(sig: &syn::Signature) -> bool {
-    sig.inputs.iter().any(|arg| match arg {
-        FnArg::Receiver(r) => r.mutability.is_some(),
-        FnArg::Typed(pt) => type_contains_mut_ref(&pt.ty),
-    })
+    let name = ident.to_string();
+    if facade_names.is_some_and(|fac| fac.contains(&name)) {
+        return;
+    }
+    out.push(RestrictedCandidate {
+        name,
+        line: ident.span().start().line,
+        scope: format!("pub({path_str})"),
+        coh003_eligible,
+    });
 }
 
 fn type_contains_mut_ref(ty: &Type) -> bool {

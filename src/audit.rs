@@ -11,23 +11,16 @@ use thiserror::Error;
 use crate::cohesion::{self, CohesionFinding};
 use crate::git_history::{self, GitHistoryError, GitHistoryOptions};
 use crate::graph::{self, GraphError, WorkspaceGraph};
-use crate::policy::{self, PolicyError, PolicyMode};
-use crate::scip::{
-    self, ScipError, ScipIndex, ScipMode, ScipNetworkMode, ScipRunOptions, ScipStatus,
-    ScipToolStrictness,
-};
-use crate::vcs::{self, GitMode, VcsError};
+use crate::policy::{FileRole, PolicyError, PolicyMode};
+use crate::scip::{self, ScipError, ScipIndex, ScipMode, ScipRunOptions, ScipStatus};
+use crate::vcs::{self, GitMode, VcsError, WorkspaceContext};
 use crate::workspace::{AgentEnv, PrivilegedAction, WorkspaceError, WorkspacePaths};
 
+pub use crate::policy::{NetworkMode as AuditNetworkMode, ToolStrictness as AuditToolStrictness};
 pub use baseline::{BaselineDoc, RatchetSummary};
 pub use hygiene::HygieneFinding;
 pub use shotgun::{HotFnEntry, ShotgunFinding};
 pub use signals::SignalFinding;
-
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L3a_analysis"
-}
 
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -68,18 +61,6 @@ pub enum AuditBaselineMode {
     None,
     Write,
     Diff,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuditNetworkMode {
-    Online,
-    Offline,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuditToolStrictness {
-    Lenient,
-    Strict,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,9 +135,10 @@ enum AuditContext {
     },
 }
 
-fn prepare_audit_context(
+fn prepare_audit_context_with_ctx(
     paths: &WorkspacePaths,
     opts: &AuditOptions,
+    ctx: &WorkspaceContext,
 ) -> Result<AuditContext, AuditError> {
     if opts.baseline_mode == AuditBaselineMode::Write {
         opts.agent_env
@@ -166,9 +148,9 @@ fn prepare_audit_context(
         }
     }
 
-    let graph = graph::analyze_workspace(paths)?;
+    let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)?;
     if opts.scope_mode == AuditScopeMode::TouchedOnly {
-        let dirty = vcs::probe_vcs(paths, opts.git_mode)?.dirty_files(paths)?;
+        let dirty = ctx.vcs.dirty_files(paths)?;
         let prod = filter_dirty_prod(&dirty, &graph);
         if prod.is_empty() && opts.baseline_mode != AuditBaselineMode::Write {
             return Ok(AuditContext::ZeroTouched(Box::new(
@@ -188,7 +170,16 @@ fn prepare_audit_context(
 }
 
 pub fn run_audit(paths: &WorkspacePaths, opts: &AuditOptions) -> Result<AuditResult, AuditError> {
-    let (graph, dirty_prod) = match prepare_audit_context(paths, opts)? {
+    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    run_audit_with_ctx(paths, opts, &ctx)
+}
+
+pub(crate) fn run_audit_with_ctx(
+    paths: &WorkspacePaths,
+    opts: &AuditOptions,
+    ctx: &WorkspaceContext,
+) -> Result<AuditResult, AuditError> {
+    let (graph, dirty_prod) = match prepare_audit_context_with_ctx(paths, opts, ctx)? {
         AuditContext::ZeroTouched(early) => return Ok(*early),
         AuditContext::Ready { graph, dirty_prod } => (graph, dirty_prod),
     };
@@ -197,14 +188,8 @@ pub fn run_audit(paths: &WorkspacePaths, opts: &AuditOptions) -> Result<AuditRes
         paths,
         &ScipRunOptions {
             mode: opts.scip_mode,
-            strict_tools: match opts.strict_tools {
-                AuditToolStrictness::Lenient => ScipToolStrictness::Lenient,
-                AuditToolStrictness::Strict => ScipToolStrictness::Strict,
-            },
-            network: match opts.network {
-                AuditNetworkMode::Online => ScipNetworkMode::Online,
-                AuditNetworkMode::Offline => ScipNetworkMode::Offline,
-            },
+            strict_tools: opts.strict_tools,
+            network: opts.network,
         },
     )?;
 
@@ -224,7 +209,7 @@ pub fn run_audit(paths: &WorkspacePaths, opts: &AuditOptions) -> Result<AuditRes
             },
         },
     };
-    execute_audit_core(paths, opts, &graph, dirty_prod.as_ref(), scip_exec)
+    execute_audit_core(paths, opts, ctx, &graph, dirty_prod.as_ref(), scip_exec)
 }
 
 pub fn run_audit_with_scip(
@@ -232,21 +217,23 @@ pub fn run_audit_with_scip(
     opts: &AuditOptions,
     injected_scip: Option<&ScipIndex>,
 ) -> Result<AuditResult, AuditError> {
-    let (graph, dirty_prod) = match prepare_audit_context(paths, opts)? {
+    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    let (graph, dirty_prod) = match prepare_audit_context_with_ctx(paths, opts, &ctx)? {
         AuditContext::ZeroTouched(early) => return Ok(*early),
         AuditContext::Ready { graph, dirty_prod } => (graph, dirty_prod),
     };
 
+    let label = if injected_scip.is_some() {
+        "loaded"
+    } else {
+        "skipped_no_scip"
+    };
     let scip_exec = AuditScipExec {
         index: injected_scip,
-        label: if injected_scip.is_some() {
-            "loaded"
-        } else {
-            "skipped_no_scip"
-        },
+        label,
         skipped: Vec::new(),
     };
-    execute_audit_core(paths, opts, &graph, dirty_prod.as_ref(), scip_exec)
+    execute_audit_core(paths, opts, &ctx, &graph, dirty_prod.as_ref(), scip_exec)
 }
 
 struct AuditScipExec<'a> {
@@ -255,15 +242,64 @@ struct AuditScipExec<'a> {
     skipped: Vec<String>,
 }
 
+type StreamedProd = (
+    cohesion::CohesionReport,
+    std::collections::BTreeMap<String, String>,
+    Vec<SignalFinding>,
+);
+
+fn stream_prod_files(
+    paths: &WorkspacePaths,
+    graph: &WorkspaceGraph,
+    scope_files: Option<&BTreeSet<String>>,
+    scip: Option<&ScipIndex>,
+) -> StreamedProd {
+    let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip, scope_files);
+    let mut restricted_mods = std::collections::BTreeMap::new();
+    let mut signals = Vec::new();
+    let need_all_prod = scip.is_some();
+
+    for (rel_path, analyzed) in &graph.files {
+        if analyzed.role != FileRole::Prod {
+            continue;
+        }
+        let in_scope = scope_files.is_none_or(|s| s.contains(rel_path));
+        let is_lib = rel_path == "src/lib.rs" || rel_path.ends_with("/lib.rs");
+        if !in_scope && !is_lib && !need_all_prod {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(paths.root.join(rel_path)) else {
+            continue;
+        };
+        let Ok(ast) = syn::parse_file(&src) else {
+            continue;
+        };
+        if need_all_prod || in_scope {
+            cohesion_stream.visit_prod_file(rel_path, &ast);
+        }
+        if is_lib {
+            hygiene::collect_lib_restricted_mods(rel_path, &ast, graph, &mut restricted_mods);
+        }
+        if in_scope {
+            signals::inspect_file_signals(rel_path, &ast, &mut signals);
+        }
+    }
+
+    signals::sort_signals(&mut signals);
+    (cohesion_stream.finish(), restricted_mods, signals)
+}
+
 fn execute_audit_core(
     paths: &WorkspacePaths,
     opts: &AuditOptions,
+    ctx: &WorkspaceContext,
     graph: &WorkspaceGraph,
     scope_files: Option<&BTreeSet<String>>,
     scip_exec: AuditScipExec<'_>,
 ) -> Result<AuditResult, AuditError> {
-    let policy_mode = baseline::resolve_policy_mode(paths)?;
-    let cohesion_rep = cohesion::analyze_cohesion(&paths.root, graph, scip_exec.index, scope_files);
+    let policy_mode = baseline::resolve_policy_mode_with_metadata(paths, &ctx.metadata)?;
+    let (cohesion_rep, restricted_mods, mut signals) =
+        stream_prod_files(paths, graph, scope_files, scip_exec.index);
     let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
 
     let hist_opts = GitHistoryOptions {
@@ -271,20 +307,27 @@ fn execute_audit_core(
         git_mode: opts.git_mode,
         ..GitHistoryOptions::default()
     };
-    let history = git_history::collect_git_history(paths, &hist_opts)?;
-    let mut shotgun = shotgun::analyze_shotgun(paths, graph, &history, &coh003_pairs);
+    let history = git_history::collect_git_history_with_vcs(paths, &ctx.vcs, &hist_opts)?;
+    let mut shotgun = shotgun::analyze_shotgun(
+        paths,
+        &ctx.metadata,
+        graph,
+        &history,
+        &coh003_pairs,
+        scope_files,
+    );
 
     let now_secs = opts.now_unix_secs.unwrap_or_else(current_unix_seconds);
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
         paths,
+        vcs: &ctx.vcs,
         graph,
         visibility_leaks: &cohesion_rep.visibility_leaks,
+        restricted_mods: &restricted_mods,
         scope_files,
         now_unix_secs: now_secs,
         git_mode: opts.git_mode,
     })?;
-
-    let mut signals = signals::analyze_signals(&paths.root, graph, scope_files);
     let mut cohesion = cohesion_rep.findings;
     let ratchet = match opts.baseline_mode {
         AuditBaselineMode::Write => {
@@ -308,7 +351,7 @@ fn execute_audit_core(
 
     shotgun.truncate(opts.top);
     hygiene.truncate(opts.max_hygiene);
-    shotgun::attach_hot_fns(paths, &mut shotgun, &hist_opts)?;
+    shotgun::attach_hot_fns(paths, &ctx.vcs, &mut shotgun, &hist_opts)?;
     let report = AuditReport {
         status: if has_any_findings { "issues" } else { "ok" }.to_owned(),
         touched: None,
@@ -323,10 +366,9 @@ fn execute_audit_core(
         ratchet,
     };
 
-    let exit_code = u8::from(has_blocking_issues);
     let output = format_audit_output(&report, opts.format)?;
     Ok(AuditResult {
-        exit_code,
+        exit_code: u8::from(has_blocking_issues),
         output,
         report,
     })
@@ -374,16 +416,13 @@ fn format_audit_output(report: &AuditReport, format: AuditFormat) -> Result<Stri
 }
 
 fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeSet<String> {
-    dirty
-        .iter()
-        .filter(|rel| {
-            graph
-                .files
-                .get(*rel)
-                .is_some_and(|f| f.role == policy::FileRole::Prod)
-        })
-        .cloned()
-        .collect()
+    let is_prod = |r: &&String| {
+        graph
+            .files
+            .get(*r)
+            .is_some_and(|f| f.role == FileRole::Prod)
+    };
+    dirty.iter().filter(is_prod).cloned().collect()
 }
 
 const fn git_mode_label(status: git_history::GitHistoryStatus) -> &'static str {

@@ -1,18 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use cargo_metadata::{Metadata, PackageId};
+use cargo_metadata::Metadata;
 
-use crate::graph::WorkspaceGraph;
-use crate::policy::{BoundariesPolicy, ModDecl, ZoneConfig};
-use crate::workspace::{path_to_slash_string, strip_windows_verbatim_prefix};
+use crate::graph::{ModDecl, WorkspaceGraph};
+use crate::policy::{BoundariesPolicy, ZoneConfig};
+use crate::workspace::{path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages};
 
 #[derive(Debug, Clone)]
 pub(super) struct PkgInfo {
     pub(super) name: String,
     pub(super) crate_ident: String,
     rel_dir: String,
-    pub(super) manifest_abs: String,
     pub(super) known_mods: BTreeSet<String>,
 }
 
@@ -33,12 +32,8 @@ pub(super) struct ModuleGraphEdge {
 }
 
 pub(super) fn build_pkg_infos(root: &Path, metadata: &Metadata) -> Vec<PkgInfo> {
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
     let mut pkgs = Vec::new();
-    for pkg in &metadata.packages {
-        if !ws_ids.contains(&pkg.id) {
-            continue;
-        }
+    for pkg in workspace_packages(metadata) {
         let manifest_dir = strip_windows_verbatim_prefix(
             pkg.manifest_path
                 .parent()
@@ -58,7 +53,6 @@ pub(super) fn build_pkg_infos(root: &Path, metadata: &Metadata) -> Vec<PkgInfo> 
             name,
             crate_ident,
             rel_dir,
-            manifest_abs: manifest_dir.to_string_lossy().replace('\\', "/"),
             known_mods: BTreeSet::new(),
         });
     }

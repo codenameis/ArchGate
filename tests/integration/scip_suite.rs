@@ -2,11 +2,10 @@ use std::collections::BTreeMap;
 
 use prost::Message;
 
-use archgate::scip::proto::{RawDocument, RawIndex, RawSymbolInformation};
 use archgate::scip::{
-    ReceiverAccess, ScipError, ScipMode, ScipNetworkMode, ScipRunOptions, ScipStatus,
-    ScipSymbolKey, ScipToolStrictness, decode_scip_bytes, parse_receiver_access,
-    probe_rust_analyzer, run_rust_analyzer_scip,
+    RawDocument, RawIndex, RawSymbolInformation, ReceiverAccess, ScipError, ScipMode,
+    ScipNetworkMode, ScipRunOptions, ScipStatus, ScipSymbolKey, ScipToolStrictness,
+    decode_scip_bytes, parse_receiver_access, probe_rust_analyzer, run_rust_analyzer_scip,
 };
 use archgate::workspace::WorkspacePaths;
 

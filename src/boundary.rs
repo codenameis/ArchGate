@@ -6,24 +6,18 @@ mod scope;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 
-use cargo_metadata::{MetadataCommand, Package, PackageId, TargetKind};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::graph::{self, GraphError};
-use crate::policy::{self, Diagnostic, PackageTargetSummary, PolicyError, Severity};
-use crate::vcs::{self, GitMode, VcsError};
+use crate::policy::{self, Diagnostic, PolicyError, Severity};
+use crate::vcs::{self, GitMode, VcsError, WorkspaceContext};
 use crate::workspace::{
     self, AgentEnv, LockPolicyFlags, PrivilegedAction, WorkspaceError, WorkspacePaths,
 };
 
+pub use crate::policy::{NetworkMode, ToolStrictness};
 use arch::ArchCheckInput;
-pub use cycles::ToolStrictness;
-
-#[must_use]
-pub const fn zone_name() -> &'static str {
-    "L2_engines"
-}
 
 #[derive(Debug, Error)]
 pub enum BoundaryError {
@@ -75,12 +69,6 @@ pub enum ConfigLockRequest {
 pub enum SnapshotAction {
     Keep,
     Update,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NetworkMode {
-    Online,
-    Offline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,21 +136,28 @@ pub fn run_boundary_with_baseline(
     baseline_action: BoundaryBaselineAction,
 ) -> Result<BoundaryResult, BoundaryError> {
     check_boundary_privileges(paths, opts, baseline_action)?;
+    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    run_boundary_with_ctx(paths, opts, baseline_action, &ctx)
+}
 
-    let metadata = MetadataCommand::new()
-        .no_deps()
-        .current_dir(&paths.root)
-        .exec()?;
-    let pkg_summaries = summarize_packages(&metadata);
+pub(crate) fn run_boundary_with_ctx(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+    ctx: &WorkspaceContext,
+) -> Result<BoundaryResult, BoundaryError> {
+    check_boundary_privileges(paths, opts, baseline_action)?;
+
+    let metadata = &ctx.metadata;
+    let pkg_summaries = workspace::summarize_packages(metadata);
     let policy = policy::load_or_synthesize_policy(
         paths.explicit_config.as_deref(),
         &paths.boundaries_toml,
         &pkg_summaries,
     )?;
 
-    let vcs_backend = vcs::probe_vcs(paths, opts.git_mode)?;
-    let dirty_files = vcs_backend.dirty_files(paths)?;
-    let ast_graph = graph::analyze_workspace(paths)?;
+    let dirty_files = ctx.vcs.dirty_files(paths)?;
+    let ast_graph = graph::analyze_workspace_with_metadata(paths, metadata)?;
 
     let effective_mode = if baseline_action == BoundaryBaselineAction::Write {
         BoundaryMode::Full
@@ -176,7 +171,7 @@ pub fn run_boundary_with_baseline(
 
     let mut violations = arch::check_arch_and_ddd(&ArchCheckInput {
         root: &paths.root,
-        metadata: &metadata,
+        metadata,
         policy: &policy,
         graph: &ast_graph,
         scope_files: scope_filter,
@@ -185,8 +180,9 @@ pub fn run_boundary_with_baseline(
     let mut skipped_tools = Vec::new();
     violations.extend(cycles::run_cargo_modules_acyclic(
         paths,
-        &metadata,
+        metadata,
         opts.strict_tools,
+        opts.network,
         &mut skipped_tools,
     ));
 
@@ -197,7 +193,7 @@ pub fn run_boundary_with_baseline(
     let effective_locks = opts.agent_env.effective_locks(requested_locks);
     violations.extend(scope::check_scope_and_integrity(
         paths,
-        &vcs_backend,
+        &ctx.vcs,
         &ast_graph,
         &dirty_files,
         effective_locks,
@@ -251,26 +247,6 @@ fn write_and_format_failure(
     let mut output = serde_json::to_string(&compact)?;
     output.push('\n');
     Ok(output)
-}
-
-fn summarize_packages(metadata: &cargo_metadata::Metadata) -> Vec<PackageTargetSummary> {
-    let ws_ids: BTreeSet<&PackageId> = metadata.workspace_members.iter().collect();
-    metadata
-        .packages
-        .iter()
-        .filter(|pkg| ws_ids.contains(&pkg.id))
-        .map(|pkg: &Package| {
-            let has_lib = pkg.targets.iter().any(|t| {
-                t.kind
-                    .iter()
-                    .any(|k| matches!(k, TargetKind::Lib | TargetKind::ProcMacro))
-            });
-            PackageTargetSummary {
-                name: pkg.name.as_str().to_owned(),
-                has_lib_or_proc_macro: has_lib,
-            }
-        })
-        .collect()
 }
 
 fn enforce_scope_contract_or_cap(

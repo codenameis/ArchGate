@@ -64,37 +64,48 @@ struct StructDefInfo {
     all_fields: BTreeSet<String>,
 }
 
-pub(super) fn collect_write_facts(
-    graph: &WorkspaceGraph,
-    parsed_files: &BTreeMap<String, File>,
-    scip: Option<&ScipIndex>,
-    scope_files: Option<&BTreeSet<String>>,
-) -> Vec<StructWriteFacts> {
-    let crate_mut_methods = collect_crate_mut_methods(graph);
-    let doc_map: BTreeMap<&str, &ScipDocument> = scip.map_or_else(BTreeMap::new, |idx| {
-        idx.documents
-            .iter()
-            .map(|d| (d.relative_path.as_str(), d))
-            .collect()
-    });
+pub(super) struct WritePartitionIndex<'a> {
+    crate_mut_methods: BTreeSet<String>,
+    doc_map: BTreeMap<&'a str, &'a ScipDocument>,
+    receiver_access: BTreeMap<&'a ScipSymbolKey, ReceiverAccess>,
+}
 
-    let mut out = Vec::new();
-    for (rel_path, ast) in parsed_files {
-        if let Some(scope) = scope_files
-            && !scope.contains(rel_path)
-        {
-            continue;
+impl<'a> WritePartitionIndex<'a> {
+    pub(super) fn new(graph: &WorkspaceGraph, scip: Option<&'a ScipIndex>) -> Self {
+        let crate_mut_methods = collect_crate_mut_methods(graph);
+        let mut doc_map = BTreeMap::new();
+        let mut receiver_access = BTreeMap::new();
+        if let Some(idx) = scip {
+            for doc in &idx.documents {
+                doc_map.insert(doc.relative_path.as_str(), doc);
+                for sym in &doc.symbols {
+                    if let Some(acc) = sym.receiver_access {
+                        receiver_access.insert(&sym.key, acc);
+                    }
+                }
+            }
+            for sym in &idx.external_symbols {
+                if let Some(acc) = sym.receiver_access {
+                    receiver_access.insert(&sym.key, acc);
+                }
+            }
         }
-        let scip_doc = doc_map.get(rel_path.as_str()).copied();
-        collect_items_facts(
-            rel_path,
-            &ast.items,
-            scip,
-            scip_doc,
-            &crate_mut_methods,
-            &mut out,
-        );
+        Self {
+            crate_mut_methods,
+            doc_map,
+            receiver_access,
+        }
     }
+}
+
+pub(super) fn collect_file_write_facts(
+    rel_path: &str,
+    ast: &File,
+    idx: &WritePartitionIndex<'_>,
+) -> Vec<StructWriteFacts> {
+    let scip_doc = idx.doc_map.get(rel_path).copied();
+    let mut out = Vec::new();
+    collect_items_facts(rel_path, &ast.items, idx, scip_doc, &mut out);
     out
 }
 
@@ -111,9 +122,8 @@ fn collect_crate_mut_methods(graph: &WorkspaceGraph) -> BTreeSet<String> {
 fn collect_items_facts(
     rel_path: &str,
     items: &[Item],
-    scip: Option<&ScipIndex>,
+    idx: &WritePartitionIndex<'_>,
     scip_doc: Option<&ScipDocument>,
-    crate_mut_methods: &BTreeSet<String>,
     out: &mut Vec<StructWriteFacts>,
 ) {
     let mut structs: BTreeMap<String, StructDefInfo> = BTreeMap::new();
@@ -123,7 +133,7 @@ fn collect_items_facts(
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_items_facts(rel_path, inner, scip, scip_doc, crate_mut_methods, out);
+                    collect_items_facts(rel_path, inner, idx, scip_doc, out);
                 }
             }
             Item::Struct(s) if !attrs_have_cfg_test(&s.attrs) => {
@@ -176,8 +186,7 @@ fn collect_items_facts(
                 {
                     continue;
                 }
-                let eff =
-                    collect_method_effects(&f.block, &def_info, scip, scip_doc, crate_mut_methods);
+                let eff = collect_method_effects(&f.block, &def_info, idx, scip_doc);
                 methods.insert(f.sig.ident.to_string(), eff);
             }
         }
@@ -196,15 +205,13 @@ fn collect_items_facts(
 fn collect_method_effects(
     block: &Block,
     def_info: &StructDefInfo,
-    scip: Option<&ScipIndex>,
+    idx: &WritePartitionIndex<'_>,
     scip_doc: Option<&ScipDocument>,
-    crate_mut_methods: &BTreeSet<String>,
 ) -> MutMethodEffects {
     let mut visitor = MethodEffectVisitor {
         all_fields: &def_info.all_fields,
-        scip,
+        idx,
         scip_doc,
-        crate_mut_methods,
         writes: BTreeSet::new(),
         reads: BTreeSet::new(),
         calls_self_mut: Vec::new(),
@@ -222,9 +229,8 @@ fn collect_method_effects(
 
 struct MethodEffectVisitor<'a> {
     all_fields: &'a BTreeSet<String>,
-    scip: Option<&'a ScipIndex>,
+    idx: &'a WritePartitionIndex<'a>,
     scip_doc: Option<&'a ScipDocument>,
-    crate_mut_methods: &'a BTreeSet<String>,
     writes: BTreeSet<String>,
     reads: BTreeSet<String>,
     calls_self_mut: Vec<String>,
@@ -294,26 +300,25 @@ impl MethodEffectVisitor<'_> {
 
     fn is_mutating_method_call(&self, call_line: usize, method_name: &str) -> bool {
         if let Some(access) =
-            lookup_scip_receiver_access(self.scip, self.scip_doc, call_line, method_name)
+            lookup_scip_receiver_access(self.idx, self.scip_doc, call_line, method_name)
         {
             return matches!(
                 access,
                 ReceiverAccess::Write | ReceiverAccess::ConsumingWrite
             );
         }
-        STDLIB_MUT_METHODS.contains(&method_name) || self.crate_mut_methods.contains(method_name)
+        STDLIB_MUT_METHODS.contains(&method_name)
+            || self.idx.crate_mut_methods.contains(method_name)
     }
 }
 
 fn lookup_scip_receiver_access(
-    scip: Option<&ScipIndex>,
+    idx: &WritePartitionIndex<'_>,
     doc: Option<&ScipDocument>,
     call_line: usize,
     method_name: &str,
 ) -> Option<ReceiverAccess> {
-    let scip_idx = scip?;
     let scip_doc = doc?;
-
     let matched_sym = scip_doc.occurrences.iter().find(|occ| {
         !occ.is_definition()
             && occ
@@ -321,19 +326,7 @@ fn lookup_scip_receiver_access(
                 .is_some_and(|r| r.start_line <= call_line && r.end_line >= call_line)
             && symbol_matches_method(&occ.symbol, method_name)
     })?;
-
-    for d in &scip_idx.documents {
-        if let Some(sym) = d.symbols.iter().find(|s| s.key == matched_sym.symbol)
-            && sym.receiver_access.is_some()
-        {
-            return sym.receiver_access;
-        }
-    }
-    scip_idx
-        .external_symbols
-        .iter()
-        .find(|s| s.key == matched_sym.symbol)
-        .and_then(|s| s.receiver_access)
+    idx.receiver_access.get(&matched_sym.symbol).copied()
 }
 
 fn symbol_matches_method(key: &ScipSymbolKey, method_name: &str) -> bool {
