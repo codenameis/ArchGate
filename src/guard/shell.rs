@@ -213,7 +213,10 @@ fn check_redirections(tokens: &[String], cmd_base: &str) -> Result<(), ShellViol
                 "avoid heredoc execution into interpreters",
             ));
         }
-        if matches!(tok.as_str(), ">" | "1>" | ">|" | ">>" | "1>>" | "1>|") {
+        if matches!(
+            tok.as_str(),
+            ">" | "1>" | ">|" | ">>" | "1>>" | "1>|" | "&>" | "&>>" | "&>|" | "2>" | "2>>" | "2>|"
+        ) {
             if let Some(target) = tokens.get(i + 1)
                 && let Some(norm) = is_protected_or_cargo_target(target)
             {
@@ -236,30 +239,104 @@ fn check_redirections(tokens: &[String], cmd_base: &str) -> Result<(), ShellViol
 fn scan_interpreter(cmd_base: &str, args: &[String], depth: usize) -> Result<(), ShellViolation> {
     let is_perl = cmd_base == "perl";
     let is_python = cmd_base.starts_with("python");
+    let is_ruby = cmd_base == "ruby";
+    let is_node = cmd_base == "node";
+    let is_script = is_perl || is_python || is_ruby || is_node;
 
-    if is_perl && args.iter().any(|a| a == "-i" || a.starts_with("-i")) {
-        check_protected_args(args, "perl -i")?;
+    if (is_perl || is_ruby) && args.iter().any(|a| a == "-i" || a.starts_with("-i")) {
+        check_protected_args(args, cmd_base)?;
     }
 
+    let script_flag = if is_perl || is_ruby || is_node {
+        'e'
+    } else {
+        'c'
+    };
     let mut i = 0;
     while let Some(arg) = args.get(i) {
-        if arg == "-c" || (is_perl && arg == "-e") {
-            if let Some(script) = args.get(i + 1) {
-                if is_python || is_perl {
-                    check_script_targets(script, cmd_base)?;
-                } else {
-                    scan_command(script, depth + 1)?;
-                }
+        if let Some((script, step)) = extract_interpreter_script(cmd_base, args, i, script_flag) {
+            if is_script {
+                check_script_targets(script, cmd_base)?;
+            } else {
+                scan_command(script, depth + 1)?;
             }
-            i += 2;
+            i += step;
             continue;
+        }
+        if is_node && let Some((script, step)) = extract_node_long_script(args, i) {
+            check_script_targets(script, cmd_base)?;
+            i += step;
+            continue;
+        }
+        if arg == "--" {
+            break;
         }
         i += 1;
     }
-    if is_python || is_perl {
+    if is_script {
         check_protected_args(args, cmd_base)?;
     }
     Ok(())
+}
+
+fn extract_interpreter_script<'a>(
+    cmd_base: &str,
+    args: &'a [String],
+    idx: usize,
+    flag: char,
+) -> Option<(&'a str, usize)> {
+    let arg = args.get(idx)?;
+    let rest = arg.strip_prefix('-')?;
+    if rest.starts_with('-') || rest.is_empty() {
+        return None;
+    }
+    let pos = rest.find(flag)?;
+    let prefix = rest.get(..pos)?;
+    if !prefix.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let after = rest.get(pos + 1..)?;
+    if after.is_empty() {
+        return args.get(idx + 1).map(|s| (s.as_str(), 2));
+    }
+    let is_pure_shell_flags = matches!(cmd_base, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+        && rest.len() <= 4
+        && after.chars().all(|c| {
+            matches!(
+                c,
+                'a' | 'b'
+                    | 'e'
+                    | 'f'
+                    | 'h'
+                    | 'k'
+                    | 'l'
+                    | 'm'
+                    | 'n'
+                    | 'o'
+                    | 'p'
+                    | 'r'
+                    | 's'
+                    | 't'
+                    | 'u'
+                    | 'v'
+                    | 'x'
+            )
+        });
+    if is_pure_shell_flags {
+        return args.get(idx + 1).map(|s| (s.as_str(), 2));
+    }
+    Some((after, 1))
+}
+
+fn extract_node_long_script(args: &[String], idx: usize) -> Option<(&str, usize)> {
+    let arg = args.get(idx)?;
+    if matches!(arg.as_str(), "--eval" | "--print" | "-p") {
+        return args.get(idx + 1).map(|s| (s.as_str(), 2));
+    }
+    arg.strip_prefix("--eval=")
+        .or_else(|| arg.strip_prefix("--print="))
+        .or_else(|| arg.strip_prefix("-p").filter(|s| !s.is_empty()))
+        .map(|s| (s, 1))
 }
 
 fn is_shell_or_interpreter(base: &str) -> bool {
@@ -306,5 +383,41 @@ mod tests {
         assert!(scan_command("archgate init --force", 0).is_err());
         assert!(scan_command("cargo clippy --all-targets -- -D warnings", 0).is_ok());
         assert!(scan_command("rg '$(foo)' src", 0).is_ok());
+    }
+
+    #[test]
+    fn w1_shell_cargo_boundary_escapes_interpreters_and_redirections() {
+        let allowed = [
+            "cargo run -- --config dev.toml --allow guest",
+            "cargo run -p my_app -- --skip auth --cap-lints=allow",
+            "cargo test &> build.log",
+            "sh -n scripts/check.sh",
+        ];
+        for cmd in allowed {
+            assert!(scan_command(cmd, 0).is_ok(), "false positive for: {cmd}");
+        }
+
+        let blocked = [
+            "cargo test --config build.rustflags=[]",
+            "cargo --config dev.toml check",
+            "cargo clippy -- --allow warnings",
+            "cargo clippy -- --allow=unused",
+            "cargo clippy -- --cap-lints allow",
+            "cargo rustc -- --cap-lints=allow",
+            "cargo bench -- --skip fast",
+            "cargo t --exclude sub_pkg",
+            "g\\it commit -m wip",
+            r#"bash -lc "rm clippy.toml""#,
+            r#"sh -eu -c "rm clippy.toml""#,
+            r#"python3 -c"open('clippy.toml','w')""#,
+            r#"node -e "fs.writeFileSync('clippy.toml','x')""#,
+            r#"node -p"require('fs').writeFileSync('clippy.toml','x')""#,
+            "ruby -e 'File.write(\"clippy.toml\",\"x\")'",
+            "echo x &> clippy.toml",
+            "echo x &>> Cargo.toml",
+        ];
+        for cmd in blocked {
+            assert!(scan_command(cmd, 0).is_err(), "bypass missed for: {cmd}");
+        }
     }
 }

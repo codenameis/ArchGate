@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use clap::{Args, Parser, Subcommand};
 
 use crate::boundary::{
-    BoundaryMode, BoundaryOptions, ConfigLockRequest, ScopeEnforce, SnapshotAction,
+    BoundaryBaselineAction, BoundaryMode, BoundaryOptions, ConfigLockRequest, ScopeEnforce,
+    SnapshotAction,
 };
 use crate::guard::GuardOptions;
 use crate::scaffold::{OverwritePolicy, ScaffoldMode, ScaffoldOptions};
@@ -168,6 +169,14 @@ struct BoundaryPrivilegedFlags {
 }
 
 #[derive(Debug, Args)]
+struct BoundaryBaselineFlags {
+    #[arg(long, conflicts_with = "ignore_baseline")]
+    write_baseline: bool,
+    #[arg(long, conflicts_with = "write_baseline")]
+    ignore_baseline: bool,
+}
+
+#[derive(Debug, Args)]
 pub(super) struct BoundaryArgs {
     #[command(flatten)]
     scope_flags: BoundaryScopeFlags,
@@ -179,6 +188,8 @@ pub(super) struct BoundaryArgs {
     locks: BoundaryLockFlags,
     #[command(flatten)]
     privileged: BoundaryPrivilegedFlags,
+    #[command(flatten)]
+    baseline: BoundaryBaselineFlags,
     #[arg(long)]
     strict_tools: bool,
     #[arg(long, value_enum, default_value_t = CliGitMode::Auto)]
@@ -188,6 +199,16 @@ pub(super) struct BoundaryArgs {
 impl BoundaryArgs {
     pub(super) const fn scope_path(&self) -> Option<&PathBuf> {
         self.scope.as_ref()
+    }
+
+    pub(super) const fn baseline_action(&self) -> BoundaryBaselineAction {
+        if self.baseline.write_baseline {
+            BoundaryBaselineAction::Write
+        } else if self.baseline.ignore_baseline {
+            BoundaryBaselineAction::Ignore
+        } else {
+            BoundaryBaselineAction::Apply
+        }
     }
 
     pub(super) const fn to_boundary_options(

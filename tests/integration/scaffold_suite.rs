@@ -127,3 +127,41 @@ fn scaffold_detects_one_byte_drift_and_blocks_force_in_agent_mode() {
         ))
     ));
 }
+
+#[test]
+fn v6_scaffold_deploys_rust_ste_reviewer_and_synced_templates() {
+    let tmp = TempDir::new().unwrap();
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_init(
+        &paths,
+        &ScaffoldOptions {
+            mode: ScaffoldMode::Write,
+            overwrite: OverwritePolicy::PreserveExisting,
+            toolchain: "1.100.1".to_owned(),
+            agent_env: AgentEnv::new(false),
+        },
+    )
+    .unwrap();
+    assert_eq!(res.created.len(), 17);
+
+    let agent_path = tmp.path().join(".agents/agents/rust-ste-reviewer/agent.md");
+    assert!(agent_path.is_file());
+    assert!(!tmp.path().join(".agents/agents/reviewer-agent.md").exists());
+
+    let reviewer_md = std::fs::read_to_string(&agent_path).unwrap();
+    assert!(reviewer_md.starts_with("---\n"));
+    assert!(reviewer_md.contains("archgate audit"));
+    assert!(reviewer_md.contains("REVIEW-ALLOW"));
+
+    let agents_md = std::fs::read_to_string(tmp.path().join("AGENTS.md")).unwrap();
+    assert!(agents_md.lines().count() <= 25);
+    assert!(agents_md.contains("450") && agents_md.contains("800"));
+
+    let inv_md =
+        std::fs::read_to_string(tmp.path().join(".agents/rules/rust-invariants.md")).unwrap();
+    assert!(inv_md.lines().count() <= 15);
+    assert!(inv_md.contains("450") && inv_md.contains("800"));
+
+    let clippy_toml = std::fs::read_to_string(tmp.path().join("clippy.toml")).unwrap();
+    assert!(clippy_toml.contains("await-holding-invalid-types"));
+}

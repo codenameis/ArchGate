@@ -180,3 +180,396 @@ fn dirty_packages_and_transitive_dev_rdeps_are_computed() {
         BTreeSet::from(["pkg_b".to_owned(), "pkg_c".to_owned()])
     );
 }
+
+#[test]
+fn w1_receipt_tree_sha256_and_changed_predicate_track_protected_configs() {
+    use archgate::workspace::{has_receipt_tracked_change, write_bytes_atomic};
+
+    let tmp = make_temp_crate("w1_receipt_cfgs", &[("src/lib.rs", "pub fn ok() {}\n")]);
+    write_file(tmp.path(), "clippy.toml", "too-many-lines-threshold = 80\n");
+    write_file(tmp.path(), ".cargo/config.toml", "[net]\noffline = true\n");
+    write_file(tmp.path(), ".archgate/baseline.json", "{\"version\":2}\n");
+
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let globs = vec!["templates/**".to_owned()];
+    let sha_base = paths.compute_tree_sha256(&globs).unwrap();
+
+    write_file(tmp.path(), "clippy.toml", "too-many-lines-threshold = 40\n");
+    let sha_clippy = paths.compute_tree_sha256(&globs).unwrap();
+    assert_ne!(sha_base, sha_clippy);
+
+    write_file(tmp.path(), ".cargo/config.toml", "[net]\noffline = false\n");
+    let sha_cargo_cfg = paths.compute_tree_sha256(&globs).unwrap();
+    assert_ne!(sha_clippy, sha_cargo_cfg);
+
+    write_bytes_atomic(
+        &paths.baseline,
+        br#"{"version":2,"boundary":{"ARCH-001:banned_filename::src/utils.rs":1}}"#,
+    )
+    .unwrap();
+    let sha_baseline = paths.compute_tree_sha256(&globs).unwrap();
+    assert_ne!(sha_cargo_cfg, sha_baseline);
+
+    for path in [
+        "Clippy.toml",
+        ".\\.cargo\\config.toml",
+        ".archgate/baseline.json",
+        "DENY.TOML",
+    ] {
+        assert!(
+            has_receipt_tracked_change(&BTreeSet::from([path.to_owned()]), &globs).unwrap(),
+            "expected tracked receipt change for {path}"
+        );
+    }
+    assert!(
+        !has_receipt_tracked_change(&BTreeSet::from(["README.md".to_owned()]), &globs).unwrap()
+    );
+}
+
+#[test]
+fn w1_stop_hook_enforces_scope_contract_when_gt_5_dirty_files() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname=\"w1_stop_scope\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    for i in 0..6 {
+        write_file(
+            tmp.path(),
+            &format!("src/f{i}.rs"),
+            &format!("pub fn f{i}() -> i32 {{\n    {i}\n}}\n"),
+        );
+    }
+    write_file(
+        tmp.path(),
+        "src/lib.rs",
+        "pub mod f0;\npub mod f1;\npub mod f2;\npub mod f3;\npub mod f4;\npub mod f5;\n",
+    );
+    write_file(
+        tmp.path(),
+        ".gitignore",
+        "target/\n.archgate/\n.agents/.state/\n",
+    );
+    assert!(
+        Command::new("cargo")
+            .args(["generate-lockfile", "--offline"])
+            .current_dir(tmp.path())
+            .output()
+            .is_ok_and(|o| o.status.success())
+    );
+    run_git(tmp.path(), &["init"]);
+    run_git(tmp.path(), &["add", "."]);
+    run_git(tmp.path(), &["commit", "-m", "base"]);
+
+    for i in 0..6 {
+        let val = i + 10;
+        write_file(
+            tmp.path(),
+            &format!("src/f{i}.rs"),
+            &format!("pub fn f{i}() -> i32 {{\n    {val}\n}}\n"),
+        );
+    }
+    let verify_out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .arg("--root")
+        .arg(tmp.path())
+        .args(["verify", "--workspace"])
+        .output()
+        .unwrap();
+    assert!(
+        verify_out.status.success(),
+        "out={} err={}",
+        String::from_utf8_lossy(&verify_out.stdout),
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    let stop_out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .arg("--root")
+        .arg(tmp.path())
+        .args(["hook", "stop"])
+        .output()
+        .unwrap();
+    assert_eq!(stop_out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&stop_out.stderr).contains("[BLOCK:SCOPE-001]"));
+}
+
+#[test]
+fn w1_audit_ratchet_before_truncate_and_count_map() {
+    use archgate::audit::{AuditBaselineMode, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::workspace::AgentEnv;
+
+    let legacy_src = concat!(
+        "#",
+        "[allow(dead_code)]\nfn a() {}\n",
+        "#",
+        "[allow(dead_code)]\nfn b() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g1() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g2() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g3() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g4() {}\n",
+    );
+    let tmp = make_temp_crate(
+        "w1_ratchet_trunc",
+        &[
+            ("src/lib.rs", "pub mod legacy;\npub mod z_second;\n"),
+            ("src/legacy.rs", legacy_src),
+            (
+                "src/z_second.rs",
+                concat!("#", "[allow(dead_code)]\nfn z() {}\n"),
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let base_opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::Off,
+        max_hygiene: 1,
+        ..AuditOptions::default()
+    };
+
+    run_audit(
+        &paths,
+        &AuditOptions {
+            baseline_mode: AuditBaselineMode::Write,
+            unlock_config: true,
+            agent_env: AgentEnv::new(false),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+
+    let diff_opts = AuditOptions {
+        baseline_mode: AuditBaselineMode::Diff,
+        agent_env: AgentEnv::new(true),
+        ..base_opts
+    };
+    let clean = run_audit(&paths, &diff_opts).unwrap();
+    assert_eq!(clean.report.ratchet.as_ref().unwrap().new_count, 0);
+    assert_eq!(clean.report.hygiene.len(), 0);
+
+    write_file(
+        tmp.path(),
+        "src/legacy.rs",
+        concat!(
+            "#",
+            "[allow(dead_code)]\nfn a() {}\n",
+            "#",
+            "[allow(unused_variables)]\nfn b() {}\n"
+        ),
+    );
+    let swapped = run_audit(&paths, &diff_opts).unwrap();
+    assert_eq!(swapped.exit_code, 1);
+    assert_eq!(swapped.report.hygiene.len(), 1);
+    assert!(
+        swapped.report.hygiene[0]
+            .symbol
+            .contains("allow:unused_variables")
+    );
+}
+
+#[test]
+fn w2_parent_child_exempt_and_sibling_cycle_blocked() {
+    use archgate::boundary::{BoundaryMode, BoundaryOptions, ScopeEnforce, run_boundary};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let tmp = make_temp_crate(
+        "parent_child_vs_siblings",
+        &[
+            ("src/lib.rs", "pub mod paint;\npub mod parent;\n"),
+            (
+                "src/paint.rs",
+                "pub mod overlay;\npub struct PaintState;\npub fn draw() { overlay::render(); }\n",
+            ),
+            (
+                "src/paint/overlay.rs",
+                "use super::PaintState;\npub fn render() -> PaintState { PaintState }\n",
+            ),
+            ("src/parent.rs", "pub mod sib_a;\npub mod sib_b;\n"),
+            (
+                "src/parent/sib_a.rs",
+                "use super::sib_b::SibB;\npub struct SibA;\npub fn a() -> SibB { SibB }\n",
+            ),
+            (
+                "src/parent/sib_b.rs",
+                "use super::sib_a::SibA;\npub struct SibB;\npub fn b() -> SibA { SibA }\n",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        scope: ScopeEnforce::Off,
+        git_mode: GitMode::Off,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+    let res = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 1);
+    assert!(
+        !res.violations
+            .iter()
+            .any(|d| d.rule_id == "ARCH-002" && d.file.contains("paint")),
+        "parent-child paint back-edge should be exempt: {:?}",
+        res.violations
+    );
+    assert!(
+        res.violations
+            .iter()
+            .any(|d| d.rule_id == "ARCH-002" && d.file.contains("sib_")),
+        "sibling cycle must still trigger ARCH-002: {:?}",
+        res.violations
+    );
+}
+
+#[test]
+fn w2_indirect_child_external_parent_cycle_triggers_arch002() {
+    use archgate::boundary::{BoundaryMode, BoundaryOptions, ScopeEnforce, run_boundary};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let indirect = make_temp_crate(
+        "indirect_parent_child_cycle",
+        &[
+            ("src/lib.rs", "pub mod parent;\npub mod other;\n"),
+            (
+                "src/parent.rs",
+                "pub mod child;\npub struct ParentVal;\npub fn p() -> usize { child::c() }\n",
+            ),
+            (
+                "src/parent/child.rs",
+                "pub fn c() -> usize { crate::other::o() }\n",
+            ),
+            (
+                "src/other.rs",
+                "use crate::parent::ParentVal;\npub fn o() -> usize { let _ = ParentVal; 1 }\n",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(indirect.path(), None).unwrap();
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        scope: ScopeEnforce::Off,
+        git_mode: GitMode::Off,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+    let res = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 1);
+    assert!(res.violations.iter().any(|d| d.rule_id == "ARCH-002"));
+}
+
+#[test]
+fn w2_diff_mode_catches_arch002_when_any_cycle_member_dirty() {
+    use archgate::boundary::{BoundaryMode, BoundaryOptions, ScopeEnforce, run_boundary};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let a_orig = "use crate::b::B;\npub struct A;\npub fn fa() -> B { B }\n";
+    let b_orig = "use crate::a::A;\npub struct B;\npub fn fb() -> A { A }\n";
+    let repo = make_temp_crate(
+        "diff_cycle_scope",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", a_orig),
+            ("src/b.rs", b_orig),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base cycle"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let diff_opts = BoundaryOptions {
+        mode: BoundaryMode::Diff,
+        scope: ScopeEnforce::Off,
+        git_mode: GitMode::On,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+
+    write_file(repo.path(), "src/a.rs", &format!("{a_orig}\n// dirty a\n"));
+    let res_a = run_boundary(&paths, &diff_opts).unwrap();
+    assert_eq!(res_a.exit_code, 1, "expected ARCH-002 when only a is dirty");
+    assert!(res_a.violations.iter().any(|d| d.rule_id == "ARCH-002"));
+
+    write_file(repo.path(), "src/a.rs", a_orig);
+    write_file(repo.path(), "src/b.rs", &format!("{b_orig}\n// dirty b\n"));
+    let res_b = run_boundary(&paths, &diff_opts).unwrap();
+    assert_eq!(res_b.exit_code, 1, "expected ARCH-002 when only b is dirty");
+    assert!(res_b.violations.iter().any(|d| d.rule_id == "ARCH-002"));
+}
+
+#[test]
+fn w2_inline_cfg_test_import_zero_zone_violation_and_prod_type_struct_nested_use_caught() {
+    use archgate::boundary::{BoundaryMode, BoundaryOptions, ScopeEnforce, run_boundary};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let policy = concat!(
+        "[[zones]]\nname = \"L0\"\nprofile = \"application\"\nmodules = [\"svc\"]\nallow_depends_on = []\n",
+        "[[zones]]\nname = \"L1\"\nprofile = \"application\"\nmodules = [\"forbidden\"]\nallow_depends_on = [\"L0\"]\n",
+    );
+    let clean_svc = r"
+pub fn helper() -> i32 { 1 }
+#[cfg(test)]
+mod tests {
+    use crate::forbidden::Secret;
+    fn read_secret() -> i32 { Secret { v: super::helper() }.v }
+    #[test]
+    fn inline_test_import_allowed() {
+        assert_eq!(read_secret(), 1);
+    }
+}
+";
+    let tmp = make_temp_crate(
+        "cfg_test_dag_isolation",
+        &[
+            ("boundaries.toml", policy),
+            ("src/lib.rs", "pub mod svc;\npub mod forbidden;\n"),
+            ("src/forbidden.rs", "pub struct Secret { pub v: i32 }\n"),
+            ("src/svc.rs", clean_svc),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        scope: ScopeEnforce::Off,
+        git_mode: GitMode::Off,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+    let ok_res = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(ok_res.exit_code, 0, "{}", ok_res.output);
+
+    for (case_name, bad_svc) in [
+        (
+            "type_path",
+            "pub fn take(s: crate::forbidden::Secret) -> i32 { s.v }\n",
+        ),
+        (
+            "expr_struct",
+            "pub fn mk() { let _ = crate::forbidden::Secret { v: 1 }; }\n",
+        ),
+        (
+            "nested_use",
+            "pub fn inner() -> usize { use crate::forbidden::Secret; std::mem::size_of::<Secret>() }\n",
+        ),
+    ] {
+        write_file(tmp.path(), "src/svc.rs", bad_svc);
+        let bad_res = run_boundary(&paths, &opts).unwrap();
+        assert_eq!(bad_res.exit_code, 1, "expected block for {case_name}");
+        assert!(
+            bad_res
+                .violations
+                .iter()
+                .any(|d| d.rule_id == "ARCH-001" && d.message.contains("svc")),
+            "missing zone ARCH-001 for {case_name}: {:?}",
+            bad_res.violations
+        );
+    }
+}

@@ -1,18 +1,12 @@
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::graph::rules;
-use crate::policy::{self, ProtectedPathKind};
+use crate::policy::{self, ProtectedPathKind, ScopeContract, normalize_contract_entry};
 use crate::workspace::{LockPolicyFlags, WorkspacePaths};
 
 use super::stop;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScopeContract {
-    pub head_oid: String,
-    pub allowed_files: Vec<String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct EscalationPayload {
@@ -53,7 +47,7 @@ pub(super) fn check_conditional_agent_files(
         ));
     }
     if rel_key.eq_ignore_ascii_case(".agents/.state/ESCALATION.json") {
-        return Some(validate_escalation_edit(paths, after));
+        return Some(validate_escalation_edit(paths, after, current_head));
     }
     None
 }
@@ -120,16 +114,21 @@ fn validate_scope_contract_edit(
     Ok(())
 }
 
-fn validate_escalation_edit(paths: &WorkspacePaths, after: &str) -> Result<(), PreEditBlock> {
-    let stop_state = stop::read_stop_state(&paths.stop_state).map_err(|err| {
-        block(
-            "SCOPE-003",
-            ".agents/.state/ESCALATION.json",
-            "failed to inspect stop_state.json",
-            &err.to_string(),
-            "run stop check first",
-        )
-    })?;
+fn validate_escalation_edit(
+    paths: &WorkspacePaths,
+    after: &str,
+    current_head: &str,
+) -> Result<(), PreEditBlock> {
+    let stop_state =
+        stop::read_stop_state_for_head(&paths.stop_state, current_head).map_err(|err| {
+            block(
+                "SCOPE-003",
+                ".agents/.state/ESCALATION.json",
+                "failed to inspect stop_state.json",
+                &err.to_string(),
+                "run stop check first",
+            )
+        })?;
     if stop_state.consecutive_failures < 3 {
         return Err(block(
             "SCOPE-003",
@@ -168,7 +167,9 @@ pub(super) fn validate_edit_policies(
             "revert changes to protected paths and fix source code instead",
         ));
     }
-    if policy::is_banned_filename(rel_key) {
+    if policy::is_banned_filename(rel_key)
+        && !is_grandfathered_banned_file(paths, rel_key, before_opt.is_some())
+    {
         return Err(block(
             "ARCH-001",
             rel_key,
@@ -201,6 +202,20 @@ pub(super) fn validate_edit_policies(
     Ok(())
 }
 
+fn is_grandfathered_banned_file(
+    paths: &WorkspacePaths,
+    rel_key: &str,
+    exists_before: bool,
+) -> bool {
+    if !exists_before || !paths.root.join(rel_key).is_file() {
+        return false;
+    }
+    match crate::workspace::read_baseline_doc(&paths.baseline) {
+        Ok(Some(doc)) => doc.has_grandfathered_banned_file(rel_key),
+        Ok(None) | Err(_) => false,
+    }
+}
+
 fn check_scope_limit(
     paths: &WorkspacePaths,
     rel_key: &str,
@@ -225,6 +240,24 @@ fn check_scope_limit(
                 "provide valid JSON in scope_contract.json",
             )
         })?;
+        if contract.head_oid.trim().is_empty() || contract.head_oid != current_head {
+            return Err(block(
+                "SCOPE-001",
+                rel_key,
+                "scope_contract.json head_oid does not match current repository HEAD",
+                &format!("contract={}, current={current_head}", contract.head_oid),
+                "rotate .agents/.state/scope_contract.json for the current HEAD",
+            ));
+        }
+        if contract.allowed_files.iter().any(|p| p.contains('*')) {
+            return Err(block(
+                "SCOPE-001",
+                rel_key,
+                "wildcard globs are forbidden in scope_contract allowed_files",
+                "contains '*' wildcard",
+                "list explicit concrete file paths without wildcards",
+            ));
+        }
         let allowed = contract
             .allowed_files
             .iter()
@@ -320,12 +353,4 @@ fn check_rust_test_lock(
         ));
     }
     Ok(())
-}
-
-fn normalize_contract_entry(raw: &str) -> String {
-    let mut s = raw.replace('\\', "/");
-    while let Some(stripped) = s.strip_prefix("./") {
-        s = stripped.to_owned();
-    }
-    s
 }

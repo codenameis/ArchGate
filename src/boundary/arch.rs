@@ -4,13 +4,13 @@ use cargo_metadata::{DependencyKind, Metadata, PackageId};
 
 use crate::graph::{AnalyzedFile, WorkspaceGraph};
 use crate::policy::{
-    BoundariesPolicy, Diagnostic, FileRole, Severity, UseGlobKind, ZoneConfig, ZoneProfile,
+    self, BoundariesPolicy, Diagnostic, FileRole, Severity, UseGlobKind, ZoneConfig, ZoneProfile,
     is_banned_filename,
 };
 
-use super::cycles::{check_crate_cycles, find_graph_sccs};
+use super::cycles::{check_crate_cycles, find_scoped_graph_sccs};
 use super::layout::{
-    FileNodeInfo, ModuleGraphEdge, PkgInfo, build_pkg_infos, collect_mod_edges,
+    FileNodeInfo, ModuleGraphEdge, PkgInfo, build_pkg_infos, collect_mod_edges, is_ancestor_mod,
     map_files_to_packages, resolve_same_crate_mod, resolve_zone,
 };
 
@@ -73,6 +73,14 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
                         "domain_model pub struct `{}` exposes pub field `{}`",
                         pub_field.struct_name, pub_field.field_name
                     ),
+                    baseline_key: Some(policy::boundary_key(
+                        "DDD-001",
+                        &format!(
+                            "pub_field:{}.{}",
+                            pub_field.struct_name, pub_field.field_name
+                        ),
+                        rel_path,
+                    )),
                 });
             }
         }
@@ -94,12 +102,29 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
         }
     }
 
-    let mut cycle_diags = find_graph_sccs(&module_edges, "module");
-    if let Some(scope) = input.scope_files {
-        cycle_diags.retain(|d| scope.contains(&d.file));
-    }
-    diagnostics.extend(cycle_diags);
+    diagnostics.extend(find_scoped_graph_sccs(
+        &module_edges,
+        "module",
+        input.scope_files,
+    ));
     diagnostics
+}
+
+fn push_arch_diag(
+    rel_path: &str,
+    line: usize,
+    subkind: &str,
+    message: String,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    diagnostics.push(Diagnostic {
+        rule_id: "ARCH-001".to_owned(),
+        severity: Severity::Error,
+        file: rel_path.to_owned(),
+        line,
+        message,
+        baseline_key: Some(policy::boundary_key("ARCH-001", subkind, rel_path)),
+    });
 }
 
 fn check_file_hygiene(
@@ -109,24 +134,22 @@ fn check_file_hygiene(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     if is_banned_filename(rel_path) {
-        diagnostics.push(Diagnostic {
-            rule_id: "ARCH-001".to_owned(),
-            severity: Severity::Error,
-            file: rel_path.to_owned(),
-            line: 1,
-            message: format!("banned horizontal filename or mod.rs: `{rel_path}`"),
-        });
+        push_arch_diag(
+            rel_path,
+            1,
+            "banned_filename",
+            format!("banned horizontal filename or mod.rs: `{rel_path}`"),
+            diagnostics,
+        );
     }
     if analyzed.role == FileRole::Unlinked {
-        diagnostics.push(Diagnostic {
-            rule_id: "ARCH-001".to_owned(),
-            severity: Severity::Error,
-            file: rel_path.to_owned(),
-            line: 1,
-            message: format!(
-                "ghost unlinked Rust file `{rel_path}` is not reachable from any Cargo target"
-            ),
-        });
+        push_arch_diag(
+            rel_path,
+            1,
+            "unlinked",
+            format!("ghost unlinked Rust file `{rel_path}` is not reachable from any Cargo target"),
+            diagnostics,
+        );
     }
     if analyzed.role == FileRole::Prod && analyzed.summary.has_path_mod {
         let line = analyzed
@@ -135,14 +158,23 @@ fn check_file_hygiene(
             .first()
             .copied()
             .unwrap_or(1);
-        diagnostics.push(Diagnostic {
-            rule_id: "ARCH-001".to_owned(),
-            severity: Severity::Error,
-            file: rel_path.to_owned(),
+        push_arch_diag(
+            rel_path,
             line,
-            message: "#[path = \"...\"] mod override in production code is forbidden".to_owned(),
-        });
+            "path_mod",
+            "#[path = \"...\"] mod override in production code is forbidden".to_owned(),
+            diagnostics,
+        );
     }
+    check_use_globs_and_ironclad(rel_path, analyzed, policy, diagnostics);
+}
+
+fn check_use_globs_and_ironclad(
+    rel_path: &str,
+    analyzed: &AnalyzedFile,
+    policy: &BoundariesPolicy,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     if analyzed.role == FileRole::Prod {
         for edge in &analyzed.summary.use_edges {
             if edge.in_test_context {
@@ -154,28 +186,25 @@ fn check_file_hygiene(
                 UseGlobKind::NonPrelude => true,
             };
             if forbidden_glob {
-                diagnostics.push(Diagnostic {
-                    rule_id: "ARCH-001".to_owned(),
-                    severity: Severity::Error,
-                    file: rel_path.to_owned(),
-                    line: edge.line.max(1),
-                    message: format!(
-                        "wildcard glob import `{}::*` in production code is forbidden",
-                        edge.segments.join("::")
-                    ),
-                });
+                let segs = edge.segments.join("::");
+                push_arch_diag(
+                    rel_path,
+                    edge.line.max(1),
+                    &format!("wildcard_glob:{segs}"),
+                    format!("wildcard glob import `{segs}::*` in production code is forbidden"),
+                    diagnostics,
+                );
             }
         }
     }
     for v in &analyzed.summary.rule_violations {
         if v.rule_id.starts_with("IRONCLAD-") {
-            diagnostics.push(Diagnostic {
-                rule_id: "ARCH-001".to_owned(),
-                severity: Severity::Error,
-                file: rel_path.to_owned(),
-                line: v.line,
-                message: v.message.clone(),
-            });
+            let sub = if v.subkind.is_empty() {
+                &v.rule_id
+            } else {
+                &v.subkind
+            };
+            push_arch_diag(rel_path, v.line, sub, v.message.clone(), diagnostics);
         }
     }
 }
@@ -211,7 +240,9 @@ fn inspect_file_use_edges(ctx: &mut UseCheckCtx<'_>) {
         if let Some(target_mod) =
             resolve_same_crate_mod(ctx.finfo, ctx.pkg, &direct_mods, &edge.segments)
         {
-            if target_mod != ctx.finfo.mod_path {
+            if target_mod != ctx.finfo.mod_path
+                && !is_ancestor_mod(&target_mod, &ctx.finfo.mod_path)
+            {
                 ctx.module_edges.push(ModuleGraphEdge {
                     from_mod: ctx.finfo.mod_path.clone(),
                     to_mod: target_mod.clone(),
@@ -264,6 +295,11 @@ fn check_external_use_edge(ctx: &mut UseCheckCtx<'_>, root: &str, line: usize) {
             file: ctx.rel_path.to_owned(),
             line,
             message: format!("zone `{}` forbids crate `{root}`", sz.name),
+            baseline_key: Some(policy::boundary_key(
+                "ARCH-001",
+                &format!("forbid_crate:{root}"),
+                ctx.rel_path,
+            )),
         });
         return;
     }
@@ -309,6 +345,11 @@ fn check_zone_transition(
                     "intra-zone dependency `{} -> {}` forbidden in `{}` (`allow_intra_zone = false`)",
                     loc.src_comp, loc.dst_comp, src_zone.name
                 ),
+                baseline_key: Some(policy::boundary_key(
+                    "ARCH-001",
+                    &format!("intra_zone:{}->{}", loc.src_comp, loc.dst_comp),
+                    loc.file,
+                )),
             });
         }
         return;
@@ -328,6 +369,11 @@ fn check_zone_transition(
                 "zone `{}` (`{}`) cannot depend on zone `{}` (`{}`)",
                 src_zone.name, loc.src_comp, dst_zone.name, loc.dst_comp
             ),
+            baseline_key: Some(policy::boundary_key(
+                "ARCH-001",
+                &format!("zone_dep:{}->{}", loc.src_comp, loc.dst_comp),
+                loc.file,
+            )),
         });
     }
 }
@@ -359,6 +405,11 @@ fn check_workspace_crate_deps(
                     file: file.clone(),
                     line: 1,
                     message: format!("zone `{}` forbids dependency `{}`", src_zone.name, dep.name),
+                    baseline_key: Some(policy::boundary_key(
+                        "ARCH-001",
+                        &format!("forbid_crate:{}", dep.name),
+                        &file,
+                    )),
                 });
             }
             let dep_ws = dep

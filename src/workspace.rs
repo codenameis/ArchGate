@@ -1,11 +1,14 @@
 pub mod integrity;
 
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use crate::policy::BaselineDoc;
+
 pub use integrity::{
-    PrivilegedAction, WorkspaceError, encode_hex, path_to_slash_string, write_bytes_atomic,
-    write_json_atomic,
+    PrivilegedAction, WorkspaceError, encode_hex, has_receipt_tracked_change,
+    is_receipt_tracked_path, path_to_slash_string, write_bytes_atomic, write_json_atomic,
 };
 
 const MAX_SYMLINK_DEPTH: usize = 32;
@@ -87,6 +90,7 @@ pub struct WorkspacePaths {
     pub scope_contract: PathBuf,
     pub escalation: PathBuf,
     pub ast_cache: PathBuf,
+    pub baseline: PathBuf,
     pub last_fail_log: PathBuf,
     pub stop_state: PathBuf,
     pub verified_receipt: PathBuf,
@@ -116,6 +120,7 @@ impl WorkspacePaths {
             scope_contract: agents_state.join("scope_contract.json"),
             escalation: agents_state.join("ESCALATION.json"),
             ast_cache: archgate_dir.join("ast_cache.json"),
+            baseline: archgate_dir.join("baseline.json"),
             last_fail_log: archgate_dir.join("last_fail.log"),
             stop_state: archgate_dir.join("stop_state.json"),
             verified_receipt: archgate_dir.join("verified_receipt.json"),
@@ -146,6 +151,39 @@ impl WorkspacePaths {
     pub fn compute_tree_sha256(&self, extra_globs: &[String]) -> Result<String, WorkspaceError> {
         integrity::compute_tree_sha256(&self.root, extra_globs)
     }
+}
+
+pub fn read_baseline_doc(path: &Path) -> Result<Option<BaselineDoc>, WorkspaceError> {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(serde_json::from_str::<BaselineDoc>(&raw)?)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(WorkspaceError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+pub fn merge_and_write_boundary_baseline(
+    path: &Path,
+    boundary: BTreeMap<String, usize>,
+) -> Result<usize, WorkspaceError> {
+    let mut doc = read_baseline_doc(path)?.unwrap_or_default();
+    doc.merge_boundary(boundary);
+    let count = doc.boundary.len();
+    write_json_atomic(path, &doc)?;
+    Ok(count)
+}
+
+pub fn merge_and_write_audit_baseline(
+    path: &Path,
+    fingerprints: BTreeMap<String, usize>,
+) -> Result<usize, WorkspaceError> {
+    let mut doc = read_baseline_doc(path)?.unwrap_or_default();
+    doc.merge_audit(fingerprints);
+    let count = doc.audit.fingerprints.values().sum();
+    write_json_atomic(path, &doc)?;
+    Ok(count)
 }
 
 #[must_use]

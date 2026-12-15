@@ -1,8 +1,6 @@
-use std::collections::BTreeSet;
-use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::cohesion::CohesionFinding;
 use crate::policy::{self, PolicyError, PolicyMode};
@@ -10,14 +8,9 @@ use crate::workspace::{self, WorkspaceError, WorkspacePaths};
 
 use super::hygiene::HygieneFinding;
 use super::shotgun::ShotgunFinding;
+use super::signals::SignalFinding;
 
-const BASELINE_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BaselineDoc {
-    pub version: u32,
-    pub fingerprints: BTreeSet<String>,
-}
+pub use crate::policy::BaselineDoc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RatchetSummary {
@@ -25,11 +18,6 @@ pub struct RatchetSummary {
     pub resolved_count: usize,
     pub remaining_baseline_count: usize,
     pub new_count: usize,
-}
-
-#[must_use]
-fn baseline_path(paths: &WorkspacePaths) -> PathBuf {
-    paths.root.join(".archgate").join("baseline.json")
 }
 
 fn cohesion_fingerprint(finding: &CohesionFinding) -> String {
@@ -54,23 +42,39 @@ fn shotgun_fingerprint(finding: &ShotgunFinding) -> String {
 }
 
 fn hygiene_fingerprint(finding: &HygieneFinding) -> String {
-    format!("{}:{}:{}", finding.kind, finding.file, finding.symbol)
+    if finding.kind == "file_bloat" {
+        format!(
+            "file_bloat:{}:{}",
+            finding.file,
+            finding.tier.as_deref().unwrap_or("advisory")
+        )
+    } else {
+        format!("{}:{}:{}", finding.kind, finding.file, finding.symbol)
+    }
+}
+
+fn signal_fingerprint(finding: &SignalFinding) -> String {
+    format!("{}:{}:{}", finding.rule_id, finding.file, finding.detail)
 }
 
 fn collect_all_fingerprints(
     cohesion: &[CohesionFinding],
     shotgun: &[ShotgunFinding],
     hygiene: &[HygieneFinding],
-) -> BTreeSet<String> {
-    let mut fps = BTreeSet::new();
+    signals: &[SignalFinding],
+) -> BTreeMap<String, usize> {
+    let mut fps = BTreeMap::new();
     for f in cohesion {
-        fps.insert(cohesion_fingerprint(f));
+        *fps.entry(cohesion_fingerprint(f)).or_insert(0) += 1;
     }
     for f in shotgun {
-        fps.insert(shotgun_fingerprint(f));
+        *fps.entry(shotgun_fingerprint(f)).or_insert(0) += 1;
     }
     for f in hygiene {
-        fps.insert(hygiene_fingerprint(f));
+        *fps.entry(hygiene_fingerprint(f)).or_insert(0) += 1;
+    }
+    for f in signals {
+        *fps.entry(signal_fingerprint(f)).or_insert(0) += 1;
     }
     fps
 }
@@ -80,14 +84,10 @@ pub(super) fn write_baseline(
     cohesion: &[CohesionFinding],
     shotgun: &[ShotgunFinding],
     hygiene: &[HygieneFinding],
+    signals: &[SignalFinding],
 ) -> Result<usize, WorkspaceError> {
-    let doc = BaselineDoc {
-        version: BASELINE_VERSION,
-        fingerprints: collect_all_fingerprints(cohesion, shotgun, hygiene),
-    };
-    let count = doc.fingerprints.len();
-    workspace::write_json_atomic(&baseline_path(paths), &doc)?;
-    Ok(count)
+    let counts = collect_all_fingerprints(cohesion, shotgun, hygiene, signals);
+    workspace::merge_and_write_audit_baseline(&paths.baseline, counts)
 }
 
 pub(super) fn apply_baseline_diff(
@@ -95,32 +95,46 @@ pub(super) fn apply_baseline_diff(
     cohesion: &mut Vec<CohesionFinding>,
     shotgun: &mut Vec<ShotgunFinding>,
     hygiene: &mut Vec<HygieneFinding>,
+    signals: &mut Vec<SignalFinding>,
 ) -> Result<RatchetSummary, WorkspaceError> {
-    let path = baseline_path(paths);
-    let baseline: BTreeSet<String> = match std::fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str::<BaselineDoc>(&raw)?.fingerprints,
-        Err(err) if err.kind() == ErrorKind::NotFound => BTreeSet::new(),
-        Err(source) => return Err(WorkspaceError::Io { path, source }),
-    };
+    let baseline = workspace::read_baseline_doc(&paths.baseline)?
+        .map_or_default(|doc| doc.effective_audit_counts());
 
-    let current_all = collect_all_fingerprints(cohesion, shotgun, hygiene);
-    let resolved_count = baseline
+    let current_all = collect_all_fingerprints(cohesion, shotgun, hygiene, signals);
+    let baseline_count: usize = baseline.values().sum();
+    let remaining_baseline_count: usize = baseline
         .iter()
-        .filter(|fp| !current_all.contains(*fp))
-        .count();
-    let remaining_baseline_count = baseline.len().saturating_sub(resolved_count);
+        .map(|(fp, &base_max)| {
+            let cur = current_all.get(fp).copied().unwrap_or(0);
+            base_max.min(cur)
+        })
+        .sum();
+    let resolved_count = baseline_count.saturating_sub(remaining_baseline_count);
 
-    cohesion.retain(|f| !baseline.contains(&cohesion_fingerprint(f)));
-    shotgun.retain(|f| !baseline.contains(&shotgun_fingerprint(f)));
-    hygiene.retain(|f| !baseline.contains(&hygiene_fingerprint(f)));
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    cohesion.retain(|f| is_over_baseline_cap(&baseline, &cohesion_fingerprint(f), &mut seen));
+    shotgun.retain(|f| is_over_baseline_cap(&baseline, &shotgun_fingerprint(f), &mut seen));
+    hygiene.retain(|f| is_over_baseline_cap(&baseline, &hygiene_fingerprint(f), &mut seen));
+    signals.retain(|f| is_over_baseline_cap(&baseline, &signal_fingerprint(f), &mut seen));
 
-    let new_count = cohesion.len() + shotgun.len() + hygiene.len();
+    let new_count = cohesion.len() + shotgun.len() + hygiene.len() + signals.len();
     Ok(RatchetSummary {
-        baseline_count: baseline.len(),
+        baseline_count,
         resolved_count,
         remaining_baseline_count,
         new_count,
     })
+}
+
+fn is_over_baseline_cap(
+    baseline: &BTreeMap<String, usize>,
+    fp: &str,
+    seen: &mut BTreeMap<String, usize>,
+) -> bool {
+    let max_allowed = baseline.get(fp).copied().unwrap_or(0);
+    let count = seen.entry(fp.to_owned()).or_insert(0);
+    *count += 1;
+    *count > max_allowed
 }
 
 pub(super) fn resolve_policy_mode(paths: &WorkspacePaths) -> Result<PolicyMode, PolicyError> {

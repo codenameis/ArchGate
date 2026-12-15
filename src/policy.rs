@@ -1,15 +1,20 @@
+pub mod baseline;
 pub mod cargo_lock;
 pub mod pre_edit;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use baseline::{
+    AuditBaselineSection, BASELINE_VERSION, BaselineDoc, boundary_cycle_key, boundary_key,
+};
 pub use cargo_lock::{
     BANNED_FILENAMES, CargoLockError, ProtectedPathKind, RUNTIME_ARTIFACTS, check_cargo_toml_lock,
-    classify_protected_path, is_banned_filename, is_protected_path, is_runtime_artifact,
+    classify_protected_path, is_banned_filename, is_child_super_target, is_protected_path,
+    is_runtime_artifact, is_same_component_pair,
 };
 pub use pre_edit::{PreEditError, ReconstructedEdit, extract_payload_path, reconstruct_pre_edit};
 
@@ -158,6 +163,40 @@ pub struct Diagnostic {
     pub file: String,
     pub line: usize,
     pub message: String,
+    #[serde(skip)]
+    pub baseline_key: Option<String>,
+}
+
+#[must_use]
+pub fn build_boundary_counts(diagnostics: &[Diagnostic]) -> BTreeMap<String, usize> {
+    baseline::build_boundary_counts(diagnostics.iter().map(|d| d.baseline_key.as_deref()))
+}
+
+#[must_use]
+pub fn filter_boundary_violations(
+    doc: &BaselineDoc,
+    diagnostics: Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    let mut seen = BTreeMap::new();
+    diagnostics
+        .into_iter()
+        .filter(|diag| !doc.allows_next(diag.baseline_key.as_deref(), &mut seen))
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeContract {
+    pub head_oid: String,
+    pub allowed_files: Vec<String>,
+}
+
+#[must_use]
+pub fn normalize_contract_entry(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while let Some(stripped) = s.strip_prefix("./") {
+        s = stripped.to_owned();
+    }
+    s
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +296,8 @@ pub struct RuleViolation {
     pub rule_id: String,
     pub line: usize,
     pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subkind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +312,8 @@ pub struct HelperShatteringMetric {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
+    pub prod_lines: usize,
+    pub total_lines: usize,
     pub mod_decls: Vec<ModDecl>,
     pub use_edges: Vec<UseEdge>,
     pub has_path_mod: bool,

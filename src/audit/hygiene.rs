@@ -5,11 +5,13 @@ use syn::{Item, Visibility};
 use crate::cohesion::VisibilityLeakFinding;
 use crate::git_history::{self, GitHistoryError};
 use crate::graph::WorkspaceGraph;
-use crate::policy::FileRole;
+use crate::policy::{self, FileRole};
 use crate::vcs::GitMode;
 use crate::workspace::WorkspacePaths;
 
-use super::shotgun::is_same_component_pair;
+const FILE_BLOAT_ADVISORY_PROD_LINES: usize = 450;
+const FILE_BLOAT_OVER_CAP_PROD_LINES: usize = 600;
+const FILE_BLOAT_OVER_CAP_TOTAL_LINES: usize = 800;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HygieneFinding {
@@ -21,6 +23,12 @@ pub struct HygieneFinding {
     pub test_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age_days: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prod_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     pub message: String,
 }
 
@@ -29,7 +37,6 @@ pub(super) struct HygieneInput<'a> {
     pub(super) graph: &'a WorkspaceGraph,
     pub(super) visibility_leaks: &'a [VisibilityLeakFinding],
     pub(super) scope_files: Option<&'a BTreeSet<String>>,
-    pub(super) max_hygiene: usize,
     pub(super) now_unix_secs: i64,
     pub(super) git_mode: GitMode,
 }
@@ -39,6 +46,7 @@ pub(super) fn analyze_hygiene(
 ) -> Result<Vec<HygieneFinding>, GitHistoryError> {
     let mut findings = Vec::new();
 
+    collect_file_bloat(input, &mut findings);
     collect_shattering_and_allow_debt(input, &mut findings)?;
     collect_single_consumer_shared(input, &mut findings);
 
@@ -50,6 +58,9 @@ pub(super) fn analyze_hygiene(
             symbol: leak.symbol.clone(),
             test_only: Some(leak.test_only),
             age_days: None,
+            prod_lines: None,
+            total_lines: None,
+            tier: None,
             message: format!(
                 "{} symbol `{}` has zero external production consumers",
                 leak.scope, leak.symbol
@@ -64,8 +75,41 @@ pub(super) fn analyze_hygiene(
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
-    findings.truncate(input.max_hygiene);
     Ok(findings)
+}
+
+fn collect_file_bloat(input: &HygieneInput<'_>, findings: &mut Vec<HygieneFinding>) {
+    for (rel_path, analyzed) in &input.graph.files {
+        if analyzed.role != FileRole::Prod
+            || input.scope_files.is_some_and(|s| !s.contains(rel_path))
+        {
+            continue;
+        }
+        let prod = analyzed.summary.prod_lines;
+        let total = analyzed.summary.total_lines;
+        let tier =
+            if prod > FILE_BLOAT_OVER_CAP_PROD_LINES || total > FILE_BLOAT_OVER_CAP_TOTAL_LINES {
+                Some("over_cap")
+            } else if prod > FILE_BLOAT_ADVISORY_PROD_LINES {
+                Some("advisory")
+            } else {
+                None
+            };
+        if let Some(tier_label) = tier {
+            findings.push(HygieneFinding {
+                kind: "file_bloat".to_owned(),
+                file: rel_path.clone(),
+                line: 1,
+                symbol: rel_path.clone(),
+                test_only: None,
+                age_days: None,
+                prod_lines: Some(prod),
+                total_lines: Some(total),
+                tier: Some(tier_label.to_owned()),
+                message: format!("prod_lines={prod}, total_lines={total} (tier={tier_label})"),
+            });
+        }
+    }
 }
 
 fn collect_shattering_and_allow_debt(
@@ -90,6 +134,9 @@ fn collect_shattering_and_allow_debt(
                 symbol: m.fn_name.clone(),
                 test_only: None,
                 age_days: None,
+                prod_lines: None,
+                total_lines: None,
+                tier: None,
                 message: format!(
                     "single-use helper `{}` ({} lines, {} params) in `{}`",
                     m.fn_name, m.body_lines, m.param_count, m.parent_fn
@@ -110,13 +157,22 @@ fn collect_shattering_and_allow_debt(
             )?
             .map(|b| b.age_days);
 
+            let symbol = if v.subkind.is_empty() {
+                v.rule_id.clone()
+            } else {
+                format!("{}:{}", v.rule_id, v.subkind)
+            };
+
             findings.push(HygieneFinding {
                 kind: "allow_debt".to_owned(),
                 file: rel_path.clone(),
                 line: v.line,
-                symbol: v.rule_id.clone(),
+                symbol,
                 test_only: None,
                 age_days,
+                prod_lines: None,
+                total_lines: None,
+                tier: None,
                 message: v.message.clone(),
             });
         }
@@ -142,7 +198,7 @@ fn collect_single_consumer_shared(input: &HygieneInput<'_>, findings: &mut Vec<H
             if let Some(target_mod) = edge.segments.get(1)
                 && let Some(target_file) = restricted_mods.get(target_mod)
                 && target_file != rel_path
-                && !is_same_component_pair(rel_path, target_file)
+                && !policy::is_same_component_pair(rel_path, target_file)
             {
                 prod_importers
                     .entry(target_file.clone())
@@ -168,6 +224,9 @@ fn collect_single_consumer_shared(input: &HygieneInput<'_>, findings: &mut Vec<H
                 symbol: target_file,
                 test_only: None,
                 age_days: None,
+                prod_lines: None,
+                total_lines: None,
+                tier: None,
                 message: format!(
                     "crate-private shared module has only one external consumer `{sole}`"
                 ),

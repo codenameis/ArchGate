@@ -1,7 +1,10 @@
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
 use syn::visit_mut::{self, VisitMut};
-use syn::{Attribute, Expr, File, ForeignItem, ImplItem, Item, Meta, Pat, Stmt, TraitItem, Type};
+use syn::{
+    AttrStyle, Attribute, Expr, File, ForeignItem, ImplItem, Item, Meta, Pat, Stmt, TraitItem, Type,
+};
 
 struct NormalizeVisitor;
 
@@ -16,18 +19,83 @@ pub fn normalize_expr(expr: &Expr) -> Expr {
     cloned
 }
 
+pub(super) fn for_each_effective_meta<F>(attrs: &[Attribute], mut f: F)
+where
+    F: FnMut(AttrStyle, usize, &Meta),
+{
+    for attr in attrs {
+        visit_effective_meta(attr.style, attr.span().start().line, &attr.meta, 0, &mut f);
+    }
+}
+
+fn visit_effective_meta<F>(
+    style: AttrStyle,
+    fallback_line: usize,
+    meta: &Meta,
+    depth: usize,
+    f: &mut F,
+) where
+    F: FnMut(AttrStyle, usize, &Meta),
+{
+    if depth >= 16 {
+        return;
+    }
+    let meta_line = meta.span().start().line;
+    let line = if meta_line == 0 {
+        fallback_line
+    } else {
+        meta_line
+    };
+    let path_str = attr_path_string(meta.path());
+    if path_str == "cfg_attr" || path_str.ends_with("::cfg_attr") {
+        if let Meta::List(list) = meta {
+            for inner_ts in split_top_level_commas(&list.tokens).into_iter().skip(1) {
+                if let Ok(inner_meta) = syn::parse2::<Meta>(inner_ts) {
+                    visit_effective_meta(style, line, &inner_meta, depth + 1, f);
+                }
+            }
+        }
+        return;
+    }
+    f(style, line, meta);
+}
+
+fn split_top_level_commas(tokens: &TokenStream) -> Vec<TokenStream> {
+    let mut parts = Vec::new();
+    let mut current = Vec::new();
+    for tt in tokens.clone() {
+        if matches!(&tt, TokenTree::Punct(p) if p.as_char() == ',') {
+            if !current.is_empty() {
+                parts.push(std::mem::take(&mut current).into_iter().collect());
+            }
+        } else {
+            current.push(tt);
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current.into_iter().collect());
+    }
+    parts
+}
+
+fn attrs_match_cfg_test(attrs: &[Attribute], include_not: bool) -> bool {
+    let mut found = false;
+    for_each_effective_meta(attrs, |_, _, meta| {
+        if !found && meta.path().is_ident("cfg") && cfg_meta_has_test(meta, include_not) {
+            found = true;
+        }
+    });
+    found
+}
+
 #[must_use]
 pub fn attrs_have_cfg_test(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("cfg") && cfg_meta_has_test(&attr.meta, false))
+    attrs_match_cfg_test(attrs, false)
 }
 
 #[must_use]
 pub fn attrs_mention_cfg_test_anywhere(attrs: &[Attribute]) -> bool {
-    attrs
-        .iter()
-        .any(|attr| attr.path().is_ident("cfg") && cfg_meta_has_test(&attr.meta, true))
+    attrs_match_cfg_test(attrs, true)
 }
 
 #[must_use]
@@ -42,22 +110,34 @@ pub(super) fn token_stream_mentions_test(ts: &TokenStream) -> bool {
 
 #[must_use]
 pub fn is_test_fn_attr(attr: &Attribute) -> bool {
-    attr.path().segments.last().is_some_and(|seg| {
-        matches!(
-            seg.ident.to_string().as_str(),
-            "test" | "test_case" | "rstest"
-        )
-    })
+    let mut found = false;
+    for_each_effective_meta(std::slice::from_ref(attr), |_, _, meta| {
+        if let Some(seg) = meta.path().segments.last()
+            && matches!(
+                seg.ident.to_string().as_str(),
+                "test" | "test_case" | "rstest"
+            )
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 #[must_use]
 pub fn has_ignore_attr(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path()
+    let mut found = false;
+    for_each_effective_meta(attrs, |_, _, meta| {
+        if meta
+            .path()
             .segments
             .last()
             .is_some_and(|s| s.ident == "ignore")
-    })
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 pub(super) fn attr_path_string(path: &syn::Path) -> String {
@@ -73,45 +153,30 @@ fn cfg_meta_has_test(meta: &Meta, include_not: bool) -> bool {
         return false;
     };
     let mut found = false;
-    if list
-        .parse_nested_meta(|nested| {
-            if nested.path.is_ident("test") {
+    let res = list.parse_nested_meta(|nested| {
+        if nested.path.is_ident("test") {
+            found = true;
+            return Ok(());
+        }
+        let is_comb = nested.path.is_ident("all") || nested.path.is_ident("any");
+        let is_not = nested.path.is_ident("not");
+        if (is_comb || (include_not && is_not)) && nested.input.peek(syn::token::Paren) {
+            let inner;
+            let _ = syn::parenthesized!(inner in nested.input);
+            let ts: TokenStream = inner.parse()?;
+            if cfg_tokens_has_test(&ts, include_not || is_not) {
                 found = true;
-                return Ok(());
             }
-            if (nested.path.is_ident("all") || nested.path.is_ident("any"))
-                && nested.input.peek(syn::token::Paren)
-            {
-                let inner;
-                let _ = syn::parenthesized!(inner in nested.input);
-                let ts: TokenStream = inner.parse()?;
-                if cfg_tokens_has_test(&ts, include_not) {
-                    found = true;
-                }
-            } else if include_not
-                && nested.path.is_ident("not")
-                && nested.input.peek(syn::token::Paren)
-            {
-                let inner;
-                let _ = syn::parenthesized!(inner in nested.input);
-                let ts: TokenStream = inner.parse()?;
-                if cfg_tokens_has_test(&ts, true) {
-                    found = true;
-                }
-            } else if nested.input.peek(syn::token::Paren) {
-                let inner;
-                let _ = syn::parenthesized!(inner in nested.input);
-                drop(inner.parse::<TokenStream>()?);
-            } else if nested.input.peek(syn::Token![=]) {
-                drop(nested.value()?.parse::<Expr>()?);
-            }
-            Ok(())
-        })
-        .is_err()
-    {
-        return false;
-    }
-    found
+        } else if nested.input.peek(syn::token::Paren) {
+            let inner;
+            let _ = syn::parenthesized!(inner in nested.input);
+            drop(inner.parse::<TokenStream>()?);
+        } else if nested.input.peek(syn::Token![=]) {
+            drop(nested.value()?.parse::<Expr>()?);
+        }
+        Ok(())
+    });
+    res.is_ok() && found
 }
 
 fn cfg_tokens_has_test(ts: &TokenStream, include_not: bool) -> bool {

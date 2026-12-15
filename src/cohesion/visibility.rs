@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -96,7 +95,7 @@ pub(super) fn analyze_visibility(
                 .get(&sym_key)
                 .is_some_and(|files| !files.is_empty());
 
-            if is_parent_module_of(&cand.scope, rel_path, &ext_prod) {
+            if is_same_component_delegation(&cand.scope, rel_path, &ext_prod) {
                 continue;
             }
 
@@ -124,25 +123,12 @@ pub(super) fn analyze_visibility(
     out
 }
 
-fn is_parent_module_of(scope: &str, def_file: &str, consumers: &BTreeSet<String>) -> bool {
-    if scope != "pub(super)" || consumers.is_empty() {
-        return false;
-    }
-    let Some(def_dir) = Path::new(def_file)
-        .parent()
-        .and_then(|p| p.to_str())
-        .map(|s| s.replace('\\', "/"))
-    else {
-        return false;
-    };
-    if def_dir.is_empty() || def_dir == "src" {
-        return false;
-    }
-    let parent_rs = format!("{def_dir}.rs");
-    let sibling_prefix = format!("{def_dir}/");
-    consumers
-        .iter()
-        .all(|c| c == &parent_rs || c.starts_with(&sibling_prefix))
+fn is_same_component_delegation(scope: &str, def_file: &str, consumers: &BTreeSet<String>) -> bool {
+    scope == "pub(super)"
+        && !consumers.is_empty()
+        && consumers
+            .iter()
+            .all(|c| crate::policy::is_child_super_target(def_file, c))
 }
 
 fn collect_cfg_guarded_idents(

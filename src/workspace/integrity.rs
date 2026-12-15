@@ -10,7 +10,15 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 use walkdir::WalkDir;
 
-use crate::policy;
+const RECEIPT_TRACKED_CONFIGS: [&str; 7] = [
+    "boundaries.toml",
+    "clippy.toml",
+    "rustfmt.toml",
+    "deny.toml",
+    "rust-toolchain.toml",
+    ".cargo/config.toml",
+    ".archgate/baseline.json",
+];
 
 #[derive(Debug, Error)]
 pub enum WorkspaceError {
@@ -158,12 +166,14 @@ pub(super) fn compute_tree_sha256(
             continue;
         };
         let rel_str = path_to_slash_string(rel_path)?;
-        if policy::is_runtime_artifact(&rel_str) {
-            continue;
-        }
-        if is_receipt_source_file(&rel_str, &matcher) {
+        if is_receipt_tracked_path(&rel_str, &matcher) {
             files.insert(rel_str, entry.into_path());
         }
+    }
+
+    let baseline_abs = root.join(".archgate").join("baseline.json");
+    if baseline_abs.is_file() && is_receipt_tracked_path(".archgate/baseline.json", &matcher) {
+        files.insert(".archgate/baseline.json".to_owned(), baseline_abs);
     }
 
     let mut hasher = Sha256::new();
@@ -307,10 +317,31 @@ fn build_tree_globset(extra_globs: &[String]) -> Result<GlobSet, WorkspaceError>
     })
 }
 
-fn is_receipt_source_file(rel_str: &str, extra_matcher: &GlobSet) -> bool {
-    let is_rs = Path::new(rel_str)
+#[must_use]
+pub fn is_receipt_tracked_path(rel_path: &str, extra_matcher: &GlobSet) -> bool {
+    let mut norm = rel_path.replace('\\', "/");
+    while let Some(stripped) = norm.strip_prefix("./") {
+        norm = stripped.to_owned();
+    }
+    let is_rs = Path::new(&norm)
         .extension()
-        .is_some_and(|ext| ext == "rs");
-    let file_name = rel_str.rsplit('/').next().unwrap_or(rel_str);
-    is_rs || file_name == "Cargo.toml" || rel_str == "Cargo.lock" || extra_matcher.is_match(rel_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
+    let file_name = norm.rsplit('/').next().unwrap_or(&norm);
+    is_rs
+        || file_name.eq_ignore_ascii_case("Cargo.toml")
+        || norm.eq_ignore_ascii_case("Cargo.lock")
+        || RECEIPT_TRACKED_CONFIGS
+            .iter()
+            .any(|cfg| norm.eq_ignore_ascii_case(cfg))
+        || extra_matcher.is_match(&norm)
+}
+
+pub fn has_receipt_tracked_change(
+    changed: &std::collections::BTreeSet<String>,
+    extra_globs: &[String],
+) -> Result<bool, WorkspaceError> {
+    let matcher = build_tree_globset(extra_globs)?;
+    Ok(changed
+        .iter()
+        .any(|rel| is_receipt_tracked_path(rel, &matcher)))
 }

@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use syn::spanned::Spanned;
 use syn::{Attribute, Block, Expr, File, ImplItem, Item, Meta, ReturnType, Stmt, Type};
 
 use crate::policy::RuleViolation;
 
-use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
+use super::normalize::{attrs_have_cfg_test, for_each_effective_meta, is_test_fn_attr};
 use super::test_assertions::inspect_block_assertions;
 
 const HELPER_PREFIXES: [&str; 4] = ["assert_", "check_", "verify_", "expect_"];
@@ -161,29 +160,30 @@ fn inspect_test_fn(
             rule_id: "FAKE-TEST-001".to_owned(),
             line,
             message: format!("test `{name}` has zero valid runtime assertions"),
+            subkind: String::new(),
         });
     }
 }
 
 fn validate_should_panic(attrs: &[Attribute], violations: &mut Vec<RuleViolation>) -> bool {
     let mut has_valid = false;
-    for attr in attrs {
-        if attr
+    for_each_effective_meta(attrs, |_, line, meta| {
+        if meta
             .path()
             .segments
             .last()
             .is_none_or(|s| s.ident != "should_panic")
         {
-            continue;
+            return;
         }
-        let line = attr.span().start().line;
-        let Meta::List(list) = &attr.meta else {
+        let Meta::List(list) = meta else {
             violations.push(RuleViolation {
                 rule_id: "FAKE-TEST-006".to_owned(),
                 line,
                 message: "should_panic attribute requires non-empty `expected` string".to_owned(),
+                subkind: String::new(),
             });
-            continue;
+            return;
         };
         let mut expected_non_empty = false;
         let parsed_ok = list
@@ -207,8 +207,9 @@ fn validate_should_panic(attrs: &[Attribute], violations: &mut Vec<RuleViolation
                 rule_id: "FAKE-TEST-006".to_owned(),
                 line,
                 message: "should_panic attribute requires non-empty `expected` string".to_owned(),
+                subkind: String::new(),
             });
         }
-    }
+    });
     has_valid
 }

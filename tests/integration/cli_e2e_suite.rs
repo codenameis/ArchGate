@@ -435,3 +435,344 @@ fn cli_e2e_full_scan_audit_and_override() {
     assert_eq!(a_override_json["touched"], 0);
     assert_eq!(a_override_json["scip"], "skipped_no_changes");
 }
+
+#[test]
+fn cli_e2e_v6_boundary_baseline_flags_and_audit_signals() {
+    let tmp = init_configured_git_crate("e2e_v6_ratchet");
+    write_file(tmp.path(), "src/lib.rs", "pub mod core;\npub mod utils;\n");
+    write_file(tmp.path(), "src/utils.rs", "pub fn legacy() {}\n");
+    run_git(tmp.path(), &["add", "src/lib.rs", "src/utils.rs"]);
+    run_git(tmp.path(), &["commit", "-m", "add legacy utils"]);
+
+    let agent_deny = run_bin(
+        tmp.path(),
+        &["boundary", "--write-baseline", "--unlock-config"],
+        None,
+        &[("ARCHGATE_AGENT", "1")],
+    );
+    assert_eq!(agent_deny.status.code(), Some(1));
+
+    let write_ok = run_bin(
+        tmp.path(),
+        &["boundary", "--write-baseline", "--unlock-config"],
+        None,
+        &[],
+    );
+    assert_eq!(write_ok.status.code(), Some(0), "{}", stderr_str(&write_ok));
+    assert_eq!(stdout_str(&write_ok), "OK\n");
+
+    let apply_ok = run_bin(tmp.path(), &["boundary", "--full"], None, &[]);
+    assert_eq!(apply_ok.status.code(), Some(0), "{}", stdout_str(&apply_ok));
+    assert_eq!(stdout_str(&apply_ok), "OK\n");
+
+    let ignore_fail = run_bin(
+        tmp.path(),
+        &["boundary", "--full", "--ignore-baseline"],
+        None,
+        &[],
+    );
+    assert_eq!(ignore_fail.status.code(), Some(1));
+    assert!(stdout_str(&ignore_fail).contains("ARCH-001"));
+
+    let audit_out = run_bin(
+        tmp.path(),
+        &["audit", "--full-repo", "--scip", "off"],
+        None,
+        &[],
+    );
+    assert_eq!(audit_out.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_str(stdout_str(&audit_out).trim()).unwrap();
+    assert!(parsed["signals"].is_array());
+}
+
+#[test]
+fn v6_dual_loc_file_bloat_tiers_and_exit_zero() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::WorkspacePaths;
+    use std::fmt::Write as _;
+
+    let mut clean_src = String::new();
+    for i in 0..420 {
+        writeln!(clean_src, "pub fn p_{i}() -> i32 {{ {i} }}").unwrap();
+    }
+    clean_src.push_str("#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok_many() {\n        let mut s = super::p_0();\n");
+    for _ in 0..292 {
+        clean_src.push_str("        s += 1;\n");
+    }
+    clean_src.push_str("        assert!(s > 0);\n    }\n}\n");
+
+    let mut adv_src = String::new();
+    for i in 0..480 {
+        writeln!(adv_src, "pub fn a_{i}() -> i32 {{ {i} }}").unwrap();
+    }
+    let mut cap_src = String::new();
+    for i in 0..620 {
+        writeln!(cap_src, "pub fn c_{i}() -> i32 {{ {i} }}").unwrap();
+    }
+    let repo = make_temp_crate(
+        "dual_loc_demo",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod clean_with_tests;\npub mod advisory_big;\npub mod over_cap_big;\n",
+            ),
+            ("src/clean_with_tests.rs", &clean_src),
+            ("src/advisory_big.rs", &adv_src),
+            ("src/over_cap_big.rs", &cap_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let graph = archgate::graph::analyze_workspace(&paths).unwrap();
+    assert_eq!(
+        graph.files["src/clean_with_tests.rs"].summary.prod_lines,
+        420
+    );
+    assert_eq!(
+        graph.files["src/clean_with_tests.rs"].summary.total_lines,
+        720
+    );
+
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 20,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0);
+    let bloat: Vec<_> = res
+        .report
+        .hygiene
+        .iter()
+        .filter(|h| h.kind == "file_bloat")
+        .collect();
+    assert_eq!(bloat.len(), 2);
+    assert!(bloat.iter().all(|h| h.file != "src/clean_with_tests.rs"));
+    assert!(bloat.iter().any(|h| h.file == "src/advisory_big.rs"
+        && h.tier.as_deref() == Some("advisory")
+        && h.prod_lines == Some(480)));
+    assert!(bloat.iter().any(|h| h.file == "src/over_cap_big.rs"
+        && h.tier.as_deref() == Some("over_cap")
+        && h.prod_lines == Some(620)));
+}
+
+#[test]
+fn v6_signals_perf_loop_positives_closure_reset_and_non_loop_exclusions() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::WorkspacePaths;
+
+    let perf_src = r"
+pub fn bad_and_safe(items: &mut Vec<i32>) {
+    for _ in 0..2 {
+        items.remove(0);
+    }
+    while items.len() > 1 {
+        items.insert(0, 7);
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        tokio::time::interval(std::time::Duration::from_micros(5_000));
+        break;
+    }
+    for _ in 0..2 {
+        let _cb = |x: &mut Vec<i32>| { x.remove(0); };
+        fn nested(x: &mut Vec<i32>) { x.remove(0); }
+        nested(items);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        break;
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ignored_in_tests() {
+        let mut v = vec![1];
+        for _ in 0..1 { v.remove(0); }
+        assert!(v.is_empty());
+    }
+}
+";
+    let repo = make_temp_crate(
+        "perf_signals_demo",
+        &[
+            ("src/lib.rs", "pub mod perf_cases;\n"),
+            ("src/perf_cases.rs", perf_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0);
+    let sigs = res.report.signals.as_ref().unwrap();
+    let details: Vec<&str> = sigs.iter().map(|s| s.detail.as_str()).collect();
+    assert_eq!(
+        details,
+        vec![
+            "remove(0)",
+            "insert(0)",
+            "sleep(from_millis)",
+            "interval(from_micros)"
+        ]
+    );
+    assert!(sigs.iter().all(|s| s.rule_id == "PERF-LOOP-001"));
+}
+
+#[test]
+fn v6_signals_async_select_lhs_only_and_audit_baseline_ratchet() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditBaselineMode, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let select_src = r"
+pub async fn pump() {
+    loop {
+        tokio::select! {
+            _ = reader.read_exact(&mut buf) => { writer.write_all(&buf).await; }
+            _ = async { step1().await; step2().await; } => { writer.write_all(&buf).await; }
+            _ = async { ok_single().await; } => writer.write_all(&buf).await,
+        }
+    }
+    tokio::select! { _ = reader.read_exact(&mut buf) => {} }
+}
+";
+    let repo = make_temp_crate(
+        "select_signals_demo",
+        &[
+            ("src/lib.rs", "pub mod select_cases;\n"),
+            ("src/select_cases.rs", select_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0);
+    let sigs = res.report.signals.as_ref().unwrap();
+    assert_eq!(sigs.len(), 2);
+    assert_eq!(sigs[0].rule_id, "ASYNC-SELECT-001");
+    assert_eq!(sigs[0].detail, "read_exact");
+    assert_eq!(sigs[1].rule_id, "ASYNC-SELECT-001");
+    assert_eq!(sigs[1].detail, "multi_await_async_block");
+
+    run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            baseline_mode: AuditBaselineMode::Write,
+            unlock_config: true,
+            agent_env: AgentEnv::new(false),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let ratcheted = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            baseline_mode: AuditBaselineMode::Diff,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ratcheted.report.signals.as_ref().unwrap().len(), 0);
+    assert_eq!(ratcheted.report.ratchet.as_ref().unwrap().new_count, 0);
+}
+
+#[test]
+fn v6_unified_baseline_merges_boundary_and_audit_atomically() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditBaselineMode, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::boundary::{
+        BoundaryBaselineAction, BoundaryMode, BoundaryOptions, ConfigLockRequest,
+        run_boundary_with_baseline,
+    };
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
+    let repo = make_temp_crate(
+        "unified_baseline_demo",
+        &[
+            ("src/lib.rs", "pub mod utils;\npub mod legacy;\n"),
+            ("src/utils.rs", "pub fn u() {}\n"),
+            ("src/legacy.rs", legacy_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let b_opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        config_lock: ConfigLockRequest::Unlock,
+        git_mode: GitMode::Off,
+        agent_env: AgentEnv::new(false),
+        ..BoundaryOptions::default()
+    };
+    assert_eq!(
+        run_boundary_with_baseline(&paths, &b_opts, BoundaryBaselineAction::Write)
+            .unwrap()
+            .exit_code,
+        0
+    );
+
+    run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            baseline_mode: AuditBaselineMode::Write,
+            unlock_config: true,
+            agent_env: AgentEnv::new(false),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+
+    let raw_after_audit = std::fs::read_to_string(&paths.baseline).unwrap();
+    let doc1: serde_json::Value = serde_json::from_str(&raw_after_audit).unwrap();
+    assert_eq!(
+        doc1["boundary"]["ARCH-001:banned_filename::src/utils.rs"],
+        1
+    );
+    assert_ne!(doc1["audit"]["fingerprints"].as_object().unwrap().len(), 0);
+
+    run_boundary_with_baseline(&paths, &b_opts, BoundaryBaselineAction::Write).unwrap();
+    let raw_after_reboundary = std::fs::read_to_string(&paths.baseline).unwrap();
+    let doc2: serde_json::Value = serde_json::from_str(&raw_after_reboundary).unwrap();
+    assert_eq!(doc2["audit"], doc1["audit"]);
+}

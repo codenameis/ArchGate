@@ -118,6 +118,62 @@ pub fn is_protected_path(rel_path: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_same_component_pair(a: &str, b: &str) -> bool {
+    let norm_a = normalize_rel_path(a);
+    let norm_b = normalize_rel_path(b);
+    let (pa, ca) = path_component_key(&norm_a);
+    let (pb, cb) = path_component_key(&norm_b);
+    pa == pb && !ca.is_empty() && ca != "lib" && ca != "main" && ca == cb
+}
+
+#[must_use]
+pub fn is_child_super_target(def_file: &str, consumer_file: &str) -> bool {
+    let norm_def = normalize_rel_path(def_file);
+    let norm_cons = normalize_rel_path(consumer_file);
+    let (def_pkg, def_after_src) = split_src_rel(&norm_def);
+    let (cons_pkg, cons_after_src) = split_src_rel(&norm_cons);
+    if def_pkg != cons_pkg || def_after_src.is_empty() || cons_after_src.is_empty() {
+        return false;
+    }
+    let Some((parent_dir, def_name)) = def_after_src.rsplit_once('/') else {
+        return false;
+    };
+    if def_name == "mod.rs" {
+        return false;
+    }
+    if cons_after_src == format!("{parent_dir}.rs")
+        || cons_after_src == format!("{parent_dir}/mod.rs")
+    {
+        return true;
+    }
+    cons_after_src
+        .rsplit_once('/')
+        .is_some_and(|(cons_dir, cons_name)| cons_dir == parent_dir && cons_name != "mod.rs")
+}
+
+fn split_src_rel(rel_path: &str) -> (&str, &str) {
+    if let Some((prefix, rest)) = rel_path.split_once("/src/") {
+        return (prefix, rest);
+    }
+    if let Some(rest) = rel_path.strip_prefix("src/") {
+        return ("", rest);
+    }
+    ("", "")
+}
+
+fn path_component_key(rel_path: &str) -> (&str, &str) {
+    let Some((prefix, after_src)) = rel_path.split_once("/src/") else {
+        if let Some(after_root_src) = rel_path.strip_prefix("src/") {
+            let first = after_root_src.split('/').next().unwrap_or("");
+            return ("", first.strip_suffix(".rs").unwrap_or(first));
+        }
+        return ("", "");
+    };
+    let first = after_src.split('/').next().unwrap_or("");
+    (prefix, first.strip_suffix(".rs").unwrap_or(first))
+}
+
+#[must_use]
 pub fn is_banned_filename(rel_path: &str) -> bool {
     let norm = normalize_rel_path(rel_path);
     let Some(file_name) = norm.rsplit('/').next() else {
@@ -151,7 +207,7 @@ pub fn check_cargo_toml_lock(
         &before,
         &after,
         "workspace",
-        &["lints", "members", "exclude", "dependencies"],
+        &["lints", "members", "exclude", "dependencies", "package"],
         &mut changed,
     );
     compare_target_dependencies(&before, &after, &mut changed);
@@ -197,12 +253,13 @@ pub fn check_cargo_toml_lock(
 }
 
 fn compare_top_level_keys(before: &Table, after: &Table, changed: &mut Vec<String>) {
-    const LOCKED_TOP_KEYS: [&str; 7] = [
+    const LOCKED_TOP_KEYS: [&str; 8] = [
         "lints",
         "dependencies",
         "dev-dependencies",
         "build-dependencies",
         "patch",
+        "replace",
         "profile",
         "features",
     ];
@@ -274,6 +331,7 @@ fn project_target_entries(table: &Table, section: &str) -> Option<Vec<Table>> {
             "doctest",
             "proc-macro",
             "crate-type",
+            "required-features",
         ] {
             if let Some(val) = entry.get(key) {
                 sub.insert(key.to_owned(), val.clone());
@@ -327,6 +385,68 @@ mod tests {
         assert!(matches!(
             err,
             CargoLockError::InvalidToml { side: "after", .. }
+        ));
+    }
+
+    #[test]
+    fn w2_cargo_lock_blocks_required_features_workspace_package_and_replace() {
+        let base_ws = "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nedition = \"2024\"\n";
+        let changed_ws =
+            "[workspace]\nmembers = [\"a\"]\n[workspace.package]\nedition = \"2021\"\n";
+        assert!(matches!(
+            check_cargo_toml_lock(Some(base_ws), changed_ws).unwrap_err(),
+            CargoLockError::LockedSectionsChanged(cols) if cols.contains(&"workspace.package".to_owned())
+        ));
+
+        let base_pkg =
+            "[package]\nname = \"x\"\n[[test]]\nname = \"t\"\nrequired-features = [\"a\"]\n";
+        let changed_pkg =
+            "[package]\nname = \"x\"\n[[test]]\nname = \"t\"\nrequired-features = [\"b\"]\n";
+        assert!(matches!(
+            check_cargo_toml_lock(Some(base_pkg), changed_pkg).unwrap_err(),
+            CargoLockError::LockedSectionsChanged(cols) if cols.contains(&"[[test]]".to_owned())
+        ));
+
+        let base_rep = "[package]\nname = \"x\"\n[replace]\n\"foo:0.1.0\" = { path = \"foo\" }\n";
+        let changed_rep =
+            "[package]\nname = \"x\"\n[replace]\n\"foo:0.1.0\" = { path = \"bar\" }\n";
+        assert!(matches!(
+            check_cargo_toml_lock(Some(base_rep), changed_rep).unwrap_err(),
+            CargoLockError::LockedSectionsChanged(cols) if cols.contains(&"[replace]".to_owned())
+        ));
+    }
+
+    #[test]
+    fn w2_is_child_super_target_only_exempts_child_to_parent_or_sibling() {
+        use super::is_child_super_target;
+
+        assert!(is_child_super_target(
+            "src/paint/overlay.rs",
+            "src/paint.rs"
+        ));
+        assert!(is_child_super_target(
+            "src/comp/part_a.rs",
+            "src/comp/part_b.rs"
+        ));
+        assert!(is_child_super_target(
+            "crates/a/src/p/c.rs",
+            "crates/a/src/p.rs"
+        ));
+        assert!(!is_child_super_target(
+            "src/paint.rs",
+            "src/paint/overlay.rs"
+        ));
+        assert!(!is_child_super_target(
+            "src/paint/mod.rs",
+            "src/paint/overlay.rs"
+        ));
+        assert!(!is_child_super_target(
+            "src/paint/overlay.rs",
+            "src/paint/sub/deep.rs"
+        ));
+        assert!(!is_child_super_target(
+            "crates/a/src/p/c.rs",
+            "crates/b/src/p.rs"
         ));
     }
 }

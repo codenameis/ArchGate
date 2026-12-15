@@ -50,9 +50,22 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {
+    #[serde(default)]
+    pub schema_version: u32,
     pub entries: BTreeMap<String, CachedAstEntry>,
+}
+
+impl Default for AstDiskCache {
+    fn default() -> Self {
+        Self {
+            schema_version: AST_CACHE_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +136,11 @@ pub fn analyze_workspace(paths: &WorkspacePaths) -> Result<WorkspaceGraph, Graph
     }
 
     let files = assemble_analyzed_files(&state);
+    state.disk_cache.schema_version = AST_CACHE_SCHEMA_VERSION;
+    state
+        .disk_cache
+        .entries
+        .retain(|rel, _| state.parsed_files.contains_key(rel));
     workspace::write_json_atomic(&paths.ast_cache, &state.disk_cache)?;
     Ok(WorkspaceGraph {
         files,
@@ -196,7 +214,15 @@ fn assemble_analyzed_files(state: &GraphWalkState) -> BTreeMap<String, AnalyzedF
 
 fn load_ast_cache(path: &Path) -> Result<AstDiskCache, GraphError> {
     match std::fs::read_to_string(path) {
-        Ok(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
+        Ok(raw) => {
+            let Ok(cache) = serde_json::from_str::<AstDiskCache>(&raw) else {
+                return Ok(AstDiskCache::default());
+            };
+            if cache.schema_version != AST_CACHE_SCHEMA_VERSION {
+                return Ok(AstDiskCache::default());
+            }
+            Ok(cache)
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(AstDiskCache::default()),
         Err(source) => Err(GraphError::Io {
             path: path.to_path_buf(),
@@ -379,4 +405,50 @@ fn discover_package_rs_files(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ast_cache_invalidates_stale_schema_and_prunes_deleted_files() {
+        use super::{AST_CACHE_SCHEMA_VERSION, AstDiskCache, analyze_workspace};
+        use crate::workspace::WorkspacePaths;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"cache_demo\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "pub mod keep;\npub mod gone;\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/keep.rs"), "pub fn k() -> i32 { 1 }\n").unwrap();
+        std::fs::write(tmp.path().join("src/gone.rs"), "pub fn g() -> i32 { 2 }\n").unwrap();
+
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        let g1 = analyze_workspace(&paths).unwrap();
+        assert_eq!(g1.files.len(), 3);
+
+        let mut stale: AstDiskCache =
+            serde_json::from_str(&std::fs::read_to_string(&paths.ast_cache).unwrap()).unwrap();
+        assert_eq!(stale.schema_version, AST_CACHE_SCHEMA_VERSION);
+        stale.schema_version = 1;
+        std::fs::write(&paths.ast_cache, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let g2 = analyze_workspace(&paths).unwrap();
+        assert_eq!(g2.cache_hits, 0);
+        assert!(g2.cache_misses >= 3);
+
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub mod keep;\n").unwrap();
+        std::fs::remove_file(tmp.path().join("src/gone.rs")).unwrap();
+        let _g3 = analyze_workspace(&paths).unwrap();
+        let saved: AstDiskCache =
+            serde_json::from_str(&std::fs::read_to_string(&paths.ast_cache).unwrap()).unwrap();
+        assert!(!saved.entries.contains_key("src/gone.rs"));
+    }
 }

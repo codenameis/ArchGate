@@ -8,14 +8,16 @@ use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use serde::Serialize;
 use thiserror::Error;
 
 use crate::policy;
 use crate::workspace::{AgentEnv, LockPolicyFlags, WorkspaceError, WorkspacePaths};
 
-pub use pre_edit_rules::ScopeContract;
-pub use stop::{StopCheckInput, StopDecision, StopFailure, StopGateError};
+pub use crate::policy::ScopeContract;
+pub use stop::{
+    AUDIT_LOG_SCHEMA_VERSION, AuditEventKind, AuditLogRecord, StopCheckInput, StopDecision,
+    StopFailure, StopGateError,
+};
 
 #[must_use]
 pub const fn zone_name() -> &'static str {
@@ -96,11 +98,7 @@ impl Default for GuardOptions {
     }
 }
 
-#[derive(Debug, Serialize)]
-struct AuditRecord<'a> {
-    head_oid: &'a str,
-    path: &'a str,
-}
+use serde_json as _;
 
 #[must_use]
 pub fn run_pre_cmd(cmd: &str, opts: &GuardOptions) -> HookOutcome {
@@ -248,9 +246,11 @@ pub fn record_post_audit(paths: &WorkspacePaths, raw_path: &Path) -> Result<(), 
     if let Some(parent) = paths.audit_log.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let rec = AuditRecord {
-        head_oid: &head_oid,
-        path: &rel_key,
+    let rec = AuditLogRecord {
+        schema: AUDIT_LOG_SCHEMA_VERSION,
+        head_oid,
+        kind: AuditEventKind::Edit,
+        path: Some(rel_key),
     };
     let mut line = serde_json::to_vec(&rec)?;
     line.push(b'\n');

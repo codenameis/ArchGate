@@ -184,7 +184,7 @@ fn collect_stop_boundary_findings(
     let boundary_opts = BoundaryOptions {
         mode,
         max_issues: 12,
-        scope: ScopeEnforce::Off,
+        scope: ScopeEnforce::On,
         lock_tests: true,
         config_lock: ConfigLockRequest::DefaultLocked,
         snapshot: SnapshotAction::Keep,

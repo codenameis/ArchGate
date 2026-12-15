@@ -17,25 +17,89 @@ pub(super) fn is_excluded_vcs_path(rel_path: &str) -> bool {
 }
 
 pub(super) fn save_nogit_snapshot(paths: &WorkspacePaths) -> Result<(), WorkspaceError> {
-    if paths.nogit_snapshots_dir.exists() {
-        std::fs::remove_dir_all(&paths.nogit_snapshots_dir).map_err(|source| {
-            WorkspaceError::Io {
-                path: paths.nogit_snapshots_dir.clone(),
-                source,
-            }
-        })?;
-    }
+    save_nogit_snapshot_with_ops(paths, &workspace::write_bytes_atomic, &rename_path)
+}
+
+fn rename_path(from: &Path, to: &Path) -> Result<(), WorkspaceError> {
+    std::fs::rename(from, to).map_err(|source| WorkspaceError::Io {
+        path: to.to_path_buf(),
+        source,
+    })
+}
+
+fn save_nogit_snapshot_with_ops<W, R>(
+    paths: &WorkspacePaths,
+    write_file_fn: &W,
+    rename_dir_fn: &R,
+) -> Result<(), WorkspaceError>
+where
+    W: Fn(&Path, &[u8]) -> Result<(), WorkspaceError>,
+    R: Fn(&Path, &Path) -> Result<(), WorkspaceError>,
+{
+    let parent = paths.nogit_snapshots_dir.parent().unwrap_or(&paths.root);
+    let pid = std::process::id();
+    let staging_dir = parent.join(format!("snapshots.staging.{pid}"));
+    let backup_dir = parent.join(format!("snapshots.bak.{pid}"));
+    cleanup_dir_best_effort(&staging_dir);
+    cleanup_dir_best_effort(&backup_dir);
+
     let files = collect_workspace_file_hashes(&paths.root)?;
+    if let Err(err) = std::fs::create_dir_all(&staging_dir) {
+        return Err(WorkspaceError::Io {
+            path: staging_dir,
+            source: err,
+        });
+    }
+
     let mut state = BTreeMap::new();
     for (rel, (abs, sha)) in files {
-        let dest = paths.nogit_snapshots_dir.join(&rel);
-        let bytes =
-            std::fs::read(&abs).map_err(|source| WorkspaceError::Io { path: abs, source })?;
-        workspace::write_bytes_atomic(&dest, &bytes)?;
+        let dest = staging_dir.join(&rel);
+        let bytes = match std::fs::read(&abs) {
+            Ok(b) => b,
+            Err(source) => {
+                cleanup_dir_best_effort(&staging_dir);
+                return Err(WorkspaceError::Io { path: abs, source });
+            }
+        };
+        if let Err(err) = write_file_fn(&dest, &bytes) {
+            cleanup_dir_best_effort(&staging_dir);
+            return Err(err);
+        }
         state.insert(rel, sha);
     }
-    workspace::write_json_atomic(&paths.nogit_state, &state)?;
+
+    let had_existing = paths.nogit_snapshots_dir.exists();
+    if had_existing && let Err(err) = rename_path(&paths.nogit_snapshots_dir, &backup_dir) {
+        cleanup_dir_best_effort(&staging_dir);
+        return Err(err);
+    }
+
+    if let Err(err) = rename_dir_fn(&staging_dir, &paths.nogit_snapshots_dir) {
+        if had_existing {
+            drop(std::fs::rename(&backup_dir, &paths.nogit_snapshots_dir));
+        }
+        cleanup_dir_best_effort(&staging_dir);
+        return Err(err);
+    }
+
+    if let Err(err) = workspace::write_json_atomic(&paths.nogit_state, &state) {
+        cleanup_dir_best_effort(&paths.nogit_snapshots_dir);
+        if had_existing {
+            drop(std::fs::rename(&backup_dir, &paths.nogit_snapshots_dir));
+        }
+        return Err(err);
+    }
+
+    if had_existing {
+        cleanup_dir_best_effort(&backup_dir);
+    }
     Ok(())
+}
+
+fn cleanup_dir_best_effort(path: &Path) {
+    if path.exists() {
+        drop(std::fs::remove_dir_all(path));
+    }
 }
 
 pub(super) fn nogit_dirty_files(
@@ -154,4 +218,75 @@ fn walk_err_to_ws(err: walkdir::Error, fallback: &Path) -> WorkspaceError {
         .into_io_error()
         .unwrap_or_else(|| std::io::Error::other("walkdir error"));
     WorkspaceError::Io { path, source }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn save_nogit_snapshot_rolls_back_cleanly_on_staging_or_swap_failure() {
+        use super::{rename_path, save_nogit_snapshot, save_nogit_snapshot_with_ops};
+        use crate::workspace::{self, WorkspaceError, WorkspacePaths};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"snap_rb\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub fn v1() -> i32 { 1 }\n").unwrap();
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        save_nogit_snapshot(&paths).unwrap();
+
+        let state_before = std::fs::read_to_string(&paths.nogit_state).unwrap();
+        let snap_before =
+            std::fs::read_to_string(paths.nogit_snapshots_dir.join("src/lib.rs")).unwrap();
+        assert!(snap_before.contains("v1"));
+
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub fn v2() -> i32 { 2 }\n").unwrap();
+        let fail_write = |dest: &std::path::Path, bytes: &[u8]| -> Result<(), WorkspaceError> {
+            if dest.ends_with("src/lib.rs") || dest.ends_with("lib.rs") {
+                return Err(WorkspaceError::Io {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::other("injected staging failure"),
+                });
+            }
+            workspace::write_bytes_atomic(dest, bytes)
+        };
+        assert!(save_nogit_snapshot_with_ops(&paths, &fail_write, &rename_path).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&paths.nogit_state).unwrap(),
+            state_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.nogit_snapshots_dir.join("src/lib.rs")).unwrap(),
+            snap_before
+        );
+        let staging_leftovers: Vec<_> = std::fs::read_dir(tmp.path().join(".archgate"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains("staging"))
+            .collect();
+        assert_eq!(staging_leftovers.len(), 0);
+
+        let fail_rename = |_from: &std::path::Path, to: &std::path::Path| {
+            Err(WorkspaceError::Io {
+                path: to.to_path_buf(),
+                source: std::io::Error::other("injected swap rename failure"),
+            })
+        };
+        assert!(
+            save_nogit_snapshot_with_ops(&paths, &workspace::write_bytes_atomic, &fail_rename)
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.nogit_state).unwrap(),
+            state_before
+        );
+        assert_eq!(
+            std::fs::read_to_string(paths.nogit_snapshots_dir.join("src/lib.rs")).unwrap(),
+            snap_before
+        );
+    }
 }

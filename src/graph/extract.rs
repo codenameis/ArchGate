@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
-use syn::{Attribute, BinOp, Expr, ImplItem, Item, Type, UseTree, Visibility};
+use syn::visit::{self, Visit};
+use syn::{Attribute, Expr, ImplItem, Item, TraitItem, Type, UseTree, Visibility};
 
 use crate::policy::{
     FnSpan, LocalAstSummary, ModDecl, PubStructField, RestrictedPubSymbol, TypeMutSummary, UseEdge,
@@ -12,14 +13,25 @@ use super::rules::{
     analyze_helper_shattering, attrs_have_cfg_test, check_fake_tests, check_ironclad,
     check_prod_test_cheating, is_test_fn_attr,
 };
-use super::walk::{AstNode, item_attrs, walk_block};
+use super::walk::{
+    collect_self_field_mutations, compute_dual_loc, impl_item_attrs, item_attrs, trait_item_attrs,
+};
 
 pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error> {
     let ast = syn::parse_file(src)?;
-    let mut summary = LocalAstSummary::default();
+    let (prod_lines, total_lines) = compute_dual_loc(&ast, src);
+    let mut summary = LocalAstSummary {
+        prod_lines,
+        total_lines,
+        ..LocalAstSummary::default()
+    };
     let mut mut_map: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)> = BTreeMap::new();
 
     summary.mod_decls = extract_mod_decls(&ast.items, &mut summary);
+    UseEdgeVisitor {
+        out: &mut summary.use_edges,
+    }
+    .visit_file(&ast);
     extract_items_info(&ast.items, false, &mut summary, &mut mut_map);
 
     summary.type_mut_summaries = mut_map
@@ -80,13 +92,6 @@ fn extract_items_info(
         record_cfg_ident(item, attrs, summary);
 
         match item {
-            Item::Use(u) => flatten_use_tree(
-                &u.tree,
-                &[],
-                u.use_token.span.start().line,
-                item_in_test,
-                &mut summary.use_edges,
-            ),
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
                     extract_items_info(inner, item_in_test, summary, mut_map);
@@ -101,7 +106,6 @@ fn extract_items_info(
                     is_pub: matches!(f.vis, Visibility::Public(_)),
                     is_test,
                 });
-                collect_block_qualified_edges(&f.block, is_test, &mut summary.use_edges);
             }
             Item::Struct(s) if matches!(s.vis, Visibility::Public(_)) => {
                 let struct_name = s.ident.to_string();
@@ -143,7 +147,6 @@ fn extract_impl_info(
                 is_pub: matches!(f.vis, Visibility::Public(_)),
                 is_test,
             });
-            collect_block_qualified_edges(&f.block, is_test, &mut summary.use_edges);
             let is_mut_self = f.sig.receiver().is_some_and(|rec| rec.mutability.is_some());
             if is_mut_self {
                 let entry = mut_map.entry(type_name.clone()).or_default();
@@ -154,101 +157,126 @@ fn extract_impl_info(
     }
 }
 
-fn collect_self_field_mutations(block: &syn::Block, fields: &mut BTreeSet<String>) {
-    walk_block(block, &mut |node| match node {
-        AstNode::Expr(Expr::Assign(a)) => {
-            if let Some(field) = self_field_name(&a.left) {
-                fields.insert(field);
-            }
-        }
-        AstNode::Expr(Expr::Binary(b)) if is_assign_op(b.op) => {
-            if let Some(field) = self_field_name(&b.left) {
-                fields.insert(field);
-            }
-        }
-        AstNode::Expr(Expr::Reference(r)) if r.mutability.is_some() => {
-            if let Some(field) = self_field_name(&r.expr) {
-                fields.insert(field);
-            }
-        }
-        AstNode::Expr(Expr::MethodCall(mc)) => {
-            if let Some(field) = self_field_name(&mc.receiver) {
-                fields.insert(field);
-            }
-        }
-        _ => {}
-    });
+struct UseEdgeVisitor<'a> {
+    out: &'a mut Vec<UseEdge>,
 }
 
-fn self_field_name(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Field(ef) => {
-            if let Expr::Path(p) = ef.base.as_ref()
-                && p.path.is_ident("self")
-                && let syn::Member::Named(ident) = &ef.member
-            {
-                return Some(ident.to_string());
-            }
-            self_field_name(&ef.base)
+impl UseEdgeVisitor<'_> {
+    fn record_qualified_path(&mut self, path: &syn::Path) {
+        if path.segments.len() < 2 {
+            return;
         }
-        Expr::Index(ei) => self_field_name(&ei.expr),
-        Expr::Paren(ep) => self_field_name(&ep.expr),
-        Expr::Unary(eu) => self_field_name(&eu.expr),
-        _ => None,
-    }
-}
-
-const fn is_assign_op(op: BinOp) -> bool {
-    matches!(
-        op,
-        BinOp::AddAssign(_)
-            | BinOp::SubAssign(_)
-            | BinOp::MulAssign(_)
-            | BinOp::DivAssign(_)
-            | BinOp::RemAssign(_)
-            | BinOp::BitXorAssign(_)
-            | BinOp::BitAndAssign(_)
-            | BinOp::BitOrAssign(_)
-            | BinOp::ShlAssign(_)
-            | BinOp::ShrAssign(_)
-    )
-}
-
-fn collect_block_qualified_edges(
-    block: &syn::Block,
-    in_test_context: bool,
-    out: &mut Vec<UseEdge>,
-) {
-    for stmt in &block.stmts {
-        if let syn::Stmt::Item(Item::Use(u)) = stmt {
-            flatten_use_tree(
-                &u.tree,
-                &[],
-                u.use_token.span.start().line,
-                in_test_context,
-                out,
-            );
-        }
-    }
-    walk_block(block, &mut |node| {
-        if let AstNode::Expr(Expr::Path(ep)) = node
-            && ep.path.segments.len() >= 2
+        let Some(first) = path.segments.first().map(|seg| seg.ident.to_string()) else {
+            return;
+        };
+        if path.leading_colon.is_none()
+            && !first.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         {
-            let segments: Vec<String> = ep
-                .path
-                .segments
-                .iter()
-                .map(|seg| seg.ident.to_string())
-                .collect();
-            if matches!(
-                segments.first().map(String::as_str),
-                Some("crate" | "super" | "self")
-            ) {
-                let line = ep.path.span().start().line;
-                push_use_edge(segments, UseGlobKind::None, in_test_context, line, out);
-            }
+            return;
         }
-    });
+        let segments: Vec<String> = path
+            .segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect();
+        push_use_edge(
+            segments,
+            UseGlobKind::None,
+            false,
+            path.span().start().line,
+            self.out,
+        );
+    }
+}
+
+impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
+    fn visit_file(&mut self, node: &'ast syn::File) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            visit::visit_file(self, node);
+        }
+    }
+
+    fn visit_item(&mut self, node: &'ast Item) {
+        if attrs_have_cfg_test(item_attrs(node).unwrap_or(&[])) {
+            return;
+        }
+        match node {
+            Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => return,
+            Item::Use(u) => {
+                flatten_use_tree(&u.tree, &[], u.use_token.span.start().line, false, self.out);
+                return;
+            }
+            Item::Impl(imp) => {
+                if let Some((_, trait_path, _)) = &imp.trait_ {
+                    self.record_qualified_path(trait_path);
+                }
+            }
+            _ => {}
+        }
+        visit::visit_item(self, node);
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast ImplItem) {
+        let is_test = matches!(node, ImplItem::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
+        if !is_test && !attrs_have_cfg_test(impl_item_attrs(node).unwrap_or(&[])) {
+            visit::visit_impl_item(self, node);
+        }
+    }
+
+    fn visit_trait_item(&mut self, node: &'ast TraitItem) {
+        let is_test = matches!(node, TraitItem::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
+        if !is_test && !attrs_have_cfg_test(trait_item_attrs(node).unwrap_or(&[])) {
+            visit::visit_trait_item(self, node);
+        }
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            visit::visit_local(self, node);
+        }
+    }
+
+    fn visit_field(&mut self, node: &'ast syn::Field) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            visit::visit_field(self, node);
+        }
+    }
+
+    fn visit_variant(&mut self, node: &'ast syn::Variant) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            visit::visit_variant(self, node);
+        }
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            self.record_qualified_path(&node.path);
+            visit::visit_expr_path(self, node);
+        }
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            self.record_qualified_path(&node.path);
+            visit::visit_expr_struct(self, node);
+        }
+    }
+
+    fn visit_expr_block(&mut self, node: &'ast syn::ExprBlock) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            visit::visit_expr_block(self, node);
+        }
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        self.record_qualified_path(&node.path);
+        visit::visit_type_path(self, node);
+    }
+
+    fn visit_trait_bound(&mut self, node: &'ast syn::TraitBound) {
+        self.record_qualified_path(&node.path);
+        visit::visit_trait_bound(self, node);
+    }
 }
 
 fn flatten_use_tree(
@@ -421,5 +449,41 @@ fn unix_only() {}
         assert!(mut_summary.mut_self_methods.contains("reset"));
         assert!(mut_summary.mut_field_accesses.contains("count"));
         assert!(mut_summary.mut_field_accesses.contains("secret"));
+    }
+
+    #[test]
+    fn w2_extract_skips_cfg_test_and_captures_type_struct_nested_use() {
+        let src = r"
+pub fn prod_fn(x: crate::a::Ty) -> usize {
+    let _ = crate::b::S { v: x.0 };
+    {
+        use crate::c::Nested;
+        std::mem::size_of::<Nested>()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use crate::forbidden::TestOnly;
+    fn make() -> crate::forbidden::TestOnly { crate::forbidden::TestOnly { v: 1 } }
+    #[test]
+    fn t() { assert_eq!(make().v, 1); }
+}
+";
+        let summary = parse_local_ast_summary(src).unwrap();
+        let roots: Vec<String> = summary
+            .use_edges
+            .iter()
+            .filter_map(|e| e.segments.get(1).cloned())
+            .collect();
+        assert!(
+            !roots.iter().any(|r| r == "forbidden"),
+            "cfg(test) edge leaked: {roots:?}"
+        );
+        for expected in ["a", "b", "c"] {
+            assert!(
+                roots.iter().any(|r| r == expected),
+                "missing prod edge `{expected}` in {roots:?}"
+            );
+        }
     }
 }

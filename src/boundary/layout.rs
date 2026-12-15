@@ -203,6 +203,12 @@ pub(super) fn resolve_same_crate_mod(
     None
 }
 
+pub(super) fn is_ancestor_mod(target_mod: &str, current_mod: &str) -> bool {
+    current_mod
+        .strip_prefix(target_mod)
+        .is_some_and(|rest| rest.starts_with("::"))
+}
+
 pub(super) fn resolve_zone<'a>(
     policy: &'a BoundariesPolicy,
     pkg_name: &str,

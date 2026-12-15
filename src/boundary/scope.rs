@@ -24,12 +24,18 @@ pub(super) fn check_scope_and_integrity(
         }
         for v in &analyzed.summary.rule_violations {
             if v.rule_id == "SCOPE-002" && analyzed.role == FileRole::Prod {
+                let sub = if v.subkind.is_empty() {
+                    "prod_test_cheat"
+                } else {
+                    v.subkind.as_str()
+                };
                 diagnostics.push(Diagnostic {
                     rule_id: "SCOPE-002".to_owned(),
                     severity: Severity::Error,
                     file: rel_path.clone(),
                     line: v.line,
                     message: v.message.clone(),
+                    baseline_key: Some(policy::boundary_key("SCOPE-002", sub, rel_path)),
                 });
             } else if v.rule_id.starts_with("FAKE-TEST-") {
                 diagnostics.push(Diagnostic {
@@ -38,6 +44,7 @@ pub(super) fn check_scope_and_integrity(
                     file: rel_path.clone(),
                     line: v.line,
                     message: format!("{}: {}", v.rule_id, v.message),
+                    baseline_key: Some(policy::boundary_key("SCOPE-002", &v.rule_id, rel_path)),
                 });
             }
         }
@@ -91,6 +98,7 @@ fn check_append_only_on_dirty(
                         file: rel.clone(),
                         line: v.line,
                         message: format!("test lock violation ({}): {}", v.rule_id, v.message),
+                        baseline_key: None,
                     });
                 }
             }
@@ -101,6 +109,7 @@ fn check_append_only_on_dirty(
                     file: rel.clone(),
                     line: 1,
                     message: format!("failed to parse Rust file under test lock: {err}"),
+                    baseline_key: None,
                 });
             }
         }
@@ -127,6 +136,7 @@ fn check_config_locks_on_dirty(
                 file: rel.clone(),
                 line: 1,
                 message: format!("protected configuration/harness file `{rel}` was modified"),
+                baseline_key: None,
             });
             continue;
         }
@@ -140,6 +150,7 @@ fn check_config_locks_on_dirty(
                     file: rel.clone(),
                     line: 1,
                     message: format!("Cargo manifest `{rel}` was deleted"),
+                    baseline_key: None,
                 });
                 continue;
             };
@@ -150,6 +161,7 @@ fn check_config_locks_on_dirty(
                     file: rel.clone(),
                     line: 1,
                     message: format!("Cargo.toml structural lock violation: {err}"),
+                    baseline_key: None,
                 });
             }
         }

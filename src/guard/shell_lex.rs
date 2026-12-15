@@ -184,15 +184,10 @@ fn tokenize_words(segment: &str) -> Vec<String> {
             } else if c == '\\' {
                 i += 1;
                 if let Some(&esc) = chars.get(i) {
-                    if matches!(
-                        esc,
-                        ' ' | '\t' | '\'' | '"' | '\\' | ';' | '|' | '&' | '$' | '`' | '<' | '>'
-                    ) {
+                    if esc != '\n' {
                         word.push(esc);
-                        i += 1;
-                    } else {
-                        word.push('/');
                     }
+                    i += 1;
                 }
             } else {
                 word.push(c);
@@ -211,6 +206,24 @@ fn match_operator(chars: &[char], idx: usize) -> Option<(String, usize)> {
 
     if c0 == '2' && c1 == Some('>') && c2 == Some('&') && chars.get(idx + 3) == Some(&'1') {
         return Some(("2>&1".to_owned(), 4));
+    }
+    if c0 == '2' && c1 == Some('>') && c2 == Some('>') {
+        return Some(("2>>".to_owned(), 3));
+    }
+    if c0 == '2' && c1 == Some('>') && c2 == Some('|') {
+        return Some(("2>|".to_owned(), 3));
+    }
+    if c0 == '2' && c1 == Some('>') {
+        return Some(("2>".to_owned(), 2));
+    }
+    if c0 == '&' && c1 == Some('>') && c2 == Some('>') {
+        return Some(("&>>".to_owned(), 3));
+    }
+    if c0 == '&' && c1 == Some('>') && c2 == Some('|') {
+        return Some(("&>|".to_owned(), 3));
+    }
+    if c0 == '&' && c1 == Some('>') {
+        return Some(("&>".to_owned(), 2));
     }
     if c0 == '1' && c1 == Some('>') && c2 == Some('>') {
         return Some(("1>>".to_owned(), 3));

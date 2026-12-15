@@ -5,7 +5,7 @@ use cargo_metadata::{DependencyKind, Metadata, Package, PackageId};
 use petgraph::algo::tarjan_scc;
 use petgraph::graph::{DiGraph, NodeIndex};
 
-use crate::policy::{Diagnostic, Severity};
+use crate::policy::{self, Diagnostic, Severity};
 use crate::workspace::WorkspacePaths;
 
 use super::layout::ModuleGraphEdge;
@@ -14,6 +14,25 @@ use super::layout::ModuleGraphEdge;
 pub enum ToolStrictness {
     Lenient,
     Strict,
+}
+
+struct SccDiagnostic {
+    diagnostic: Diagnostic,
+    member_files: BTreeSet<String>,
+}
+
+pub(super) fn find_scoped_graph_sccs(
+    edges: &[ModuleGraphEdge],
+    kind_label: &str,
+    scope_files: Option<&BTreeSet<String>>,
+) -> Vec<Diagnostic> {
+    find_graph_sccs(edges, kind_label)
+        .into_iter()
+        .filter(|item| {
+            scope_files.is_none_or(|scope| item.member_files.iter().any(|f| scope.contains(f)))
+        })
+        .map(|item| item.diagnostic)
+        .collect()
 }
 
 pub(super) fn check_crate_cycles(metadata: &Metadata) -> Vec<Diagnostic> {
@@ -65,9 +84,12 @@ pub(super) fn check_crate_cycles(metadata: &Metadata) -> Vec<Diagnostic> {
         }
     }
     find_graph_sccs(&edges, "crate")
+        .into_iter()
+        .map(|item| item.diagnostic)
+        .collect()
 }
 
-pub(super) fn find_graph_sccs(edges: &[ModuleGraphEdge], kind_label: &str) -> Vec<Diagnostic> {
+fn find_graph_sccs(edges: &[ModuleGraphEdge], kind_label: &str) -> Vec<SccDiagnostic> {
     let mut graph = DiGraph::<String, (usize, String, usize)>::new();
     let mut indices: BTreeMap<String, NodeIndex> = BTreeMap::new();
 
@@ -100,6 +122,7 @@ pub(super) fn find_graph_sccs(edges: &[ModuleGraphEdge], kind_label: &str) -> Ve
             .filter_map(|&idx| graph.node_weight(idx).cloned())
             .collect();
 
+        let mut member_files = BTreeSet::new();
         let mut min_edge: Option<(usize, String, String, String, usize)> = None;
         for &node in &scc {
             for edge_ref in graph.edges(node) {
@@ -107,6 +130,7 @@ pub(super) fn find_graph_sccs(edges: &[ModuleGraphEdge], kind_label: &str) -> Ve
                 let target = edge_ref.target();
                 if scc_set.contains(&target) {
                     let (weight, file, line) = edge_ref.weight();
+                    member_files.insert(file.clone());
                     let from_name = graph.node_weight(node).cloned().unwrap_or_default();
                     let to_name = graph.node_weight(target).cloned().unwrap_or_default();
                     let candidate = (*weight, from_name, to_name, file.clone(), *line);
@@ -118,15 +142,20 @@ pub(super) fn find_graph_sccs(edges: &[ModuleGraphEdge], kind_label: &str) -> Ve
         }
 
         if let Some((_, from_mod, to_mod, file, line)) = min_edge {
-            diagnostics.push(Diagnostic {
-                rule_id: "ARCH-002".to_owned(),
-                severity: Severity::Error,
-                file,
-                line,
-                message: format!(
-                    "{kind_label} dependency cycle [{}] — cut feedback edge `{from_mod} -> {to_mod}`",
-                    members.join(" -> ")
-                ),
+            let cycle_key = policy::boundary_cycle_key(&members);
+            diagnostics.push(SccDiagnostic {
+                diagnostic: Diagnostic {
+                    rule_id: "ARCH-002".to_owned(),
+                    severity: Severity::Error,
+                    file,
+                    line,
+                    message: format!(
+                        "{kind_label} dependency cycle [{}] — cut feedback edge `{from_mod} -> {to_mod}`",
+                        members.join(" -> ")
+                    ),
+                    baseline_key: Some(cycle_key),
+                },
+                member_files,
             });
         }
     }
@@ -154,6 +183,7 @@ pub(super) fn run_cargo_modules_acyclic(
                 file: "Cargo.toml".to_owned(),
                 line: 1,
                 message: "--strict-tools enabled but `cargo-modules` is not installed".to_owned(),
+                baseline_key: None,
             }];
         }
         return Vec::new();
@@ -186,16 +216,19 @@ pub(super) fn run_cargo_modules_acyclic(
         };
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
+            let file = format!("{}/src/lib.rs", pkg.name);
+            let key = policy::boundary_key("ARCH-002", "cargo_modules_cycle", &file);
             diagnostics.push(Diagnostic {
                 rule_id: "ARCH-002".to_owned(),
                 severity: Severity::Error,
-                file: format!("{}/src/lib.rs", pkg.name),
+                file,
                 line: 1,
                 message: format!(
                     "cargo-modules detected cycle in `{}`: {}",
                     pkg.name,
                     stderr.trim()
                 ),
+                baseline_key: Some(key),
             });
         }
     }

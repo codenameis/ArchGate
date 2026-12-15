@@ -113,8 +113,15 @@ fn check_git_cfg_override(kv: &str) -> Result<(), ShellViolation> {
 }
 
 pub(super) fn scan_cargo(args: &[String]) -> Result<(), ShellViolation> {
-    let mut i = 0;
-    while let Some(arg) = args.get(i) {
+    let (cargo_side, passthrough) = match args.iter().position(|a| a == "--") {
+        Some(sep) => (
+            args.get(..sep).unwrap_or(&[]),
+            args.get(sep + 1..).unwrap_or(&[]),
+        ),
+        None => (args, &[][..]),
+    };
+
+    for arg in cargo_side {
         if arg == "--config" || arg.starts_with("--config=") {
             return Err(block(
                 "SCOPE-003",
@@ -124,43 +131,20 @@ pub(super) fn scan_cargo(args: &[String]) -> Result<(), ShellViolation> {
                 "use project Cargo.toml / .cargo/config.toml directly",
             ));
         }
-        if arg.starts_with('+')
-            || matches!(
-                arg.as_str(),
-                "-q" | "--quiet"
-                    | "-v"
-                    | "--verbose"
-                    | "-vv"
-                    | "--locked"
-                    | "--offline"
-                    | "--frozen"
-            )
-        {
-            i += 1;
-            continue;
-        }
-        if matches!(
-            arg.as_str(),
-            "--manifest-path" | "--target-dir" | "--color" | "-j" | "--jobs"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        break;
     }
 
-    let Some(sub_raw) = args.get(i).map(String::as_str) else {
+    let Some((sub_raw, sub_idx)) = find_cargo_subcommand(cargo_side) else {
         return Ok(());
     };
-    let sub = if sub_raw == "t" { "test" } else { sub_raw };
-    let rest = args.get(i + 1..).unwrap_or(&[]);
+    let sub = match sub_raw {
+        "t" => "test",
+        "b" => "bench",
+        other => other,
+    };
+    let sub_cargo_args = cargo_side.get(sub_idx + 1..).unwrap_or(&[]);
 
-    if matches!(sub, "test" | "nextest") {
-        for arg in rest {
+    if matches!(sub, "test" | "bench" | "nextest") {
+        for arg in sub_cargo_args.iter().chain(passthrough.iter()) {
             if arg == "--skip"
                 || arg.starts_with("--skip=")
                 || arg == "--exclude"
@@ -177,23 +161,59 @@ pub(super) fn scan_cargo(args: &[String]) -> Result<(), ShellViolation> {
         }
     }
 
-    if matches!(sub, "rustc" | "clippy")
-        && let Some(sep) = rest.iter().position(|a| a == "--")
-        && rest
-            .get(sep + 1..)
-            .unwrap_or(&[])
-            .iter()
-            .any(|a| a == "-A" || a.starts_with("-A"))
-    {
-        return Err(block(
-            "SCOPE-003",
-            format!("cargo {sub}"),
-            "suppressing warnings via `-A` flag is forbidden",
-            format!("cargo {sub} -- -A"),
-            "resolve compiler diagnostics structurally",
-        ));
+    if matches!(sub, "rustc" | "clippy") {
+        for arg in passthrough {
+            if arg == "-A"
+                || arg.starts_with("-A")
+                || arg == "--allow"
+                || arg.starts_with("--allow=")
+                || arg == "--cap-lints"
+                || arg.starts_with("--cap-lints=")
+            {
+                return Err(block(
+                    "SCOPE-003",
+                    format!("cargo {sub}"),
+                    "suppressing compiler/clippy lints via CLI flags is forbidden",
+                    arg.clone(),
+                    "resolve compiler diagnostics structurally",
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+fn find_cargo_subcommand(cargo_side: &[String]) -> Option<(&str, usize)> {
+    let mut i = 0;
+    while let Some(arg) = cargo_side.get(i) {
+        if arg.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg.as_str(),
+            "--manifest-path"
+                | "--target-dir"
+                | "--color"
+                | "-j"
+                | "--jobs"
+                | "-C"
+                | "--message-format"
+                | "--target"
+                | "-p"
+                | "--package"
+                | "-Z"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((arg.as_str(), i));
+    }
+    None
 }
 
 pub(super) fn scan_archgate(args: &[String]) -> Result<(), ShellViolation> {
@@ -226,7 +246,10 @@ pub(super) fn scan_archgate(args: &[String]) -> Result<(), ShellViolation> {
 }
 
 pub(super) fn check_script_targets(script: &str, cmd_base: &str) -> Result<(), ShellViolation> {
-    let normalized = script.replace(['\'', '"', '(', ')', ',', ';'], " ");
+    let normalized = script.replace(
+        ['\'', '"', '`', '(', ')', '[', ']', '{', '}', ',', ';', '='],
+        " ",
+    );
     for token in normalized.split_whitespace() {
         if let Some(norm) = is_protected_or_cargo_target(token) {
             return Err(block(

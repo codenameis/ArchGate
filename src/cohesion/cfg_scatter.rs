@@ -112,6 +112,8 @@ fn collect_features_in_list(list: &MetaList, features: &mut BTreeSet<String>) {
                 tokens: inner.parse()?,
             };
             collect_features_in_list(&inner_list, features);
+        } else if nested.input.peek(syn::Token![=]) {
+            drop(nested.value()?.parse::<Expr>()?);
         }
         Ok(())
     });

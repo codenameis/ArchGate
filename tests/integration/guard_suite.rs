@@ -282,7 +282,7 @@ fn stop_gate_exempts_docs_only_and_enforces_verified_receipt_on_code_and_templat
             head_oid: paths.read_head_oid().unwrap(),
             tree_sha256: tree_sha,
             policy_mode: archgate::policy::PolicyMode::ZeroConfig,
-            passed_checks: vec!["boundary".to_owned()],
+            passed_checks: vec!["verify".to_owned()],
         },
     )
     .unwrap();
@@ -351,4 +351,474 @@ fn stop_circuit_breaker_rejects_premature_escape_and_approves_3_of_3_with_bounda
     let escalated = evaluate_stop_gate(&paths, &stop_input(&globs, &[], Vec::new())).unwrap();
     assert_eq!(escalated.exit_code, 0);
     assert_eq!(escalated.stderr, "[ESCALATED:UNVERIFIED_STATE]\n");
+}
+
+#[test]
+fn v6_pre_edit_grandfathers_baselined_banned_file_and_blocks_touch_bypass() {
+    let tmp = make_temp_crate(
+        "grandfather_guard",
+        &[
+            ("src/lib.rs", "pub mod utils;\n"),
+            ("src/utils.rs", "pub fn ok() -> i32 { 1 }\n"),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = agent_guard_opts();
+
+    let baseline_json = serde_json::json!({
+        "version": 2,
+        "boundary": {
+            "ARCH-001:banned_filename::src/utils.rs": 1
+        },
+        "audit": { "fingerprints": [] }
+    });
+    write_file(
+        tmp.path(),
+        ".archgate/baseline.json",
+        &baseline_json.to_string(),
+    );
+
+    let allow_existing = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/utils.rs","content":"pub fn ok() -> i32 { 2 }\n"}"#,
+        &opts,
+    );
+    assert_eq!(allow_existing.exit_code, 0, "{}", allow_existing.stderr);
+
+    let block_new_banned = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/helpers.rs","content":"pub fn h() {}\n"}"#,
+        &opts,
+    );
+    assert_eq!(block_new_banned.exit_code, 2);
+    assert!(block_new_banned.stderr.contains("[BLOCK:ARCH-001]"));
+
+    write_file(tmp.path(), "src/misc.rs", "");
+    let block_touch_bypass = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/misc.rs","content":"pub fn m() {}\n"}"#,
+        &opts,
+    );
+    assert_eq!(block_touch_bypass.exit_code, 2);
+    assert!(block_touch_bypass.stderr.contains("[BLOCK:ARCH-001]"));
+
+    std::fs::remove_file(tmp.path().join("src/utils.rs")).unwrap();
+    let block_recreate = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/utils.rs","content":"pub fn ok() -> i32 { 3 }\n"}"#,
+        &opts,
+    );
+    assert_eq!(block_recreate.exit_code, 2);
+    assert!(block_recreate.stderr.contains("[BLOCK:ARCH-001]"));
+}
+
+#[test]
+fn v6_security_boundary_blocks_audit_log_tampering_and_new_subcrate_cargo_toml() {
+    let repo = make_temp_crate(
+        "sec_boundaries",
+        &[
+            ("src/lib.rs", "pub fn ok() -> i32 { 1 }\n"),
+            (".gitignore", "target/\n.archgate/\n.agents/.state/\n"),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = agent_guard_opts();
+    record_post_audit(&paths, Path::new("src/lib.rs")).unwrap();
+
+    let edit_log = run_pre_edit(
+        &paths,
+        r#"{"file_path":".agents/.state/audit_log.jsonl","content":""}"#,
+        &opts,
+    );
+    assert_eq!(edit_log.exit_code, 2);
+    assert!(edit_log.stderr.contains("[BLOCK:SCOPE-003]"));
+
+    for cmd in [
+        "rm .agents/.state/audit_log.jsonl",
+        "truncate -s 0 .agents/.state/audit_log.jsonl",
+    ] {
+        let rm_log = run_pre_cmd(cmd, &opts);
+        assert_eq!(rm_log.exit_code, 2, "expected block for {cmd}");
+        assert!(rm_log.stderr.contains("[BLOCK:SCOPE-003]"));
+    }
+
+    let evil_cargo = run_pre_edit(
+        &paths,
+        r#"{"file_path":"crates/evil/Cargo.toml","content":"[package]\nname=\"evil\"\nversion=\"0.1.0\"\nedition=\"2024\"\n"}"#,
+        &opts,
+    );
+    assert_eq!(evil_cargo.exit_code, 2);
+    assert!(evil_cargo.stderr.contains("[BLOCK:SCOPE-003]"));
+}
+
+#[test]
+fn w1_receipt_requires_verify_head_policy_and_resets_stop_count_on_head_change() {
+    let repo = make_temp_crate(
+        "w1_receipt_strict",
+        &[("src/lib.rs", "pub fn x() -> i32 { 1 }\n")],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "c1"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let globs = vec!["templates/**".to_owned()];
+    let head1 = paths.read_head_oid().unwrap();
+    let tree1 = paths.compute_tree_sha256(&globs).unwrap();
+
+    for (bad_head, bad_mode, bad_checks) in [
+        (
+            head1.as_str(),
+            archgate::policy::PolicyMode::ZeroConfig,
+            vec!["boundary".to_owned()],
+        ),
+        (
+            head1.as_str(),
+            archgate::policy::PolicyMode::ZeroConfig,
+            vec![],
+        ),
+        (
+            "0000000000000000000000000000000000000000",
+            archgate::policy::PolicyMode::ZeroConfig,
+            vec!["verify".to_owned()],
+        ),
+        (
+            head1.as_str(),
+            archgate::policy::PolicyMode::Explicit,
+            vec!["verify".to_owned()],
+        ),
+    ] {
+        workspace::write_json_atomic(
+            &paths.verified_receipt,
+            &VerifiedReceipt {
+                head_oid: bad_head.to_owned(),
+                tree_sha256: tree1.clone(),
+                policy_mode: bad_mode,
+                passed_checks: bad_checks,
+            },
+        )
+        .unwrap();
+        let res =
+            evaluate_stop_gate(&paths, &stop_input(&globs, &["src/lib.rs"], Vec::new())).unwrap();
+        assert_eq!(res.exit_code, 2);
+        assert!(
+            res.stderr.contains("[BLOCK:UNVERIFIED_STATE]"),
+            "{}",
+            res.stderr
+        );
+    }
+
+    write_file(repo.path(), "src/lib.rs", "pub fn x() -> i32 { 2 }\n");
+    run_git(repo.path(), &["add", "src/lib.rs"]);
+    run_git(repo.path(), &["commit", "-m", "c2"]);
+    let next_fail =
+        evaluate_stop_gate(&paths, &stop_input(&globs, &["src/lib.rs"], Vec::new())).unwrap();
+    assert_eq!(next_fail.exit_code, 2);
+    assert!(
+        next_fail.stderr.contains("retry 1/3"),
+        "{}",
+        next_fail.stderr
+    );
+}
+
+#[test]
+fn w1_audit_log_v1_cmd_event_foreign_prefix_and_tamper_after_v1() {
+    use archgate::guard::{AUDIT_LOG_SCHEMA_VERSION, AuditEventKind, AuditLogRecord};
+
+    let tmp = make_temp_crate("w1_audit_schema", &[("src/lib.rs", "pub fn ok() {}\n")]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let globs = vec!["templates/**".to_owned()];
+
+    let cmd_rec = AuditLogRecord {
+        schema: AUDIT_LOG_SCHEMA_VERSION,
+        head_oid: "nogit".to_owned(),
+        kind: AuditEventKind::Cmd,
+        path: None,
+    };
+    let foreign = r#"{"ts":"2026-12-13","tool":"run_command"}"#;
+    let cmd_line = serde_json::to_string(&cmd_rec).unwrap();
+    write_file(
+        tmp.path(),
+        ".agents/.state/audit_log.jsonl",
+        &format!("{foreign}\n{cmd_line}\n"),
+    );
+    let clean_cmd = evaluate_stop_gate(&paths, &stop_input(&globs, &[], Vec::new())).unwrap();
+    assert_eq!(clean_cmd.exit_code, 0, "{}", clean_cmd.stderr);
+
+    write_file(
+        tmp.path(),
+        ".agents/.state/audit_log.jsonl",
+        &format!("{foreign}\n{cmd_line}\n{foreign}\n"),
+    );
+    assert!(evaluate_stop_gate(&paths, &stop_input(&globs, &[], Vec::new())).is_err());
+
+    write_file(
+        tmp.path(),
+        ".agents/.state/audit_log.jsonl",
+        &format!("{cmd_line}\n{{broken"),
+    );
+    assert!(evaluate_stop_gate(&paths, &stop_input(&globs, &[], Vec::new())).is_err());
+}
+
+#[test]
+fn w1_scope_contract_head_oid_mismatch_blocked_in_guard_and_boundary() {
+    use archgate::boundary::ScopeEnforce;
+
+    let repo = make_temp_crate("w1_scope_oid", &[("src/lib.rs", "pub fn ok() {}\n")]);
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "c1"]);
+
+    write_file(
+        repo.path(),
+        ".agents/.state/scope_contract.json",
+        &serde_json::json!({
+            "head_oid": "stale_old_commit_oid",
+            "allowed_files": ["src/lib.rs"]
+        })
+        .to_string(),
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let guard_res = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/lib.rs","content":"pub fn ok() {}"}"#,
+        &agent_guard_opts(),
+    );
+    assert_eq!(guard_res.exit_code, 2);
+    assert!(guard_res.stderr.contains("[BLOCK:SCOPE-001]"));
+
+    let b_res = run_boundary(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Diff,
+            scope: ScopeEnforce::On,
+            git_mode: GitMode::On,
+            agent_env: AgentEnv::new(true),
+            ..BoundaryOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(b_res.exit_code, 1);
+    assert!(b_res.violations.iter().any(|v| v.rule_id == "SCOPE-001"));
+}
+
+#[test]
+fn v6_brownfield_boundary_baseline_write_guards() {
+    use archgate::boundary::{
+        BoundaryBaselineAction, BoundaryError, ConfigLockRequest, run_boundary_with_baseline,
+    };
+
+    let legacy_src = concat!(
+        "#",
+        "[allow(dead_code)]\nfn a() {}\n",
+        "#",
+        "[allow(dead_code)]\nfn b() {}\n",
+    );
+    let repo = make_temp_crate(
+        "ratchet_boundary_guards",
+        &[
+            ("src/lib.rs", "pub mod utils;\npub mod legacy;\n"),
+            ("src/utils.rs", "pub fn u() {}\n"),
+            ("src/legacy.rs", legacy_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+
+    let agent_err = run_boundary_with_baseline(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Full,
+            config_lock: ConfigLockRequest::Unlock,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..BoundaryOptions::default()
+        },
+        BoundaryBaselineAction::Write,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        agent_err,
+        BoundaryError::Workspace(archgate::workspace::WorkspaceError::AgentForbiddenFlag(_))
+    ));
+
+    let missing_unlock = run_boundary_with_baseline(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Full,
+            config_lock: ConfigLockRequest::DefaultLocked,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(false),
+            ..BoundaryOptions::default()
+        },
+        BoundaryBaselineAction::Write,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        missing_unlock,
+        BoundaryError::UnlockConfigRequired
+    ));
+}
+
+#[test]
+fn v6_brownfield_boundary_baseline_allow_subkind_ratchet() {
+    use archgate::boundary::{
+        BoundaryBaselineAction, ConfigLockRequest, run_boundary_with_baseline,
+    };
+
+    let legacy_src = concat!(
+        "#",
+        "[allow(dead_code)]\nfn a() {}\n",
+        "#",
+        "[allow(dead_code)]\nfn b() {}\n",
+    );
+    let repo = make_temp_crate(
+        "ratchet_boundary",
+        &[
+            ("src/lib.rs", "pub mod utils;\npub mod legacy;\n"),
+            ("src/utils.rs", "pub fn u() {}\n"),
+            ("src/legacy.rs", legacy_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let full_opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        git_mode: GitMode::Off,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+
+    let write_res = run_boundary_with_baseline(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Full,
+            config_lock: ConfigLockRequest::Unlock,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(false),
+            ..BoundaryOptions::default()
+        },
+        BoundaryBaselineAction::Write,
+    )
+    .unwrap();
+    assert_eq!(write_res.exit_code, 0);
+
+    let apply_ok = run_boundary(&paths, &full_opts).unwrap();
+    assert_eq!(apply_ok.exit_code, 0);
+    assert_eq!(apply_ok.output, "OK\n");
+
+    let ignore_fail =
+        run_boundary_with_baseline(&paths, &full_opts, BoundaryBaselineAction::Ignore).unwrap();
+    assert_eq!(ignore_fail.exit_code, 1);
+
+    let swapped_src = concat!(
+        "#",
+        "[allow(dead_code)]\nfn a() {}\n",
+        "#",
+        "[allow(unused_variables)]\nfn b() {}\n",
+    );
+    write_file(repo.path(), "src/legacy.rs", swapped_src);
+    assert_eq!(run_boundary(&paths, &full_opts).unwrap().exit_code, 1);
+
+    let count_up_src = concat!(
+        "#",
+        "[allow(dead_code)]\nfn a() {}\n",
+        "#",
+        "[allow(dead_code)]\nfn b() {}\n",
+        "#",
+        "[allow(dead_code)]\nfn c() {}\n",
+    );
+    write_file(repo.path(), "src/legacy.rs", count_up_src);
+    assert_eq!(run_boundary(&paths, &full_opts).unwrap().exit_code, 1);
+}
+
+#[test]
+fn v6_brownfield_boundary_baseline_never_exempts_scope002_or_scope003() {
+    use archgate::boundary::{
+        BoundaryBaselineAction, ConfigLockRequest, run_boundary_with_baseline,
+    };
+
+    let repo = make_temp_crate(
+        "ratchet_non_exempt",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod utils;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn keep() { assert_eq!(1 + std::hint::black_box(1), 2); }\n}\n",
+            ),
+            ("src/utils.rs", "pub fn u() {}\n"),
+            ("clippy.toml", "too-many-lines-threshold = 80\n"),
+            (".gitignore", "target/\n.archgate/\n.agents/.state/\n"),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "base"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let write_res = run_boundary_with_baseline(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Full,
+            config_lock: ConfigLockRequest::Unlock,
+            git_mode: GitMode::On,
+            agent_env: AgentEnv::new(false),
+            ..BoundaryOptions::default()
+        },
+        BoundaryBaselineAction::Write,
+    )
+    .unwrap();
+    assert_eq!(write_res.exit_code, 0);
+
+    let full_git = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        git_mode: GitMode::On,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+
+    write_file(repo.path(), "clippy.toml", "too-many-lines-threshold = 1\n");
+    let scope003_fail = run_boundary(&paths, &full_git).unwrap();
+    assert_eq!(scope003_fail.exit_code, 1);
+    assert!(
+        scope003_fail
+            .violations
+            .iter()
+            .any(|d| d.rule_id == "SCOPE-003")
+    );
+    write_file(
+        repo.path(),
+        "clippy.toml",
+        "too-many-lines-threshold = 80\n",
+    );
+
+    write_file(repo.path(), "src/lib.rs", "pub mod utils;\n");
+    let scope002_fail = run_boundary(&paths, &full_git).unwrap();
+    assert_eq!(scope002_fail.exit_code, 1);
+    assert!(
+        scope002_fail
+            .violations
+            .iter()
+            .any(|d| d.rule_id == "SCOPE-002")
+    );
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "pub mod utils;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn keep() { assert_eq!(1 + std::hint::black_box(1), 2); }\n}\n",
+    );
+
+    write_file(
+        repo.path(),
+        "crates/evil/Cargo.toml",
+        "[package]\nname=\"evil\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    let subcrate_fail = run_boundary(&paths, &full_git).unwrap();
+    assert_eq!(subcrate_fail.exit_code, 1);
+    assert!(
+        subcrate_fail
+            .violations
+            .iter()
+            .any(|d| d.rule_id == "SCOPE-003")
+    );
 }

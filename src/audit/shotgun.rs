@@ -7,7 +7,7 @@ use crate::git_history::{
     GitHistoryError, GitHistoryOptions, GitHistoryReport, collect_fn_hotspots,
 };
 use crate::graph::{AnalyzedFile, WorkspaceGraph};
-use crate::policy::FileRole;
+use crate::policy::{self, FileRole};
 use crate::workspace::{WorkspacePaths, strip_windows_verbatim_prefix};
 
 const MIN_COCHANGE_PAIR: usize = 3;
@@ -39,11 +39,9 @@ pub(super) fn analyze_shotgun(
     graph: &WorkspaceGraph,
     history: &GitHistoryReport,
     coh003_pairs: &BTreeSet<(String, String)>,
-    top: usize,
-    hist_opts: &GitHistoryOptions,
-) -> Result<Vec<ShotgunFinding>, GitHistoryError> {
-    if top == 0 || history.file_churn.is_empty() {
-        return Ok(Vec::new());
+) -> Vec<ShotgunFinding> {
+    if history.file_churn.is_empty() {
+        return Vec::new();
     }
 
     let static_edges = build_static_file_edges(&paths.root, graph);
@@ -53,7 +51,7 @@ pub(super) fn analyze_shotgun(
     for pair in &history.co_changes {
         let a_prod = is_prod_file(graph, &pair.file_a);
         let b_prod = is_prod_file(graph, &pair.file_b);
-        if !a_prod || !b_prod || is_same_component_pair(&pair.file_a, &pair.file_b) {
+        if !a_prod || !b_prod || policy::is_same_component_pair(&pair.file_a, &pair.file_b) {
             continue;
         }
         non_sibling_neighbors
@@ -113,13 +111,10 @@ pub(super) fn analyze_shotgun(
             .then_with(|| a.rule_id.cmp(&b.rule_id))
             .then_with(|| a.files.cmp(&b.files))
     });
-    findings.truncate(top);
-
-    attach_hot_fns(paths, &mut findings, hist_opts)?;
-    Ok(findings)
+    findings
 }
 
-fn attach_hot_fns(
+pub(super) fn attach_hot_fns(
     paths: &WorkspacePaths,
     findings: &mut [ShotgunFinding],
     hist_opts: &GitHistoryOptions,
@@ -174,7 +169,7 @@ fn build_static_file_edges(root: &Path, graph: &WorkspaceGraph) -> BTreeSet<(Str
                 for target_rel in graph.files.keys() {
                     if target_rel != rel_path
                         && pkg_prefix_for_file(target_rel, &pkg_roots) == src_prefix
-                        && path_component_key(target_rel).1 == *comp
+                        && top_component_name(target_rel) == *comp
                     {
                         edges.insert(ordered_pair(rel_path, target_rel));
                     }
@@ -245,22 +240,16 @@ fn pkg_prefix_for_file<'a>(rel_path: &str, prefixes: &'a [String]) -> &'a str {
         .map_or("", String::as_str)
 }
 
-pub(super) fn is_same_component_pair(a: &str, b: &str) -> bool {
-    let (pa, ca) = path_component_key(a);
-    let (pb, cb) = path_component_key(b);
-    pa == pb && !ca.is_empty() && ca != "lib" && ca != "main" && ca == cb
-}
-
-fn path_component_key(rel_path: &str) -> (&str, &str) {
-    let Some((prefix, after_src)) = rel_path.split_once("/src/") else {
-        if let Some(after_root_src) = rel_path.strip_prefix("src/") {
-            let first = after_root_src.split('/').next().unwrap_or("");
-            return ("", first.strip_suffix(".rs").unwrap_or(first));
-        }
-        return ("", "");
+fn top_component_name(rel_path: &str) -> &str {
+    let after_src = if let Some((_, tail)) = rel_path.split_once("/src/") {
+        tail
+    } else if let Some(tail) = rel_path.strip_prefix("src/") {
+        tail
+    } else {
+        return "";
     };
     let first = after_src.split('/').next().unwrap_or("");
-    (prefix, first.strip_suffix(".rs").unwrap_or(first))
+    first.strip_suffix(".rs").unwrap_or(first)
 }
 
 fn is_prod_file(graph: &WorkspaceGraph, rel: &str) -> bool {

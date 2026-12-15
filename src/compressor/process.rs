@@ -10,6 +10,8 @@ use crate::policy::{self, BoundariesPolicy, PolicyError};
 use crate::vcs::{self, GitMode, VcsError};
 use crate::workspace::{self, WorkspaceError, WorkspacePaths};
 
+use super::mutants::{MutantOutcome, parse_mutants_outcomes_json};
+
 use super::scope::{
     CargoScope, NetworkMode, ScopeInput, ScopeKind, StrictVerifyMode, ToolStrictness,
     WorkspaceScopeMode, resolve_cargo_scope, summarize_packages,
@@ -39,6 +41,8 @@ pub enum CompressorError {
     Toml(#[from] toml::de::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("cargo mutants did not produce outcomes.json at {path}: {stderr}")]
+    MutantsOutputMissing { path: PathBuf, stderr: String },
     #[error("command `{cmd}` failed to start: {source}")]
     Spawn {
         cmd: String,
@@ -242,4 +246,54 @@ pub(super) fn ensure_trailing_newline(mut text: String) -> String {
         text.push('\n');
     }
     text
+}
+
+pub(super) fn escape_regex_literal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub(super) fn read_mutants_outcomes(
+    out_dir: &Path,
+    out: &Output,
+) -> Result<Vec<MutantOutcome>, CompressorError> {
+    let nested = out_dir.join("mutants.out").join("outcomes.json");
+    let direct = out_dir.join("outcomes.json");
+    let target = if nested.is_file() { nested } else { direct };
+    let raw = match std::fs::read_to_string(&target) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                let comb = combined_output(out);
+                if comb.trim().is_empty() {
+                    format!("exit status: {}", out.status)
+                } else {
+                    comb.trim().to_owned()
+                }
+            } else {
+                stderr
+            };
+            return Err(CompressorError::MutantsOutputMissing {
+                path: target,
+                stderr: detail,
+            });
+        }
+        Err(source) => {
+            return Err(CompressorError::Io {
+                path: target,
+                source,
+            });
+        }
+    };
+    Ok(parse_mutants_outcomes_json(&raw)?)
 }

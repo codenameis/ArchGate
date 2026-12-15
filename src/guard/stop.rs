@@ -2,12 +2,14 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
-use crate::policy::{StopState, VerifiedReceipt};
+use crate::policy::{PolicyMode, StopState, VerifiedReceipt};
 use crate::workspace::{self, WorkspaceError, WorkspacePaths};
+
+pub const AUDIT_LOG_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum StopGateError {
@@ -23,6 +25,24 @@ pub enum StopGateError {
         #[source]
         source: globset::Error,
     },
+    #[error("audit_log.jsonl tampered at line {line}: {detail}")]
+    AuditLogTampered { line: usize, detail: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditEventKind {
+    Edit,
+    Cmd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditLogRecord {
+    pub schema: u32,
+    pub head_oid: String,
+    pub kind: AuditEventKind,
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,16 +81,11 @@ struct EscalationFile {
     failed_rule: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct AuditLine {
-    head_oid: String,
-    path: String,
-}
-
 pub(super) fn check_stop_escalation(
     paths: &WorkspacePaths,
 ) -> Result<Option<String>, StopGateError> {
-    let stop_state = read_stop_state(&paths.stop_state)?;
+    let current_head = paths.read_head_oid()?;
+    let stop_state = read_stop_state_for_head(&paths.stop_state, &current_head)?;
     check_escalation_escape(&paths.escalation, &stop_state)
 }
 
@@ -78,8 +93,8 @@ pub(super) fn evaluate_stop_gate(
     paths: &WorkspacePaths,
     input: &StopCheckInput,
 ) -> Result<StopDecision, StopGateError> {
-    let mut stop_state = read_stop_state(&paths.stop_state)?;
     let current_head = paths.read_head_oid()?;
+    let mut stop_state = read_stop_state_for_head(&paths.stop_state, &current_head)?;
 
     if let Some(esc_rule) = check_escalation_escape(&paths.escalation, &stop_state)? {
         return Ok(StopDecision::Escalated(esc_rule));
@@ -90,9 +105,15 @@ pub(super) fn evaluate_stop_gate(
 
     let mut failures = input.pending_failures.clone();
     let mut current_tree = String::new();
-    if has_receipt_tracked_change(&changed, &input.receipt_extra_globs)? {
+    if workspace::has_receipt_tracked_change(&changed, &input.receipt_extra_globs)? {
         current_tree = paths.compute_tree_sha256(&input.receipt_extra_globs)?;
-        if let Some(receipt_fail) = verify_receipt(&paths.verified_receipt, &current_tree)? {
+        let expected_mode = expected_policy_mode(paths);
+        if let Some(receipt_fail) = verify_receipt(
+            &paths.verified_receipt,
+            &current_head,
+            &current_tree,
+            expected_mode,
+        )? {
             failures.push(receipt_fail);
         }
     }
@@ -149,12 +170,25 @@ pub(super) fn evaluate_stop_gate(
     })
 }
 
-pub(super) fn read_stop_state(path: &Path) -> Result<StopState, StopGateError> {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => Ok(serde_json::from_str(&raw)?),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(StopState::default()),
-        Err(source) => Err(StopGateError::Io(source)),
+pub(super) fn read_stop_state_for_head(
+    path: &Path,
+    current_head: &str,
+) -> Result<StopState, StopGateError> {
+    let state = match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<StopState>(&raw)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => StopState::default(),
+        Err(source) => return Err(StopGateError::Io(source)),
+    };
+    if !state.last_head_oid.is_empty() && state.last_head_oid != current_head {
+        return Ok(StopState {
+            consecutive_failures: 0,
+            last_head_oid: current_head.to_owned(),
+            last_tree_sha256: String::new(),
+            last_failed_rule: String::new(),
+            escalated: false,
+        });
     }
+    Ok(state)
 }
 
 pub(super) fn read_audit_paths_for_head(
@@ -167,21 +201,38 @@ pub(super) fn read_audit_paths_for_head(
         Err(source) => return Err(StopGateError::Io(source)),
     };
 
-    let complete = match raw.rfind('\n') {
-        Some(idx) => raw.get(..=idx).unwrap_or(""),
-        None => return Ok(BTreeSet::new()),
-    };
-
     let mut paths = BTreeSet::new();
-    for line in complete.lines() {
+    let mut seen_current_head_v1 = false;
+    for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(rec) = serde_json::from_str::<AuditLine>(trimmed)
-            && rec.head_oid == head_oid
-        {
-            paths.insert(rec.path);
+        let val: Value = serde_json::from_str(trimmed)?;
+        let is_v1 =
+            val.get("schema").and_then(Value::as_u64) == Some(u64::from(AUDIT_LOG_SCHEMA_VERSION));
+        if is_v1 {
+            let rec: AuditLogRecord = serde_json::from_value(val)?;
+            if rec.head_oid == head_oid {
+                seen_current_head_v1 = true;
+                match (rec.kind, rec.path) {
+                    (AuditEventKind::Edit, Some(p)) if !p.trim().is_empty() => {
+                        paths.insert(p);
+                    }
+                    (AuditEventKind::Edit, _) => {
+                        return Err(StopGateError::AuditLogTampered {
+                            line: idx + 1,
+                            detail: "edit record missing non-empty path".to_owned(),
+                        });
+                    }
+                    (AuditEventKind::Cmd, _) => {}
+                }
+            }
+        } else if seen_current_head_v1 {
+            return Err(StopGateError::AuditLogTampered {
+                line: idx + 1,
+                detail: "non-standard audit log record after current HEAD v1 record".to_owned(),
+            });
         }
     }
     Ok(paths)
@@ -209,83 +260,82 @@ fn check_escalation_escape(
     Ok(None)
 }
 
-fn has_receipt_tracked_change(
-    changed: &BTreeSet<String>,
-    extra_globs: &[String],
-) -> Result<bool, StopGateError> {
-    let matcher = build_globset(extra_globs)?;
-    for rel in changed {
-        let is_rs = Path::new(rel)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"));
-        let file_name = rel.rsplit('/').next().unwrap_or(rel);
-        if is_rs
-            || file_name.eq_ignore_ascii_case("Cargo.toml")
-            || rel.eq_ignore_ascii_case("Cargo.lock")
-            || matcher.is_match(rel)
-        {
-            return Ok(true);
-        }
+fn expected_policy_mode(paths: &WorkspacePaths) -> PolicyMode {
+    if paths.explicit_config.as_ref().is_some_and(|p| p.is_file())
+        || paths.boundaries_toml.is_file()
+    {
+        PolicyMode::Explicit
+    } else {
+        PolicyMode::ZeroConfig
     }
-    Ok(false)
 }
 
 fn verify_receipt(
     receipt_path: &Path,
+    current_head: &str,
     current_tree: &str,
+    expected_mode: PolicyMode,
 ) -> Result<Option<StopFailure>, StopGateError> {
     let raw = match std::fs::read_to_string(receipt_path) {
         Ok(text) => text,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Ok(Some(StopFailure {
-                rule_id: "UNVERIFIED_STATE".to_owned(),
-                target: ".archgate/verified_receipt.json".to_owned(),
-                cause: "missing verified receipt for tracked code/manifest/template changes"
-                    .to_owned(),
-                detail: format!("current tree_sha256={current_tree}"),
-                fix: "run `archgate verify` to generate a matching verified_receipt.json"
-                    .to_owned(),
-            }));
+            return Ok(Some(unverified_fail(
+                "missing verified receipt for tracked code/manifest/template changes",
+                &format!("current tree_sha256={current_tree}"),
+                "run `archgate verify` to generate a matching verified_receipt.json",
+            )));
         }
         Err(source) => return Err(StopGateError::Io(source)),
     };
 
-    let receipt: VerifiedReceipt = match serde_json::from_str(&raw) {
-        Ok(r) => r,
-        Err(_) => {
-            return Ok(Some(StopFailure {
-                rule_id: "UNVERIFIED_STATE".to_owned(),
-                target: ".archgate/verified_receipt.json".to_owned(),
-                cause: "corrupt or unreadable verified_receipt.json".to_owned(),
-                detail: format!("current tree_sha256={current_tree}"),
-                fix: "re-run `archgate verify` to regenerate verified_receipt.json".to_owned(),
-            }));
-        }
+    let Ok(receipt) = serde_json::from_str::<VerifiedReceipt>(&raw) else {
+        return Ok(Some(unverified_fail(
+            "corrupt or unreadable verified_receipt.json",
+            &format!("current tree_sha256={current_tree}"),
+            "re-run `archgate verify` to regenerate verified_receipt.json",
+        )));
     };
 
+    if receipt.head_oid != current_head {
+        return Ok(Some(unverified_fail(
+            "verified_receipt.json head_oid does not match current repository HEAD",
+            &format!("receipt={}, current={current_head}", receipt.head_oid),
+            "re-run `archgate verify` on the current HEAD",
+        )));
+    }
+    if receipt.policy_mode != expected_mode {
+        return Ok(Some(unverified_fail(
+            "verified_receipt.json policy_mode does not match workspace policy",
+            &format!(
+                "receipt={:?}, expected={expected_mode:?}",
+                receipt.policy_mode
+            ),
+            "re-run `archgate verify` under the active policy configuration",
+        )));
+    }
+    if !receipt.passed_checks.iter().any(|c| c == "verify") {
+        return Ok(Some(unverified_fail(
+            "verified_receipt.json passed_checks is missing required `verify` pass",
+            &format!("passed_checks={:?}", receipt.passed_checks),
+            "run `archgate verify` before stopping",
+        )));
+    }
     if receipt.tree_sha256 != current_tree {
-        return Ok(Some(StopFailure {
-            rule_id: "UNVERIFIED_STATE".to_owned(),
-            target: ".archgate/verified_receipt.json".to_owned(),
-            cause: "workspace tree_sha256 does not match verified_receipt.json".to_owned(),
-            detail: format!("receipt={}, current={current_tree}", receipt.tree_sha256),
-            fix: "re-run `archgate verify` after final edits before stopping".to_owned(),
-        }));
+        return Ok(Some(unverified_fail(
+            "workspace tree_sha256 does not match verified_receipt.json",
+            &format!("receipt={}, current={current_tree}", receipt.tree_sha256),
+            "re-run `archgate verify` after final edits before stopping",
+        )));
     }
     Ok(None)
 }
 
-fn build_globset(patterns: &[String]) -> Result<GlobSet, StopGateError> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        let glob = Glob::new(pat).map_err(|source| StopGateError::Glob {
-            pattern: pat.clone(),
-            source,
-        })?;
-        builder.add(glob);
+fn unverified_fail(cause: &str, detail: &str, fix: &str) -> StopFailure {
+    StopFailure {
+        rule_id: "UNVERIFIED_STATE".to_owned(),
+        target: ".archgate/verified_receipt.json".to_owned(),
+        cause: cause.to_owned(),
+        detail: detail.to_owned(),
+        fix: fix.to_owned(),
     }
-    builder.build().map_err(|source| StopGateError::Glob {
-        pattern: patterns.join(", "),
-        source,
-    })
 }

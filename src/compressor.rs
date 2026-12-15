@@ -32,8 +32,8 @@ pub use scope::{
 pub use test_slicer::{SlicedTestFailure, SlicedTestOutput, slice_test_output};
 
 use process::{
-    clear_fail_log, combined_output, ensure_trailing_newline, probe_tool_ok, resolve_context,
-    run_cmd, run_cmd_owned, write_fail_log,
+    clear_fail_log, combined_output, ensure_trailing_newline, escape_regex_literal, probe_tool_ok,
+    read_mutants_outcomes, resolve_context, run_cmd, run_cmd_owned, write_fail_log,
 };
 use scope::scoped_lib_packages;
 
@@ -365,19 +365,12 @@ fn execute_mutants_cmd(
     }
     if let Some(re) = retry_filter {
         args.push("--re".to_owned());
-        args.push(re.to_owned());
+        args.push(escape_regex_literal(re));
     }
     append_mutants_offline_args(&mut args, opts.network);
 
-    let _out = run_cmd_owned(paths, "cargo", &args, None)?;
-    let nested = out_dir.join("mutants.out").join("outcomes.json");
-    let direct = out_dir.join("outcomes.json");
-    let target = if nested.is_file() { nested } else { direct };
-    let raw = std::fs::read_to_string(&target).map_err(|source| CompressorError::Io {
-        path: target,
-        source,
-    })?;
-    Ok(parse_mutants_outcomes_json(&raw)?)
+    let out = run_cmd_owned(paths, "cargo", &args, None)?;
+    read_mutants_outcomes(out_dir, &out)
 }
 
 fn retry_timed_out_mutants(
@@ -432,5 +425,33 @@ mod tests {
             "Diff in C:\\repo\\src\\a.rs at line 4:\nDiff in C:\\repo\\src\\a.rs at line 9:\n";
         let compact = compress_fmt_check(fmt_raw, Path::new(r"C:\repo"), 12);
         assert_eq!(compact, "FMT src/a.rs\nfix: cargo fmt --all");
+    }
+
+    #[test]
+    fn w2_mutants_regex_escape_and_missing_outcomes_includes_stderr() {
+        use std::process::Command;
+
+        use tempfile::TempDir;
+
+        use super::CompressorError;
+        use super::process::{escape_regex_literal, read_mutants_outcomes};
+
+        assert_eq!(
+            escape_regex_literal("Foo::bar(a+b)[0]?*$"),
+            r"Foo::bar\(a\+b\)\[0\]\?\*\$"
+        );
+        let tmp = TempDir::new().unwrap();
+        let out = Command::new("cargo")
+            .arg("--definitely-invalid-flag-xyz")
+            .output()
+            .unwrap();
+        let err = read_mutants_outcomes(tmp.path(), &out).unwrap_err();
+        match err {
+            CompressorError::MutantsOutputMissing { stderr, .. } => {
+                assert_ne!(stderr.trim(), "");
+                assert!(stderr.contains("unexpected argument"), "stderr: {stderr}");
+            }
+            other => panic!("expected MutantsOutputMissing, got: {other:?}"),
+        }
     }
 }

@@ -117,7 +117,7 @@ const TEMPLATES: &[TemplateSpec] = &[
         raw: include_str!("../templates/hooks.json"),
     },
     TemplateSpec {
-        dest_rel: ".agents/agents/reviewer-agent.md",
+        dest_rel: ".agents/agents/rust-ste-reviewer/agent.md",
         raw: include_str!("../templates/reviewer-agent.md"),
     },
     TemplateSpec {

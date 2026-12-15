@@ -41,6 +41,15 @@ pub enum BoundaryError {
     Metadata(#[from] cargo_metadata::Error),
     #[error("JSON serialization failed: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("--write-baseline requires --unlock-config and non-agent mode")]
+    UnlockConfigRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundaryBaselineAction {
+    Apply,
+    Write,
+    Ignore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,15 +139,15 @@ pub fn run_boundary(
     paths: &WorkspacePaths,
     opts: &BoundaryOptions,
 ) -> Result<BoundaryResult, BoundaryError> {
-    if opts.config_lock == ConfigLockRequest::Unlock {
-        opts.agent_env
-            .check_privileged_action(PrivilegedAction::UnlockConfig)?;
-    }
-    if opts.snapshot == SnapshotAction::Update {
-        opts.agent_env
-            .check_privileged_action(PrivilegedAction::SnapshotUpdate)?;
-        vcs::save_nogit_snapshot(paths)?;
-    }
+    run_boundary_with_baseline(paths, opts, BoundaryBaselineAction::Apply)
+}
+
+pub fn run_boundary_with_baseline(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+) -> Result<BoundaryResult, BoundaryError> {
+    check_boundary_privileges(paths, opts, baseline_action)?;
 
     let metadata = MetadataCommand::new()
         .no_deps()
@@ -155,7 +164,12 @@ pub fn run_boundary(
     let dirty_files = vcs_backend.dirty_files(paths)?;
     let ast_graph = graph::analyze_workspace(paths)?;
 
-    let scope_filter = match opts.mode {
+    let effective_mode = if baseline_action == BoundaryBaselineAction::Write {
+        BoundaryMode::Full
+    } else {
+        opts.mode
+    };
+    let scope_filter = match effective_mode {
         BoundaryMode::Diff => Some(&dirty_files),
         BoundaryMode::Full => None,
     };
@@ -187,12 +201,14 @@ pub fn run_boundary(
         &ast_graph,
         &dirty_files,
         effective_locks,
-        opts.mode == BoundaryMode::Full,
+        effective_mode == BoundaryMode::Full,
     )?);
 
     if opts.scope == ScopeEnforce::On {
         enforce_scope_contract_or_cap(paths, &dirty_files, &mut violations)?;
     }
+
+    violations = apply_boundary_baseline(paths, violations, baseline_action)?;
 
     let (exit_code, output) = if violations.is_empty() {
         clear_last_fail_log(&paths.last_fail_log)?;
@@ -262,45 +278,122 @@ fn enforce_scope_contract_or_cap(
     dirty_files: &BTreeSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<(), BoundaryError> {
-    #[derive(serde::Deserialize)]
-    struct Contract {
-        allowed_files: Vec<String>,
-    }
-
     if paths.scope_contract.is_file() {
-        let raw = std::fs::read_to_string(&paths.scope_contract)?;
-        let contract: Contract = serde_json::from_str(&raw)?;
+        let current_head = paths.read_head_oid()?;
+        let Ok(raw) = std::fs::read_to_string(&paths.scope_contract) else {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                "failed to read scope_contract.json (fail-closed)".to_owned(),
+            ));
+            return Ok(());
+        };
+        let Ok(contract) = serde_json::from_str::<policy::ScopeContract>(&raw) else {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                "scope_contract.json is corrupt (fail-closed)".to_owned(),
+            ));
+            return Ok(());
+        };
+        if contract.head_oid.trim().is_empty() || contract.head_oid != current_head {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                format!(
+                    "scope_contract head_oid `{}` does not match current HEAD `{current_head}`",
+                    contract.head_oid
+                ),
+            ));
+            return Ok(());
+        }
+        if contract.allowed_files.iter().any(|p| p.contains('*')) {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                "wildcard globs are forbidden in scope_contract allowed_files".to_owned(),
+            ));
+            return Ok(());
+        }
         let allowed: BTreeSet<String> = contract
             .allowed_files
-            .into_iter()
-            .map(|p| p.replace('\\', "/").trim_start_matches("./").to_owned())
+            .iter()
+            .map(|p| policy::normalize_contract_entry(p))
             .collect();
         for dirty in dirty_files {
             if !allowed.contains(dirty) {
-                diagnostics.push(Diagnostic {
-                    rule_id: "SCOPE-001".to_owned(),
-                    severity: Severity::Error,
-                    file: dirty.clone(),
-                    line: 1,
-                    message: format!(
-                        "dirty file `{dirty}` is outside scope_contract allowed_files"
-                    ),
-                });
+                diagnostics.push(scope001_diag(
+                    dirty,
+                    format!("dirty file `{dirty}` is outside scope_contract allowed_files"),
+                ));
             }
         }
     } else if dirty_files.len() > 5 {
-        diagnostics.push(Diagnostic {
-            rule_id: "SCOPE-001".to_owned(),
-            severity: Severity::Error,
-            file: ".agents/.state/scope_contract.json".to_owned(),
-            line: 1,
-            message: format!(
+        diagnostics.push(scope001_diag(
+            ".agents/.state/scope_contract.json",
+            format!(
                 "uncontracted dirty file count {} exceeds 5-file cap",
                 dirty_files.len()
             ),
-        });
+        ));
     }
     Ok(())
+}
+
+fn scope001_diag(file: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        rule_id: "SCOPE-001".to_owned(),
+        severity: Severity::Error,
+        file: file.to_owned(),
+        line: 1,
+        message,
+        baseline_key: None,
+    }
+}
+
+fn check_boundary_privileges(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+) -> Result<(), BoundaryError> {
+    if baseline_action == BoundaryBaselineAction::Write {
+        opts.agent_env
+            .check_privileged_action(PrivilegedAction::WriteBaseline)?;
+        if opts.config_lock != ConfigLockRequest::Unlock {
+            return Err(BoundaryError::UnlockConfigRequired);
+        }
+    }
+    if opts.config_lock == ConfigLockRequest::Unlock {
+        opts.agent_env
+            .check_privileged_action(PrivilegedAction::UnlockConfig)?;
+    }
+    if opts.snapshot == SnapshotAction::Update {
+        opts.agent_env
+            .check_privileged_action(PrivilegedAction::SnapshotUpdate)?;
+        vcs::save_nogit_snapshot(paths)?;
+    }
+    Ok(())
+}
+
+fn apply_boundary_baseline(
+    paths: &WorkspacePaths,
+    violations: Vec<Diagnostic>,
+    baseline_action: BoundaryBaselineAction,
+) -> Result<Vec<Diagnostic>, BoundaryError> {
+    match baseline_action {
+        BoundaryBaselineAction::Ignore => Ok(violations),
+        BoundaryBaselineAction::Apply => {
+            let Some(doc) = workspace::read_baseline_doc(&paths.baseline)? else {
+                return Ok(violations);
+            };
+            Ok(policy::filter_boundary_violations(&doc, violations))
+        }
+        BoundaryBaselineAction::Write => {
+            let counts = policy::build_boundary_counts(&violations);
+            workspace::merge_and_write_boundary_baseline(&paths.baseline, counts.clone())?;
+            let doc = policy::BaselineDoc {
+                boundary: counts,
+                ..policy::BaselineDoc::default()
+            };
+            Ok(policy::filter_boundary_violations(&doc, violations))
+        }
+    }
 }
 
 fn clear_last_fail_log(path: &std::path::Path) -> Result<(), BoundaryError> {

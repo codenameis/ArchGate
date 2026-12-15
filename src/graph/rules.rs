@@ -1,14 +1,14 @@
 use proc_macro2::TokenStream;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
-use syn::{Attribute, Expr, File, Item, Meta};
+use syn::{AttrStyle, Attribute, Expr, File, Item, Meta};
 use thiserror::Error;
 
 use crate::policy::RuleViolation;
 
 use super::walk::{AstNode, item_attrs, walk_file};
 
-use super::normalize::attr_path_string;
+use super::normalize::{attr_path_string, for_each_effective_meta};
 pub use super::normalize::{
     attrs_have_cfg_test, attrs_mention_cfg_test_anywhere, has_ignore_attr, is_test_fn_attr,
     normalize_expr, normalize_file,
@@ -125,6 +125,7 @@ fn compare_test_scope(before: &[&Item], after: &[&Item], violations: &mut Vec<Ru
                 rule_id: "TEST-LOCK-001".to_owned(),
                 line: b_item.span().start().line,
                 message: "existing test item or test helper was modified or deleted".to_owned(),
+                subkind: String::new(),
             });
         }
     }
@@ -152,6 +153,7 @@ fn match_inline_test_mod(
             rule_id: "TEST-LOCK-001".to_owned(),
             line: b_mod.ident.span().start().line,
             message: format!("deleted test module `{}`", b_mod.ident),
+            subkind: String::new(),
         });
         return;
     };
@@ -163,6 +165,7 @@ fn match_inline_test_mod(
             rule_id: "TEST-LOCK-001".to_owned(),
             line: a_mod.ident.span().start().line,
             message: format!("modified test module header `{}`", a_mod.ident),
+            subkind: String::new(),
         });
     }
     if let Some((_, a_inner)) = &a_mod.content {
@@ -180,6 +183,7 @@ fn validate_added_test_item(item: &Item, violations: &mut Vec<RuleViolation>) {
                     rule_id: "TEST-LOCK-002".to_owned(),
                     line: f.sig.ident.span().start().line,
                     message: format!("adding #[ignore] on test `{}` is forbidden", f.sig.ident),
+                    subkind: String::new(),
                 });
             }
         }
@@ -189,6 +193,7 @@ fn validate_added_test_item(item: &Item, violations: &mut Vec<RuleViolation>) {
                     rule_id: "TEST-LOCK-002".to_owned(),
                     line: m.ident.span().start().line,
                     message: "adding #[ignore] on test module is forbidden".to_owned(),
+                    subkind: String::new(),
                 });
             }
             if let Some((_, inner)) = &m.content {
@@ -202,6 +207,7 @@ fn validate_added_test_item(item: &Item, violations: &mut Vec<RuleViolation>) {
                 rule_id: "TEST-LOCK-003".to_owned(),
                 line: other.span().start().line,
                 message: "only new test functions may be added under test lock".to_owned(),
+                subkind: String::new(),
             });
         }
     }
@@ -210,7 +216,7 @@ fn validate_added_test_item(item: &Item, violations: &mut Vec<RuleViolation>) {
 #[must_use]
 pub fn check_ironclad(file: &File) -> Vec<RuleViolation> {
     let mut violations = Vec::new();
-    walk_file(file, &mut |node| match node {
+    walk_file(file, |node| match node {
         AstNode::Attrs(attrs) => inspect_ironclad_attrs(attrs, &mut violations),
         AstNode::Macro(mac) => inspect_ironclad_macro(mac, &mut violations),
         AstNode::Expr(_) => {}
@@ -219,45 +225,86 @@ pub fn check_ironclad(file: &File) -> Vec<RuleViolation> {
 }
 
 fn inspect_ironclad_attrs(attrs: &[Attribute], violations: &mut Vec<RuleViolation>) {
-    for attr in attrs {
-        let path_str = attr_path_string(attr.path());
+    for_each_effective_meta(attrs, |style, line, meta| {
+        let path_str = attr_path_string(meta.path());
         if path_str == "allow" || path_str.ends_with("::allow") {
-            violations.push(RuleViolation {
-                rule_id: "IRONCLAD-001".to_owned(),
-                line: attr.span().start().line,
-                message: "#[allow] / #![allow] attributes are forbidden".to_owned(),
-            });
-            continue;
-        }
-        if path_str == "mutants::skip" {
+            let lints = extract_allow_lints(meta);
+            if lints.is_empty() {
+                violations.push(RuleViolation {
+                    rule_id: "IRONCLAD-001".to_owned(),
+                    line,
+                    message: "#[allow] / #![allow] attributes are forbidden".to_owned(),
+                    subkind: "allow:unknown".to_owned(),
+                });
+            } else {
+                for lint in lints {
+                    violations.push(RuleViolation {
+                        rule_id: "IRONCLAD-001".to_owned(),
+                        line,
+                        message: format!("allow({lint}) lint attribute is forbidden"),
+                        subkind: format!("allow:{lint}"),
+                    });
+                }
+            }
+        } else if path_str == "mutants::skip" || path_str.ends_with("::mutants::skip") {
             violations.push(RuleViolation {
                 rule_id: "IRONCLAD-002".to_owned(),
-                line: attr.span().start().line,
+                line,
                 message: "#[mutants::skip] is forbidden".to_owned(),
+                subkind: "mutants_skip".to_owned(),
             });
-            continue;
+        } else if path_str == "expect" || path_str.ends_with("::expect") {
+            validate_expect_meta(style, line, meta, violations);
         }
-        if path_str == "expect" || path_str.ends_with("::expect") {
-            validate_expect_attr(attr, violations);
-        }
-    }
+    });
 }
 
-fn validate_expect_attr(attr: &Attribute, violations: &mut Vec<RuleViolation>) {
-    let line = attr.span().start().line;
-    if matches!(attr.style, syn::AttrStyle::Inner(_)) {
+fn extract_allow_lints(meta: &Meta) -> Vec<String> {
+    let Meta::List(list) = meta else {
+        return Vec::new();
+    };
+    let mut lint_paths = Vec::new();
+    let ok = list
+        .parse_nested_meta(|nested| {
+            if nested.path.is_ident("reason") {
+                if let Ok(val) = nested.value() {
+                    drop(val.parse::<Expr>()?);
+                }
+                return Ok(());
+            }
+            lint_paths.push(attr_path_string(&nested.path));
+            if nested.input.peek(syn::token::Paren) {
+                let inner;
+                let _ = syn::parenthesized!(inner in nested.input);
+                drop(inner.parse::<TokenStream>()?);
+            }
+            Ok(())
+        })
+        .is_ok();
+    if ok { lint_paths } else { Vec::new() }
+}
+
+fn validate_expect_meta(
+    style: AttrStyle,
+    line: usize,
+    meta: &Meta,
+    violations: &mut Vec<RuleViolation>,
+) {
+    if matches!(style, AttrStyle::Inner(_)) {
         violations.push(RuleViolation {
             rule_id: "IRONCLAD-003".to_owned(),
             line,
             message: "crate/module-wide inner `expect` attribute is forbidden".to_owned(),
+            subkind: "expect:inner".to_owned(),
         });
         return;
     }
-    let Meta::List(list) = &attr.meta else {
+    let Meta::List(list) = meta else {
         violations.push(RuleViolation {
             rule_id: "IRONCLAD-003".to_owned(),
             line,
             message: "#[expect] must list lint name and non-empty reason".to_owned(),
+            subkind: "expect:missing_reason".to_owned(),
         });
         return;
     };
@@ -290,6 +337,7 @@ fn validate_expect_attr(attr: &Attribute, violations: &mut Vec<RuleViolation>) {
             rule_id: "IRONCLAD-003".to_owned(),
             line,
             message: "outer `expect` attribute requires a non-empty `reason`".to_owned(),
+            subkind: "expect:missing_reason".to_owned(),
         });
         return;
     }
@@ -300,6 +348,7 @@ fn validate_expect_attr(attr: &Attribute, violations: &mut Vec<RuleViolation>) {
                 rule_id: "IRONCLAD-003".to_owned(),
                 line,
                 message: format!("`expect({lint})` targets a forbidden Tier-1 or broad lint"),
+                subkind: format!("expect:{lint}"),
             });
         }
     }
@@ -324,6 +373,7 @@ fn inspect_ironclad_macro(mac: &syn::Macro, violations: &mut Vec<RuleViolation>)
             rule_id: "IRONCLAD-004".to_owned(),
             line: mac.span().start().line,
             message: format!("tautological {name}!(X, X) assertion"),
+            subkind: "tautological_assert".to_owned(),
         });
     }
 }
@@ -341,5 +391,171 @@ mod tests {
 
         let err = check_append_only_tests("fn ok() {}", "fn broken( {", false).unwrap_err();
         assert!(matches!(err, RuleError::ParseFailed { side: "after", .. }));
+    }
+
+    #[test]
+    fn w2_cfg_attr_unwrapping_blocks_bypasses_and_allows_valid_expect() {
+        use super::{check_ironclad, has_ignore_attr};
+        use crate::policy::RuleViolation;
+
+        let blocked = [
+            concat!("#", "[cfg_attr(all(), ", "allow", "(dead_code))] fn f() {}"),
+            concat!("#", "[cfg_attr(true, ", "allow", "(warnings))] fn f() {}"),
+            concat!("#", "[cfg_attr(all(), mutants::skip)] fn f() {}"),
+            concat!(
+                "#",
+                "[cfg_attr(windows, ",
+                "expect",
+                "(clippy::",
+                "unwrap_used",
+                ", reason = \"x\"))] fn f() {}"
+            ),
+            concat!(
+                "#",
+                "![cfg_attr(windows, ",
+                "expect",
+                "(clippy::cast_precision_loss, reason = \"x\"))] fn f() {}"
+            ),
+        ];
+        let empty: Vec<RuleViolation> = Vec::new();
+        for src in blocked {
+            let ast = syn::parse_file(src).unwrap();
+            assert_ne!(check_ironclad(&ast), empty, "expected block for: {src}");
+        }
+
+        let ignored: syn::ItemFn =
+            syn::parse_str("#[cfg_attr(all(), ignore)] fn ignored_t() {}").unwrap();
+        assert!(has_ignore_attr(&ignored.attrs));
+
+        let valid_src = concat!(
+            "#",
+            "[cfg_attr(windows, ",
+            "expect",
+            "(clippy::cast_precision_loss, reason = \"bounded\"))] ",
+            "fn ok(n: u64) -> f64 { n as f64 }"
+        );
+        let valid_ast = syn::parse_file(valid_src).unwrap();
+        assert_eq!(check_ironclad(&valid_ast), empty);
+    }
+
+    #[test]
+    fn w2_fake_tests_visit_await_break_const_raw_addr() {
+        use super::check_fake_tests;
+        use crate::policy::RuleViolation;
+
+        let empty: Vec<RuleViolation> = Vec::new();
+        let valid_src = r"
+async fn verify_ok(v: i32) { assert!(v > 0); }
+fn verify_ref(v: &i32) -> *const i32 { assert!(*v > 0); v }
+#[tokio::test]
+async fn await_helper_ok() {
+    verify_ok(compute().await).await;
+}
+#[test]
+fn raw_addr_helper_ok() {
+    let x = compute();
+    let _p = unsafe { &raw const *verify_ref(&x) };
+}
+";
+        let valid_ast = syn::parse_file(valid_src).unwrap();
+        assert_eq!(check_fake_tests(&valid_ast), empty);
+
+        for bad_src in [
+            concat!(
+                "#[tokio::test] async fn fake_await() { async { ",
+                "assert!",
+                "(true); }.await; }"
+            ),
+            concat!(
+                "#[test] fn fake_break() { loop { break { ",
+                "assert!",
+                "(true); }; } }"
+            ),
+            concat!(
+                "#[test] fn fake_const() { const { ",
+                "assert!",
+                "(true); }; }"
+            ),
+        ] {
+            let bad_ast = syn::parse_file(bad_src).unwrap();
+            let violations = check_fake_tests(&bad_ast);
+            assert!(
+                violations.iter().any(|v| v.rule_id == "FAKE-TEST-002"),
+                "expected FAKE-TEST-002 for: {bad_src}, got: {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn w2_prod_cheating_checks_impl_and_trait_items_and_shattering_scoping() {
+        use super::{analyze_helper_shattering, check_prod_test_cheating};
+
+        let cheat_src = r"
+struct Foo;
+impl Foo {
+    #[cfg(not(test))]
+    fn prod_only() {}
+    #[cfg(test)]
+    fn sneaky_test() {}
+    #[cfg_attr(all(), mutants::skip)]
+    const SECRET: i32 = 1;
+}
+trait Bar {
+    #[cfg(not(test))]
+    fn t_prod() {}
+    #[cfg(test)]
+    fn t_test() {}
+    #[cfg_attr(all(), mutants::skip)]
+    const TV: i32 = 2;
+}
+";
+        let cheat_ast = syn::parse_file(cheat_src).unwrap();
+        let violations = check_prod_test_cheating(&cheat_ast);
+        assert!(
+            violations.len() >= 6,
+            "expected >=6 SCOPE-002 violations across impl/trait items, got: {violations:?}"
+        );
+
+        let scoped_src = r"
+struct Foo;
+impl Foo {
+    fn step1(&self, x: i32) -> i32 { x + 1 }
+    fn step2(&self, x: i32) -> i32 { x * 2 }
+    fn parse(&self, x: i32) -> i32 { x - 3 }
+    pub fn entry(&self, v: i32) -> i32 {
+        let a = self.step1(v);
+        let b = self.step2(a);
+        self.parse(b)
+    }
+}
+struct Bar;
+impl Bar {
+    fn step1(&self, x: i32) -> i32 { x + 10 }
+    fn step2(&self, x: i32) -> i32 { x * 20 }
+    fn step3(&self, x: i32) -> i32 { x - 30 }
+    pub fn entry(&self, s: &str, v: i32) -> i32 {
+        let _ext: i32 = s.parse().unwrap_or(0);
+        let a = self.step1(v);
+        let b = self.step2(a);
+        self.step3(b)
+    }
+}
+";
+        let scoped_ast = syn::parse_file(scoped_src).unwrap();
+        let metrics = analyze_helper_shattering(&scoped_ast);
+        let names: Vec<&str> = metrics.iter().map(|m| m.fn_name.as_str()).collect();
+        for expected in [
+            "Foo::step1",
+            "Foo::step2",
+            "Foo::parse",
+            "Bar::step1",
+            "Bar::step2",
+            "Bar::step3",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "missing scoped helper {expected} in {metrics:?}"
+            );
+        }
     }
 }

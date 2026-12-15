@@ -143,7 +143,7 @@ fn run_boundary_cmd(
         };
     }
     let opts = args.to_boundary_options(agent_env, offline);
-    match boundary::run_boundary(paths, &opts) {
+    match boundary::run_boundary_with_baseline(paths, &opts, args.baseline_action()) {
         Ok(res) => CommandOutput {
             exit_code: res.exit_code,
             stdout: res.output,

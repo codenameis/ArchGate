@@ -1,6 +1,7 @@
 mod baseline;
 mod hygiene;
 mod shotgun;
+mod signals;
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +22,7 @@ use crate::workspace::{AgentEnv, PrivilegedAction, WorkspaceError, WorkspacePath
 pub use baseline::{BaselineDoc, RatchetSummary};
 pub use hygiene::HygieneFinding;
 pub use shotgun::{HotFnEntry, ShotgunFinding};
+pub use signals::SignalFinding;
 
 #[must_use]
 pub const fn zone_name() -> &'static str {
@@ -132,6 +134,8 @@ pub struct AuditReport {
     pub shotgun: Vec<ShotgunFinding>,
     pub hygiene: Vec<HygieneFinding>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub signals: Option<Vec<SignalFinding>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ratchet: Option<RatchetSummary>,
 }
 
@@ -143,7 +147,7 @@ pub struct AuditResult {
 }
 
 enum AuditContext {
-    ZeroTouched(AuditResult),
+    ZeroTouched(Box<AuditResult>),
     Ready {
         graph: WorkspaceGraph,
         dirty_prod: Option<BTreeSet<String>>,
@@ -167,9 +171,9 @@ fn prepare_audit_context(
         let dirty = vcs::probe_vcs(paths, opts.git_mode)?.dirty_files(paths)?;
         let prod = filter_dirty_prod(&dirty, &graph);
         if prod.is_empty() && opts.baseline_mode != AuditBaselineMode::Write {
-            return Ok(AuditContext::ZeroTouched(build_zero_touched_result(
-                opts.format,
-            )?));
+            return Ok(AuditContext::ZeroTouched(Box::new(
+                build_zero_touched_result(opts.format)?,
+            )));
         }
         Ok(AuditContext::Ready {
             graph,
@@ -185,7 +189,7 @@ fn prepare_audit_context(
 
 pub fn run_audit(paths: &WorkspacePaths, opts: &AuditOptions) -> Result<AuditResult, AuditError> {
     let (graph, dirty_prod) = match prepare_audit_context(paths, opts)? {
-        AuditContext::ZeroTouched(early) => return Ok(early),
+        AuditContext::ZeroTouched(early) => return Ok(*early),
         AuditContext::Ready { graph, dirty_prod } => (graph, dirty_prod),
     };
 
@@ -229,7 +233,7 @@ pub fn run_audit_with_scip(
     injected_scip: Option<&ScipIndex>,
 ) -> Result<AuditResult, AuditError> {
     let (graph, dirty_prod) = match prepare_audit_context(paths, opts)? {
-        AuditContext::ZeroTouched(early) => return Ok(early),
+        AuditContext::ZeroTouched(early) => return Ok(*early),
         AuditContext::Ready { graph, dirty_prod } => (graph, dirty_prod),
     };
 
@@ -268,8 +272,7 @@ fn execute_audit_core(
         ..GitHistoryOptions::default()
     };
     let history = git_history::collect_git_history(paths, &hist_opts)?;
-    let mut shotgun =
-        shotgun::analyze_shotgun(paths, graph, &history, &coh003_pairs, opts.top, &hist_opts)?;
+    let mut shotgun = shotgun::analyze_shotgun(paths, graph, &history, &coh003_pairs);
 
     let now_secs = opts.now_unix_secs.unwrap_or_else(current_unix_seconds);
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
@@ -277,15 +280,15 @@ fn execute_audit_core(
         graph,
         visibility_leaks: &cohesion_rep.visibility_leaks,
         scope_files,
-        max_hygiene: opts.max_hygiene,
         now_unix_secs: now_secs,
         git_mode: opts.git_mode,
     })?;
 
+    let mut signals = signals::analyze_signals(&paths.root, graph, scope_files);
     let mut cohesion = cohesion_rep.findings;
     let ratchet = match opts.baseline_mode {
         AuditBaselineMode::Write => {
-            baseline::write_baseline(paths, &cohesion, &shotgun, &hygiene)?;
+            baseline::write_baseline(paths, &cohesion, &shotgun, &hygiene, &signals)?;
             None
         }
         AuditBaselineMode::Diff => Some(baseline::apply_baseline_diff(
@@ -293,13 +296,21 @@ fn execute_audit_core(
             &mut cohesion,
             &mut shotgun,
             &mut hygiene,
+            &mut signals,
         )?),
         AuditBaselineMode::None => None,
     };
 
-    let has_issues = !(cohesion.is_empty() && shotgun.is_empty() && hygiene.is_empty());
+    let has_blocking_issues = !(cohesion.is_empty()
+        && shotgun.is_empty()
+        && hygiene.iter().all(|h| h.kind == "file_bloat"));
+    let has_any_findings = has_blocking_issues || !hygiene.is_empty() || !signals.is_empty();
+
+    shotgun.truncate(opts.top);
+    hygiene.truncate(opts.max_hygiene);
+    shotgun::attach_hot_fns(paths, &mut shotgun, &hist_opts)?;
     let report = AuditReport {
-        status: if has_issues { "issues" } else { "ok" }.to_owned(),
+        status: if has_any_findings { "issues" } else { "ok" }.to_owned(),
         touched: None,
         policy_mode: Some(policy_mode),
         git_mode: Some(git_mode_label(history.status).to_owned()),
@@ -308,10 +319,11 @@ fn execute_audit_core(
         cohesion,
         shotgun,
         hygiene,
+        signals: Some(signals),
         ratchet,
     };
 
-    let exit_code = u8::from(has_issues);
+    let exit_code = u8::from(has_blocking_issues);
     let output = format_audit_output(&report, opts.format)?;
     Ok(AuditResult {
         exit_code,
@@ -331,6 +343,7 @@ fn build_zero_touched_result(format: AuditFormat) -> Result<AuditResult, AuditEr
         cohesion: Vec::new(),
         shotgun: Vec::new(),
         hygiene: Vec::new(),
+        signals: None,
         ratchet: None,
     };
     let output = format_audit_output(&report, format)?;
@@ -349,12 +362,13 @@ fn format_audit_output(report: &AuditReport, format: AuditFormat) -> Result<Stri
             Ok(line)
         }
         AuditFormat::Human => Ok(format!(
-            "status={} scip={} cohesion={} shotgun={} hygiene={}\n",
+            "status={} scip={} cohesion={} shotgun={} hygiene={} signals={}\n",
             report.status,
             report.scip,
             report.cohesion.len(),
             report.shotgun.len(),
-            report.hygiene.len()
+            report.hygiene.len(),
+            report.signals.as_ref().map_or(0, Vec::len),
         )),
     }
 }

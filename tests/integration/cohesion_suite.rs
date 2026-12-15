@@ -395,3 +395,143 @@ fn sig_sym(sym: &str, display_name: &str, sig_text: &str) -> RawSymbolInformatio
         enclosing_symbol: String::new(),
     }
 }
+
+#[test]
+fn v6_coh003_exempts_same_component_parent_child_pub_super() {
+    let tmp = make_temp_crate(
+        "coh003_paint_pub_super",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod paint;\npub mod provider;\npub mod consumer;\n",
+            ),
+            (
+                "src/paint.rs",
+                "mod overlay;\npub struct PaintState { pub(super) dirty: bool }\npub(super) fn flush_paint(s: &mut PaintState) { s.dirty = false; }\npub fn paint_tick(s: &mut PaintState) { overlay::draw_overlay(s); }\n",
+            ),
+            (
+                "src/paint/overlay.rs",
+                "use super::{PaintState, flush_paint};\npub(super) fn draw_overlay(s: &mut PaintState) { s.dirty = true; flush_paint(s); }\n",
+            ),
+            (
+                "src/provider.rs",
+                "pub struct ProvState { val: i32 }\npub(crate) fn ext_mut(p: &mut ProvState) { p.val += 1; }\n",
+            ),
+            (
+                "src/consumer.rs",
+                "pub fn run(p: &mut crate::provider::ProvState) { crate::provider::ext_mut(p); }\n",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let graph = analyze_workspace(&paths).unwrap();
+    let scip = build_scip(vec![
+        raw_doc(
+            "src/paint.rs",
+            vec![
+                def_occ(2, "c/flush_paint()."),
+                ref_occ(3, "c/draw_overlay()."),
+            ],
+            vec![simple_sym("c/flush_paint().", "flush_paint")],
+        ),
+        raw_doc(
+            "src/paint/overlay.rs",
+            vec![
+                def_occ(1, "c/draw_overlay()."),
+                ref_occ(1, "c/flush_paint()."),
+            ],
+            vec![simple_sym("c/draw_overlay().", "draw_overlay")],
+        ),
+        raw_doc(
+            "src/provider.rs",
+            vec![def_occ(1, "c/ext_mut().")],
+            vec![simple_sym("c/ext_mut().", "ext_mut")],
+        ),
+        raw_doc(
+            "src/consumer.rs",
+            vec![ref_occ(0, "c/ext_mut().")],
+            Vec::new(),
+        ),
+    ]);
+    let rep = analyze_cohesion(tmp.path(), &graph, Some(&scip), None);
+    let coh003_syms: BTreeSet<String> = rep
+        .findings
+        .iter()
+        .filter_map(|f| match f {
+            CohesionFinding::RestrictedCoupling(c) => Some(c.symbol.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        coh003_syms,
+        BTreeSet::from(["ext_mut".to_owned(), "flush_paint".to_owned()])
+    );
+}
+
+#[test]
+fn w2_coh003_flags_same_component_pub_crate() {
+    let tmp = make_temp_crate(
+        "coh003_guard_pub_crate",
+        &[
+            ("src/lib.rs", "pub mod guard;\n"),
+            (
+                "src/guard.rs",
+                "mod shell;\npub struct GuardState { pub(crate) count: usize }\npub(crate) fn check_inner(g: &mut GuardState) { g.count += 1; }\npub fn guard_entry(g: &mut GuardState) { shell::lex_inner(g); }\n",
+            ),
+            (
+                "src/guard/shell.rs",
+                "pub(crate) fn lex_inner(g: &mut super::GuardState) { super::check_inner(g); }\n",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let graph = analyze_workspace(&paths).unwrap();
+    let scip = build_scip(vec![
+        raw_doc(
+            "src/guard.rs",
+            vec![def_occ(2, "c/check_inner()."), ref_occ(3, "c/lex_inner().")],
+            vec![simple_sym("c/check_inner().", "check_inner")],
+        ),
+        raw_doc(
+            "src/guard/shell.rs",
+            vec![def_occ(0, "c/lex_inner()."), ref_occ(0, "c/check_inner().")],
+            vec![simple_sym("c/lex_inner().", "lex_inner")],
+        ),
+    ]);
+    let rep = analyze_cohesion(tmp.path(), &graph, Some(&scip), None);
+    let coh003_syms: BTreeSet<String> = rep
+        .findings
+        .iter()
+        .filter_map(|f| match f {
+            CohesionFinding::RestrictedCoupling(c) => Some(c.symbol.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        coh003_syms,
+        BTreeSet::from(["check_inner".to_owned(), "lex_inner".to_owned()])
+    );
+}
+
+#[test]
+fn w2_coh004_handles_cfg_all_with_key_value_predicates() {
+    let src = concat!(
+        "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g1() {}\n",
+        "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g2() {}\n",
+        "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g3() {}\n",
+        "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g4() {}\n",
+    );
+    let tmp = make_temp_crate(
+        "coh004_cfg_all_kv",
+        &[("src/lib.rs", "pub mod gpu;\n"), ("src/gpu.rs", src)],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let graph = analyze_workspace(&paths).unwrap();
+    let rep = analyze_cohesion(tmp.path(), &graph, None, None);
+    assert_eq!(rep.findings.len(), 1);
+    assert!(matches!(
+        &rep.findings[0],
+        CohesionFinding::CfgScattering(f)
+            if f.file == "src/gpu.rs" && f.count == 4 && f.condition == "feature = \"gpu\""
+    ));
+}
