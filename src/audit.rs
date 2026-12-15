@@ -7,6 +7,7 @@ mod mod_index;
 mod report;
 mod shotgun;
 mod signals;
+mod truncate_flow;
 mod truncate_signal;
 
 use std::collections::BTreeSet;
@@ -250,19 +251,25 @@ type StreamedProd = (
     BTreeSet<String>,
 );
 
+#[derive(Clone, Copy)]
+struct StreamScipCtx<'a> {
+    index: Option<&'a ScipIndex>,
+    lookup: Option<&'a scip::ScipSymbolLookup<'a>>,
+}
+
 fn stream_prod_files(
     paths: &WorkspacePaths,
     graph: &WorkspaceGraph,
     mod_idx: &mod_index::WorkspaceModIndex<'_>,
     scope_files: Option<&BTreeSet<String>>,
-    scip: Option<&ScipIndex>,
+    scip_ctx: StreamScipCtx<'_>,
 ) -> StreamedProd {
-    let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip, scope_files);
+    let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip_ctx.index, scope_files);
     let mut restricted_mods = std::collections::BTreeMap::new();
     let mut signals = Vec::new();
     let mut extra_skipped = BTreeSet::new();
     let ret_table = mod_index::WorkspaceReturnTable::new(graph, mod_idx);
-    let need_all_prod = scip.is_some();
+    let need_all_prod = scip_ctx.index.is_some();
 
     for (rel_path, analyzed) in &graph.files {
         if analyzed.role != FileRole::Prod {
@@ -291,7 +298,7 @@ fn stream_prod_files(
                 rel_path,
                 &ast,
                 &ret_table,
-                scip,
+                scip_ctx.lookup,
                 &mut signals,
                 &mut extra_skipped,
             );
@@ -316,8 +323,13 @@ fn execute_audit_core(
 ) -> Result<AuditResult, AuditError> {
     let policy_mode = baseline::resolve_policy_mode_with_metadata(paths, &ctx.metadata)?;
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
+    let scip_lookup = scip_exec.index.map(scip::ScipSymbolLookup::new);
+    let stream_ctx = StreamScipCtx {
+        index: scip_exec.index,
+        lookup: scip_lookup.as_ref(),
+    };
     let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
-        stream_prod_files(paths, graph, &mod_idx, scope_files, scip_exec.index);
+        stream_prod_files(paths, graph, &mod_idx, scope_files, stream_ctx);
     graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
     signals::sort_signals(&mut signals);
     let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
@@ -327,7 +339,7 @@ fn execute_audit_core(
         ..GitHistoryOptions::default()
     };
     let history = git_history::collect_git_history_with_vcs(paths, &ctx.vcs, &hist_opts)?;
-    let mut shotgun = shotgun::analyze_shotgun(
+    let shotgun = shotgun::analyze_shotgun(
         paths,
         &ctx.metadata,
         graph,
@@ -350,14 +362,13 @@ fn execute_audit_core(
         graph,
         metadata: &ctx.metadata,
         mod_idx: &mod_idx,
-        scip: scip_exec.index,
+        scip_lookup: scip_lookup.as_ref(),
         scope_files,
     };
     hygiene_rules::append_v61_hygiene(paths, &v61_ctx, &mut hygiene)?;
     hygiene.sort_by(|a, b| {
         (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
     });
-    shotgun::attach_hot_fns(paths, &ctx.vcs, &mut shotgun, &hist_opts)?;
     let mut skipped = scip_exec.skipped;
     for item in extra_skipped {
         if !skipped.contains(&item) {
@@ -373,7 +384,14 @@ fn execute_audit_core(
         policy_mode,
         git_status: history.status,
     };
-    report::finalize_audit_report(paths, opts, scip_exec.label, collected)
+    let fin_ctx = report::FinalizeCtx {
+        paths,
+        opts,
+        vcs: &ctx.vcs,
+        hist_opts: &hist_opts,
+        scip_label: scip_exec.label,
+    };
+    report::finalize_audit_report(&fin_ctx, collected)
 }
 
 fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeSet<String> {

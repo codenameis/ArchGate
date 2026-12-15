@@ -5,7 +5,7 @@ use walkdir::WalkDir;
 
 use crate::graph::{AnalyzedFile, WorkspaceGraph};
 use crate::policy::FileRole;
-use crate::scip::{self, ScipIndex};
+use crate::scip::ScipSymbolLookup;
 use crate::workspace::{WorkspaceError, WorkspacePaths, path_to_slash_string, workspace_packages};
 
 use super::hygiene::HygieneFinding;
@@ -26,7 +26,7 @@ pub(super) struct V61HygieneCtx<'a> {
     pub(super) graph: &'a WorkspaceGraph,
     pub(super) metadata: &'a Metadata,
     pub(super) mod_idx: &'a WorkspaceModIndex<'a>,
-    pub(super) scip: Option<&'a ScipIndex>,
+    pub(super) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
     pub(super) scope_files: Option<&'a BTreeSet<String>>,
 }
 
@@ -46,7 +46,7 @@ pub(super) fn append_v61_hygiene(
             analyzed,
             &known_crates,
             ctx.mod_idx,
-            ctx.scip,
+            ctx.scip_lookup,
             findings,
         );
     }
@@ -61,7 +61,7 @@ fn append_file_v61_hygiene(
     analyzed: &AnalyzedFile,
     known_crates: &BTreeSet<String>,
     mod_idx: &WorkspaceModIndex<'_>,
-    scip: Option<&ScipIndex>,
+    scip_lookup: Option<&ScipSymbolLookup<'_>>,
     findings: &mut Vec<HygieneFinding>,
 ) {
     for imp in &analyzed.summary.test_only_imports {
@@ -109,9 +109,9 @@ fn append_file_v61_hygiene(
             u.segments.first().is_some_and(|n| known_crates.contains(n))
         } else if let Some(is_trait) = mod_idx.classify_internal_is_trait(rel_path, &u.segments) {
             !is_trait
-        } else if let Some(scip_idx) = scip {
+        } else if let Some(lookup) = scip_lookup {
             let leaf = u.segments.last().map_or("", String::as_str);
-            scip::classify_scip_use_target_is_trait(scip_idx, rel_path, u.line, leaf) == Some(false)
+            lookup.classify_use_target_is_trait(rel_path, u.line, leaf) == Some(false)
         } else {
             false
         };

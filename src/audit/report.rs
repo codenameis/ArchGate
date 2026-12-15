@@ -1,12 +1,13 @@
 use crate::cohesion::CohesionFinding;
-use crate::git_history;
+use crate::git_history::{self, GitHistoryOptions};
 use crate::policy::PolicyMode;
+use crate::vcs::VcsBackend;
 use crate::workspace::WorkspacePaths;
 
 use super::baseline;
 use super::hygiene::HygieneFinding;
 use super::hygiene_rules;
-use super::shotgun::ShotgunFinding;
+use super::shotgun::{self, ShotgunFinding};
 use super::signals::SignalFinding;
 use super::{AuditBaselineMode, AuditError, AuditFormat, AuditOptions, AuditReport, AuditResult};
 
@@ -20,16 +21,22 @@ pub(super) struct CollectedAuditFindings {
     pub(super) git_status: git_history::GitHistoryStatus,
 }
 
+pub(super) struct FinalizeCtx<'a> {
+    pub(super) paths: &'a WorkspacePaths,
+    pub(super) opts: &'a AuditOptions,
+    pub(super) vcs: &'a VcsBackend,
+    pub(super) hist_opts: &'a GitHistoryOptions,
+    pub(super) scip_label: &'a str,
+}
+
 pub(super) fn finalize_audit_report(
-    paths: &WorkspacePaths,
-    opts: &AuditOptions,
-    scip_label: &str,
+    ctx: &FinalizeCtx<'_>,
     mut collected: CollectedAuditFindings,
 ) -> Result<AuditResult, AuditError> {
-    let ratchet = match opts.baseline_mode {
+    let ratchet = match ctx.opts.baseline_mode {
         AuditBaselineMode::Write => {
             baseline::write_baseline(
-                paths,
+                ctx.paths,
                 &collected.cohesion,
                 &collected.shotgun,
                 &collected.hygiene,
@@ -38,7 +45,7 @@ pub(super) fn finalize_audit_report(
             None
         }
         AuditBaselineMode::Diff => Some(baseline::apply_baseline_diff(
-            paths,
+            ctx.paths,
             &mut collected.cohesion,
             &mut collected.shotgun,
             &mut collected.hygiene,
@@ -54,14 +61,15 @@ pub(super) fn finalize_audit_report(
             .all(|h| hygiene_rules::is_non_blocking_hygiene_kind(&h.kind)));
     let has_any_findings =
         has_blocking_issues || !collected.hygiene.is_empty() || !collected.signals.is_empty();
-    collected.shotgun.truncate(opts.top);
-    collected.hygiene.truncate(opts.max_hygiene);
+    collected.shotgun.truncate(ctx.opts.top);
+    collected.hygiene.truncate(ctx.opts.max_hygiene);
+    shotgun::attach_hot_fns(ctx.paths, ctx.vcs, &mut collected.shotgun, ctx.hist_opts)?;
     let report = AuditReport {
         status: if has_any_findings { "issues" } else { "ok" }.to_owned(),
         touched: None,
         policy_mode: Some(collected.policy_mode),
         git_mode: Some(git_mode_label(collected.git_status).to_owned()),
-        scip: scip_label.to_owned(),
+        scip: ctx.scip_label.to_owned(),
         skipped: collected.skipped,
         cohesion: collected.cohesion,
         shotgun: collected.shotgun,
@@ -69,7 +77,7 @@ pub(super) fn finalize_audit_report(
         signals: Some(collected.signals),
         ratchet,
     };
-    let output = format_audit_output(&report, opts.format)?;
+    let output = format_audit_output(&report, ctx.opts.format)?;
     Ok(AuditResult {
         exit_code: u8::from(has_blocking_issues),
         output,

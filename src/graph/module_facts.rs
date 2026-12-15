@@ -161,19 +161,26 @@ fn collect_top_level_items(
                     if bound.is_empty() {
                         continue;
                     }
-                    if matches!(u.vis, Visibility::Inherited) {
-                        top_private_uses.push((bound.clone(), leaf.line));
-                    } else if !leaf.segments.is_empty() {
-                        summary.reexport_edges.push(ReexportEntry {
+                    if !leaf.segments.is_empty() {
+                        summary.local_use_bindings.push(ReexportEntry {
                             alias: bound.clone(),
-                            segments: leaf.segments,
+                            segments: leaf.segments.clone(),
                         });
                     }
-                    if seen_code {
-                        summary.test_only_imports.push(TestOnlyImportFact {
-                            symbol: bound,
-                            line: leaf.line,
-                            is_late_use: true,
+                    if matches!(u.vis, Visibility::Inherited) {
+                        if seen_code {
+                            summary.test_only_imports.push(TestOnlyImportFact {
+                                symbol: bound,
+                                line: leaf.line,
+                                is_late_use: true,
+                            });
+                        } else {
+                            top_private_uses.push((bound, leaf.line));
+                        }
+                    } else if !leaf.segments.is_empty() {
+                        summary.reexport_edges.push(ReexportEntry {
+                            alias: bound,
+                            segments: leaf.segments,
                         });
                     }
                 }
@@ -261,10 +268,10 @@ impl<'ast> Visit<'ast> for IdentUseVisitor<'_> {
         if self.skip_tests && item_is_test_boundary(node) {
             return;
         }
-        if self.skip_tests
-            && let Item::Use(u) = node
-        {
-            record_underscore_uses(u, self.underscore_uses);
+        if let Item::Use(u) = node {
+            if self.skip_tests {
+                record_underscore_uses(u, self.underscore_uses);
+            }
             return;
         }
         visit::visit_item(self, node);
@@ -300,26 +307,6 @@ impl<'ast> Visit<'ast> for IdentUseVisitor<'_> {
             }
         }
         visit::visit_path(self, node);
-    }
-
-    fn visit_use_path(&mut self, node: &'ast syn::UsePath) {
-        if !self.skip_tests {
-            self.idents.insert(node.ident.to_string());
-        }
-        visit::visit_use_path(self, node);
-    }
-
-    fn visit_use_name(&mut self, node: &'ast syn::UseName) {
-        if !self.skip_tests {
-            self.idents.insert(node.ident.to_string());
-        }
-    }
-
-    fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
-        if !self.skip_tests {
-            self.idents.insert(node.ident.to_string());
-            self.idents.insert(node.rename.to_string());
-        }
     }
 
     fn visit_attribute(&mut self, node: &'ast syn::Attribute) {

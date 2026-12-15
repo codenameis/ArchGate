@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use cargo_metadata::Metadata;
 
-use crate::graph::{AnalyzedFile, ReturnTypeKind, UseGlobKind, WorkspaceGraph};
+use crate::graph::{AnalyzedFile, ReturnTypeKind, WorkspaceGraph};
 use crate::policy::{FileRole, normalize_rel_path};
 use crate::workspace::{WorkspacePaths, strip_windows_verbatim_prefix, workspace_packages};
 
@@ -95,14 +95,11 @@ impl<'a> WorkspaceModIndex<'a> {
                 idx.reexports
                     .insert((mod_key.clone(), re.alias.clone()), re.segments.clone());
             }
-            for ue in &analyzed.summary.use_edges {
-                if !ue.in_test_context
-                    && ue.glob_kind == UseGlobKind::None
-                    && let Some(last) = ue.segments.last()
-                {
-                    idx.use_aliases
-                        .insert((rel_path.clone(), last.clone()), ue.segments.clone());
-                }
+            for binding in &analyzed.summary.local_use_bindings {
+                idx.use_aliases.insert(
+                    (rel_path.clone(), binding.alias.clone()),
+                    binding.segments.clone(),
+                );
             }
         }
         idx

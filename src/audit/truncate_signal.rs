@@ -4,10 +4,13 @@ use syn::visit::{self, Visit};
 use syn::{Block, Expr, FnArg, GenericArgument, Item, Pat, PathArguments, ReturnType, Stmt, Type};
 
 use crate::graph::ReturnTypeKind;
-use crate::scip::{self, ScipIndex, ScipTruncateType};
+use crate::scip::{ScipSymbolLookup, ScipTruncateType};
 
 use super::mod_index::WorkspaceReturnTable;
 use super::signals::SignalFinding;
+use super::truncate_flow::{
+    collect_non_mut_read_vars, receiver_key, unwrap_expr, var_in_later_branch_cond,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LocalType {
@@ -20,7 +23,7 @@ pub(super) enum LocalType {
 pub(super) struct TruncateFileCtx<'a> {
     pub(super) rel_path: &'a str,
     pub(super) ret_table: &'a WorkspaceReturnTable<'a>,
-    pub(super) scip: Option<&'a ScipIndex>,
+    pub(super) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
     pub(super) struct_fields: &'a BTreeMap<(String, String), LocalType>,
 }
 
@@ -206,6 +209,13 @@ impl<'ast> Visit<'ast> for PostTruncateVisitor<'_, 'ast> {
         self.read_before = saved_reads;
     }
 
+    fn visit_stmt(&mut self, node: &'ast Stmt) {
+        visit::visit_stmt(self, node);
+        if let Stmt::Expr(expr, _) = node {
+            collect_non_mut_read_vars(expr, &mut self.read_before);
+        }
+    }
+
     fn visit_local(&mut self, node: &'ast syn::Local) {
         visit::visit_local(self, node);
         if let Some(init) = &node.init {
@@ -238,12 +248,12 @@ fn record_truncate_call(vis: &mut PostTruncateVisitor<'_, '_>, node: &syn::ExprM
         LocalType::Vec => true,
         LocalType::String | LocalType::Other => false,
         LocalType::OpaqueExternal => {
-            if let Some(scip_idx) = vis.ctx.scip {
-                scip::resolve_scip_truncate_receiver(
-                    scip_idx,
+            if let Some(lookup) = vis.ctx.scip_lookup {
+                lookup.resolve_truncate_receiver(
                     vis.ctx.rel_path,
                     line,
                     recv_key.as_deref(),
+                    Some(node.method.span().start().column),
                 ) == ScipTruncateType::Vec
             } else {
                 vis.skipped.insert(format!(
@@ -273,79 +283,6 @@ fn record_truncate_call(vis: &mut PostTruncateVisitor<'_, '_>, node: &syn::ExprM
     }
 }
 
-fn collect_non_mut_read_vars(expr: &Expr, out: &mut BTreeSet<String>) {
-    struct ReadVarVisitor<'a>(&'a mut BTreeSet<String>);
-    impl<'ast> Visit<'ast> for ReadVarVisitor<'_> {
-        fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
-            if node.mutability.is_none() {
-                visit::visit_expr_reference(self, node);
-            }
-        }
-        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-            if let Some(id) = node.path.get_ident() {
-                self.0.insert(id.to_string());
-            }
-        }
-        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
-            if let Some(key) = field_key(node) {
-                self.0.insert(key);
-            }
-            visit::visit_expr_field(self, node);
-        }
-    }
-    ReadVarVisitor(out).visit_expr(expr);
-}
-
-fn var_in_later_branch_cond(var: &str, after_blocks: &[&[Stmt]]) -> bool {
-    struct CondVarVisitor<'a> {
-        target: &'a str,
-        in_cond: bool,
-        found: bool,
-    }
-    impl CondVarVisitor<'_> {
-        fn visit_cond(&mut self, expr: &Expr) {
-            let prev = self.in_cond;
-            self.in_cond = true;
-            self.visit_expr(expr);
-            self.in_cond = prev;
-        }
-    }
-    impl<'ast> Visit<'ast> for CondVarVisitor<'_> {
-        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-            if self.in_cond && node.path.is_ident(self.target) {
-                self.found = true;
-            }
-        }
-        fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
-            if self.in_cond && field_key(node).as_deref() == Some(self.target) {
-                self.found = true;
-            }
-            visit::visit_expr_field(self, node);
-        }
-        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-            self.visit_cond(&node.cond);
-            visit::visit_expr_if(self, node);
-        }
-        fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-            self.visit_cond(&node.cond);
-            visit::visit_expr_while(self, node);
-        }
-        fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-            self.visit_cond(&node.expr);
-            visit::visit_expr_match(self, node);
-        }
-    }
-    let mut visitor = CondVarVisitor {
-        target: var,
-        in_cond: false,
-        found: false,
-    };
-    after_blocks.iter().flat_map(|b| b.iter()).any(|stmt| {
-        visitor.visit_stmt(stmt);
-        visitor.found
-    })
-}
-
 fn record_pat_var_types(
     pat: &Pat,
     ty: LocalType,
@@ -358,35 +295,6 @@ fn record_pat_var_types(
         }
         Pat::Type(pt) => record_pat_var_types(&pt.pat, ty, struct_ty, vars),
         _ => {}
-    }
-}
-
-fn field_key(ef: &syn::ExprField) -> Option<String> {
-    let syn::Member::Named(id) = &ef.member else {
-        return None;
-    };
-    let Expr::Path(p) = unwrap_expr(&ef.base) else {
-        return None;
-    };
-    p.path.get_ident().map(|base| format!("{base}.{id}"))
-}
-
-fn receiver_key(raw: &Expr) -> Option<String> {
-    match unwrap_expr(raw) {
-        Expr::Path(ep) => ep.path.get_ident().map(ToString::to_string),
-        Expr::Field(ef) => field_key(ef),
-        _ => None,
-    }
-}
-
-pub(super) fn unwrap_expr(mut expr: &Expr) -> &Expr {
-    loop {
-        match expr {
-            Expr::Paren(p) => expr = &p.expr,
-            Expr::Group(g) => expr = &g.expr,
-            Expr::Reference(r) => expr = &r.expr,
-            _ => return expr,
-        }
     }
 }
 

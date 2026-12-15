@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::TokenTree;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, ImplItem, Item, Lit, Pat, TraitItem};
+use syn::{Expr, ImplItem, Item, Lit, Stmt, TraitItem};
 
 use super::module_facts::{item_is_test_boundary, walk_use_tree};
 use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
@@ -19,13 +19,11 @@ const FLAG_SQUOTE: u8 = 1 << 4;
 const MATRIX_ALL_MASK: u8 = FLAG_BS | FLAG_SLASH | FLAG_DQUOTE | FLAG_SQUOTE;
 
 pub(super) fn extract_lexer_facts(ast: &syn::File, summary: &mut LocalAstSummary) {
-    let mut test_scanner = TestFileScanner {
-        mods: BTreeSet::new(),
-        has_matrix: false,
-    };
-    test_scanner.visit_file(ast);
-    summary.has_metamorphic_matrix_test = test_scanner.has_matrix;
-    summary.test_imported_modules = test_scanner.mods.into_iter().collect();
+    let mut mods = BTreeSet::new();
+    let mut has_matrix = false;
+    scan_test_items(&ast.items, &BTreeMap::new(), &mut mods, &mut has_matrix);
+    summary.has_metamorphic_matrix_test = has_matrix;
+    summary.test_imported_modules = mods.into_iter().collect();
 
     if attrs_have_cfg_test(&ast.attrs) {
         return;
@@ -84,7 +82,7 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        if self.loop_depth > 0 && expr_has_char(&node.cond, BACKSLASH_CHAR) {
+        if self.loop_depth > 0 && has_lit_char(BACKSLASH_CHAR, |f| f.visit_expr(&node.cond)) {
             self.record_bs_line(node.cond.span().start().line);
         }
         self.visit_expr(&node.cond);
@@ -107,7 +105,7 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        if self.loop_depth > 0 && expr_has_char(&node.cond, BACKSLASH_CHAR) {
+        if self.loop_depth > 0 && has_lit_char(BACKSLASH_CHAR, |f| f.visit_expr(&node.cond)) {
             self.record_bs_line(node.cond.span().start().line);
         }
         visit::visit_expr_if(self, node);
@@ -116,11 +114,11 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
         if self.loop_depth > 0 {
             for arm in &node.arms {
-                if pat_has_char(&arm.pat, BACKSLASH_CHAR)
+                if has_lit_char(BACKSLASH_CHAR, |f| f.visit_pat(&arm.pat))
                     || arm
                         .guard
                         .as_ref()
-                        .is_some_and(|(_, g)| expr_has_char(g, BACKSLASH_CHAR))
+                        .is_some_and(|(_, g)| has_lit_char(BACKSLASH_CHAR, |f| f.visit_expr(g)))
                 {
                     self.record_bs_line(arm.pat.span().start().line);
                 }
@@ -137,9 +135,14 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
                 .segments
                 .last()
                 .is_some_and(|s| s.ident == "matches")
-            && tokens_have_char_lit(&node.mac.tokens, BACKSLASH_CHAR)
         {
-            self.record_bs_line(node.mac.path.span().start().line);
+            let mut found = false;
+            scan_stream_lits(&node.mac.tokens, false, &mut |t| {
+                found |= t.contains(BACKSLASH_CHAR);
+            });
+            if found {
+                self.record_bs_line(node.mac.path.span().start().line);
+            }
         }
         visit::visit_expr_macro(self, node);
     }
@@ -177,40 +180,136 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
     }
 }
 
-struct TestFileScanner {
-    mods: BTreeSet<String>,
-    has_matrix: bool,
-}
+type UseBindingMap = BTreeMap<String, Vec<(String, String)>>;
 
-impl<'ast> Visit<'ast> for TestFileScanner {
-    fn visit_item(&mut self, node: &'ast Item) {
-        match node {
-            Item::Use(u) => {
-                let mut leaves = Vec::new();
-                walk_use_tree(&u.tree, &[], u.use_token.span.start().line, &mut leaves);
-                for leaf in leaves {
-                    if let (Some(first), Some(second)) =
-                        (leaf.segments.first(), leaf.segments.get(1))
-                        && !matches!(first.as_str(), "super" | "self" | "std" | "core" | "alloc")
-                    {
-                        self.mods.insert(second.clone());
-                    }
+fn scan_test_items(
+    items: &[Item],
+    outer: &UseBindingMap,
+    mods: &mut BTreeSet<(String, String)>,
+    has_matrix: &mut bool,
+) {
+    let mut bindings = outer.clone();
+    for item in items {
+        if let Item::Use(u) = item {
+            record_use_bindings(u, &mut bindings, None);
+        }
+    }
+    for item in items {
+        match item {
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    scan_test_items(inner, &bindings, mods, has_matrix);
                 }
             }
             Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
-                if !self.has_matrix {
-                    let mut visitor = MatrixBlockVisitor::default();
-                    visitor.visit_block(&f.block);
-                    let has_loop = visitor.max_loop_depth >= 2
-                        || (visitor.max_loop_depth >= 1 && (visitor.flags & FLAG_SEP_REPLACE) != 0);
-                    self.has_matrix =
-                        has_loop && (visitor.flags & MATRIX_ALL_MASK) == MATRIX_ALL_MASK;
+                let mut mv = MatrixBlockVisitor::default();
+                mv.visit_block(&f.block);
+                let ok_loop = mv.max_loop_depth >= 2
+                    || (mv.max_loop_depth >= 1 && (mv.flags & FLAG_SEP_REPLACE) != 0);
+                if ok_loop && (mv.flags & MATRIX_ALL_MASK) == MATRIX_ALL_MASK {
+                    *has_matrix = true;
+                    collect_block_mod_refs(&f.block, &bindings, mods);
                 }
-                visit::visit_item_fn(self, f);
+                let nested: Vec<Item> = f
+                    .block
+                    .stmts
+                    .iter()
+                    .filter_map(|s| match s {
+                        Stmt::Item(it) => Some(it.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if !nested.is_empty() {
+                    scan_test_items(&nested, &bindings, mods, has_matrix);
+                }
             }
-            _ => visit::visit_item(self, node),
+            _ => {}
         }
     }
+}
+
+fn collect_block_mod_refs(
+    block: &syn::Block,
+    outer: &UseBindingMap,
+    mods: &mut BTreeSet<(String, String)>,
+) {
+    struct MatrixRefVisitor<'a>(UseBindingMap, &'a mut BTreeSet<(String, String)>);
+    impl<'ast> Visit<'ast> for MatrixRefVisitor<'_> {
+        fn visit_item(&mut self, node: &'ast Item) {
+            if !matches!(node, Item::Use(_)) {
+                visit::visit_item(self, node);
+            }
+        }
+        fn visit_stmt(&mut self, node: &'ast Stmt) {
+            if !matches!(node, Stmt::Item(Item::Use(_))) {
+                visit::visit_stmt(self, node);
+            }
+        }
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            let saved = self.0.clone();
+            for stmt in &node.stmts {
+                if let Stmt::Item(Item::Use(u)) = stmt {
+                    record_use_bindings(u, &mut self.0, Some(self.1));
+                }
+            }
+            visit::visit_block(self, node);
+            self.0 = saved;
+        }
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            if let Some(first) = node.segments.first() {
+                let first_str = first.ident.to_string();
+                if let Some(pairs) = self.0.get(&first_str) {
+                    self.1.extend(pairs.iter().cloned());
+                } else if let Some(second) = node.segments.get(1)
+                    && !is_non_external_root(&first_str)
+                {
+                    self.1.insert((first_str, second.ident.to_string()));
+                }
+            }
+            visit::visit_path(self, node);
+        }
+    }
+    MatrixRefVisitor(outer.clone(), mods).visit_block(block);
+}
+
+fn record_use_bindings(
+    u: &syn::ItemUse,
+    map: &mut UseBindingMap,
+    mut globs: Option<&mut BTreeSet<(String, String)>>,
+) {
+    let mut leaves = Vec::new();
+    walk_use_tree(&u.tree, &[], u.use_token.span.start().line, &mut leaves);
+    for leaf in leaves {
+        let (Some(first), Some(second)) = (leaf.segments.first(), leaf.segments.get(1)) else {
+            continue;
+        };
+        if is_non_external_root(first) {
+            continue;
+        }
+        if leaf.is_glob {
+            if let Some(g) = globs.as_deref_mut() {
+                g.insert((first.clone(), second.clone()));
+            }
+            continue;
+        }
+        if leaf.alias.as_deref() == Some("_") {
+            continue;
+        }
+        let bound = leaf
+            .alias
+            .as_deref()
+            .or_else(|| leaf.segments.last().map(String::as_str))
+            .unwrap_or("");
+        if !bound.is_empty() {
+            map.entry(bound.to_owned())
+                .or_default()
+                .push((first.clone(), second.clone()));
+        }
+    }
+}
+
+fn is_non_external_root(seg: &str) -> bool {
+    matches!(seg, "super" | "self" | "std" | "core" | "alloc" | "crate")
 }
 
 #[derive(Default)]
@@ -222,36 +321,21 @@ struct MatrixBlockVisitor {
 
 impl MatrixBlockVisitor {
     fn record_text(&mut self, text: &str) {
-        if text.contains(BACKSLASH_CHAR) {
-            self.flags |= FLAG_BS;
-        }
-        if text.contains(SLASH_CHAR) {
-            self.flags |= FLAG_SLASH;
-        }
-        if text.contains('"') {
-            self.flags |= FLAG_DQUOTE;
-        }
-        if text.contains('\'') {
-            self.flags |= FLAG_SQUOTE;
+        let pairs = [
+            (BACKSLASH_CHAR, FLAG_BS),
+            (SLASH_CHAR, FLAG_SLASH),
+            ('"', FLAG_DQUOTE),
+            ('\'', FLAG_SQUOTE),
+        ];
+        for (ch, flag) in pairs {
+            if text.contains(ch) {
+                self.flags |= flag;
+            }
         }
     }
 
     fn scan_tokens(&mut self, stream: &proc_macro2::TokenStream) {
-        for tt in stream.clone() {
-            match tt {
-                TokenTree::Group(g) => self.scan_tokens(&g.stream()),
-                TokenTree::Literal(lit) => {
-                    let raw = TokenTree::Literal(lit);
-                    if let Ok(ls) = syn::parse2::<syn::LitStr>(raw.clone().into()) {
-                        self.record_text(&ls.value());
-                    } else if let Ok(lc) = syn::parse2::<syn::LitChar>(raw.into()) {
-                        let mut buf = [0_u8; 4];
-                        self.record_text(lc.value().encode_utf8(&mut buf));
-                    }
-                }
-                _ => {}
-            }
-        }
+        scan_stream_lits(stream, true, &mut |text| self.record_text(text));
     }
 }
 
@@ -305,8 +389,8 @@ fn is_sep_replace_args(args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>)
     let (Some(a), Some(b)) = (args.first(), args.get(1)) else {
         return false;
     };
-    (expr_has_char(a, BACKSLASH_CHAR) && expr_has_char(b, SLASH_CHAR))
-        || (expr_has_char(a, SLASH_CHAR) && expr_has_char(b, BACKSLASH_CHAR))
+    let has = |e, c| has_lit_char(c, |f| f.visit_expr(e));
+    (has(a, BACKSLASH_CHAR) && has(b, SLASH_CHAR)) || (has(a, SLASH_CHAR) && has(b, BACKSLASH_CHAR))
 }
 
 struct LitCharFinder {
@@ -324,37 +408,33 @@ impl<'ast> Visit<'ast> for LitCharFinder {
     }
 }
 
-fn expr_has_char(expr: &Expr, target: char) -> bool {
-    let mut finder = LitCharFinder {
+fn has_lit_char(target: char, walk: impl FnOnce(&mut LitCharFinder)) -> bool {
+    let mut f = LitCharFinder {
         target,
         found: false,
     };
-    finder.visit_expr(expr);
-    finder.found
+    walk(&mut f);
+    f.found
 }
 
-fn pat_has_char(pat: &Pat, target: char) -> bool {
-    let mut finder = LitCharFinder {
-        target,
-        found: false,
-    };
-    finder.visit_pat(pat);
-    finder.found
-}
-
-fn tokens_have_char_lit(stream: &proc_macro2::TokenStream, target: char) -> bool {
+fn scan_stream_lits(
+    stream: &proc_macro2::TokenStream,
+    include_str: bool,
+    on_text: &mut impl FnMut(&str),
+) {
     for tt in stream.clone() {
         match tt {
-            TokenTree::Group(g) if tokens_have_char_lit(&g.stream(), target) => return true,
+            TokenTree::Group(g) => scan_stream_lits(&g.stream(), include_str, on_text),
             TokenTree::Literal(lit) => {
-                if let Ok(lc) = syn::parse2::<syn::LitChar>(TokenTree::Literal(lit).into())
-                    && lc.value() == target
-                {
-                    return true;
+                let raw = TokenTree::Literal(lit);
+                if include_str && let Ok(ls) = syn::parse2::<syn::LitStr>(raw.clone().into()) {
+                    on_text(&ls.value());
+                } else if let Ok(lc) = syn::parse2::<syn::LitChar>(raw.into()) {
+                    let mut buf = [0_u8; 4];
+                    on_text(lc.value().encode_utf8(&mut buf));
                 }
             }
             _ => {}
         }
     }
-    false
 }

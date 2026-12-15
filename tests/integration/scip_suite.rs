@@ -648,3 +648,446 @@ fn v61_hygiene_baseline_ratchet_and_lexer_matrix_clear() {
             .any(|s| s.rule_id == "SIG-SECURITY-LEXER-MATRIX-001")
     );
 }
+
+#[test]
+fn r4_attach_hot_fns_runs_after_baseline_diff_and_truncate() {
+    use crate::fixtures::{run_git, write_file};
+    use archgate::audit::{AuditBaselineMode, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let gen_old = |n: usize| {
+        [1, 2, 3, 4, 5, 6]
+            .map(|i| format!("pub fn f_{i}() -> i32 {{\n    {}\n}}\n", n + i))
+            .join("")
+    };
+    let repo = make_temp_crate(
+        "r4_hotfn",
+        &[("src/lib.rs", "pub mod old_a;\npub mod old_b;\n")],
+    );
+    let root = repo.path();
+    run_git(root, &["init"]);
+    run_git(root, &["add", "."]);
+    run_git(root, &["commit", "-m", "init"]);
+    let commit_pair = |a: &str, sa: &str, b: &str, sb: &str, m: &str| {
+        write_file(root, a, sa);
+        write_file(root, b, sb);
+        run_git(root, &["add", "src"]);
+        run_git(root, &["commit", "-m", m]);
+    };
+    for n in 1..=5 {
+        let s = gen_old(n);
+        commit_pair("src/old_a.rs", &s, "src/old_b.rs", &s, &format!("o{n}"));
+    }
+    let paths = WorkspacePaths::new(root, None).unwrap();
+    let base = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::On,
+        ..AuditOptions::default()
+    };
+    let write_opts = AuditOptions {
+        baseline_mode: AuditBaselineMode::Write,
+        unlock_config: true,
+        agent_env: AgentEnv::new(false),
+        ..base.clone()
+    };
+    run_audit(&paths, &write_opts).unwrap();
+    let new_lib = "pub mod old_a;\npub mod old_b;\npub mod new_a;\npub mod new_b;\n";
+    write_file(root, "src/lib.rs", new_lib);
+    for n in 1..=3 {
+        let sa = format!("pub fn hot_na() -> i32 {{\n    {n}\n}}\n");
+        let sb = format!("pub fn hot_nb() -> i32 {{\n    {n}\n}}\n");
+        commit_pair("src/new_a.rs", &sa, "src/new_b.rs", &sb, &format!("n{n}"));
+    }
+    let diff = run_audit(
+        &paths,
+        &AuditOptions {
+            baseline_mode: AuditBaselineMode::Diff,
+            agent_env: AgentEnv::new(true),
+            ..base
+        },
+    )
+    .unwrap();
+    let new_pair = diff
+        .report
+        .shotgun
+        .iter()
+        .find(|f| f.files.iter().any(|p| p == "src/new_a.rs"))
+        .unwrap();
+    assert!(
+        !diff
+            .report
+            .shotgun
+            .iter()
+            .any(|f| f.files.iter().any(|p| p == "src/old_a.rs"))
+    );
+    assert!(
+        new_pair
+            .hot_fns
+            .iter()
+            .any(|h| h.function.starts_with("hot_"))
+    );
+}
+
+#[test]
+fn r4_mod_index_ignores_inline_call_scope_and_resolves_renamed_use() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let a_src = concat!(
+        "use crate::b::make_vec as mv;\n",
+        "fn helper() -> String { String::from(\"ab\") }\n",
+        "pub fn use_local() {\n",
+        "    let _ = crate::b::helper();\n",
+        "    let mut s = helper();\n",
+        "    s.truncate(1);\n",
+        "}\n",
+        "pub fn use_alias() {\n",
+        "    let mut v = mv();\n",
+        "    v.truncate(1);\n",
+        "}\n",
+    );
+    let b_src = "pub fn helper() -> Vec<i32> { vec![1, 2] }\npub fn make_vec() -> Vec<i32> { vec![3, 4] }\n";
+    let repo = make_temp_crate(
+        "r4_mod_idx",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", a_src),
+            ("src/b.rs", b_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let sigs: Vec<_> = res
+        .report
+        .signals
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-POST-TRUNCATE-001" && s.file == "src/a.rs")
+        .collect();
+    assert_eq!(sigs.len(), 1);
+    assert_eq!(sigs[0].line, 10);
+}
+
+#[test]
+fn r4_call_triangle_skips_conditional_early_return_delegate() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let src = concat!(
+        "fn shared_helper(z: i32) -> i32 { z + 1 }\n",
+        "fn delegate_b(z: i32) -> i32 { shared_helper(z) }\n",
+        "pub fn entry(fast: bool, z: i32) -> i32 {\n",
+        "    if fast { return delegate_b(z); }\n",
+        "    shared_helper(z)\n",
+        "}\n",
+    );
+    let repo = make_temp_crate("r4_tri_cond", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !res.report
+            .signals
+            .unwrap()
+            .iter()
+            .any(|s| s.rule_id == "SIG-CALL-TRIANGLE-001")
+    );
+}
+
+#[test]
+fn r4_test_only_import_dedup_pub_use_and_trait_reimport() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let lib = concat!(
+        "pub mod sub;\n",
+        "use std::fmt::Write;\n",
+        "pub fn prod_fn(s: &mut String) {\n",
+        "    let _ = write!(s, \"ok\");\n",
+        "}\n",
+        "use std::collections::BTreeSet;\n",
+        "pub use sub::Api;\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    use std::fmt::Write;\n",
+        "    #[test]\n",
+        "    fn t() {\n",
+        "        let _s: super::BTreeSet<i32> = super::BTreeSet::new();\n",
+        "        let mut b = String::new();\n",
+        "        let _ = write!(&mut b, \"x\");\n",
+        "    }\n",
+        "}\n",
+    );
+    let repo = make_temp_crate(
+        "r4_imp_hyg",
+        &[("src/lib.rs", lib), ("src/sub.rs", "pub struct Api;\n")],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let hygs: Vec<_> = res
+        .report
+        .hygiene
+        .into_iter()
+        .filter(|h| h.kind == "HYG-TEST-ONLY-IMPORT-001")
+        .collect();
+    assert_eq!(hygs.iter().filter(|h| h.symbol == "BTreeSet").count(), 1);
+    assert_eq!(hygs.iter().filter(|h| h.symbol == "Api").count(), 0);
+    assert_eq!(hygs.iter().filter(|h| h.symbol == "Write").count(), 0);
+}
+
+#[test]
+fn r4_scip_lookup_cross_doc_arg_isolation_and_field_leaf() {
+    use archgate::scip::{RawOccurrence, ScipSymbolLookup, ScipTruncateType};
+
+    let sym = |key: &str, name: &str, kind: i32, sig: &str| RawSymbolInformation {
+        symbol: key.to_owned(),
+        kind,
+        display_name: name.to_owned(),
+        signature_documentation: Some(Box::new(RawDocument {
+            text: sig.to_owned(),
+            ..RawDocument::default()
+        })),
+        ..RawSymbolInformation::default()
+    };
+    let occ = |ln: i32, c0: i32, c1: i32, key: &str| RawOccurrence {
+        range: vec![ln, c0, c1],
+        symbol: key.to_owned(),
+        ..RawOccurrence::default()
+    };
+    let raw = RawIndex {
+        documents: vec![
+            RawDocument {
+                relative_path: "src/a.rs".to_owned(),
+                occurrences: vec![
+                    occ(1, 4, 14, "c def/CrossTrait#"),
+                    occ(9, 17, 20, "c def/cfg."),
+                    occ(9, 4, 7, "c def/buf."),
+                    occ(11, 9, 14, "c def/Foo#items."),
+                ],
+                ..RawDocument::default()
+            },
+            RawDocument {
+                relative_path: "src/defs.rs".to_owned(),
+                symbols: vec![
+                    sym(
+                        "c def/CrossTrait#",
+                        "CrossTrait",
+                        53,
+                        "pub trait CrossTrait",
+                    ),
+                    sym("c def/cfg.", "cfg", 0, "let cfg: Vec<u8>"),
+                    sym("c def/buf.", "buf", 0, "let buf: String"),
+                    sym("c def/Foo#items.", "items", 0, "items: Vec<u8>"),
+                ],
+                ..RawDocument::default()
+            },
+        ],
+        ..RawIndex::default()
+    };
+    let mut bytes = Vec::new();
+    raw.encode(&mut bytes).unwrap();
+    let idx = decode_scip_bytes(&bytes).unwrap();
+    let lookup = ScipSymbolLookup::new(&idx);
+    assert_eq!(
+        lookup.classify_use_target_is_trait("src/a.rs", 2, "CrossTrait"),
+        Some(true)
+    );
+    assert_eq!(
+        lookup.resolve_truncate_receiver("src/a.rs", 10, Some("buf"), Some(8)),
+        ScipTruncateType::String
+    );
+    assert_eq!(
+        lookup.resolve_truncate_receiver("src/a.rs", 10, None, Some(8)),
+        ScipTruncateType::String
+    );
+    assert_eq!(
+        lookup.resolve_truncate_receiver("src/a.rs", 12, Some("self.items"), Some(15)),
+        ScipTruncateType::Vec
+    );
+}
+
+#[test]
+fn r4_cmd_swallow_flags_return_ok_none_in_early_and_else() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let src = concat!(
+        "struct St; impl St { fn success(&self) -> bool { true } }\n",
+        "struct Out { status: St }\n",
+        "pub fn f_early(out: Out) -> Result<Option<i32>, &'static str> {\n",
+        "    if out.status.success() { return Ok(Some(1)); }\n",
+        "    return Ok(None);\n",
+        "}\n",
+        "pub fn f_else(out: Out) -> Result<Option<i32>, &'static str> {\n",
+        "    if out.status.success() { Ok(Some(1)) } else { return Ok(None); }\n",
+        "}\n",
+        "pub fn f_err(out: Out) -> Result<Option<i32>, &'static str> {\n",
+        "    if out.status.success() { return Ok(Some(1)); }\n",
+        "    return Err(\"fail\");\n",
+        "}\n",
+    );
+    let repo = make_temp_crate("r4_cmd_ret", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let lines: Vec<usize> = res
+        .report
+        .signals
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-CMD-SWALLOW-001")
+        .map(|s| s.line)
+        .collect();
+    assert_eq!(lines, vec![4, 8]);
+}
+
+#[test]
+fn r4_post_truncate_stmt_expr_reads_and_mut_method_exclusions() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let src = concat!(
+        "fn write_full_log(_v: &[i32]) -> Result<(), ()> { Ok(()) }\n",
+        "pub fn f_log(max: usize) -> Result<(), ()> {\n",
+        "    let mut items = vec![1, 2];\n",
+        "    write_full_log(&items)?;\n",
+        "    items.truncate(max);\n",
+        "    Ok(())\n",
+        "}\n",
+        "pub fn f_cond(max: usize) {\n",
+        "    let mut items = vec![1, 2];\n",
+        "    if items.is_empty() { return; }\n",
+        "    items.truncate(max);\n",
+        "}\n",
+        "pub fn f_push(item: i32, max: usize) {\n",
+        "    let mut outcomes = vec![1, 2];\n",
+        "    let _ = outcomes.push(item);\n",
+        "    outcomes.truncate(max);\n",
+        "}\n",
+    );
+    let repo = make_temp_crate("r4_trunc_flow", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let lines: Vec<usize> = res
+        .report
+        .signals
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-POST-TRUNCATE-001")
+        .map(|s| s.line)
+        .collect();
+    assert_eq!(lines, vec![16]);
+}
+
+#[test]
+fn r4_security_lexer_matrix_scoping_no_cross_mod_or_cross_crate_leak() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let norm = "pub fn parse(s: &str) -> String { for c in s.chars() { if c == '\\\\' {} } s.replace('\\\\', \"/\") }\n";
+    let test_file = concat!(
+        "use r4_lex::{boundary, guard};\n",
+        "#[test]\n",
+        "fn matrix() {\n",
+        "    for sep in [\"\\\\\", \"/\"] {\n",
+        "        for q in [\"\\\"\", \"'\"] { let _ = (guard::parse(sep), q); }\n",
+        "    }\n",
+        "}\n",
+        "#[test]\n",
+        "fn plain() {\n",
+        "    let _ = boundary::parse(\"a\");\n",
+        "}\n",
+    );
+    let repo = make_temp_crate(
+        "r4_lex",
+        &[
+            ("src/lib.rs", "pub mod boundary;\npub mod guard;\n"),
+            ("src/boundary.rs", norm),
+            ("src/guard.rs", norm),
+            ("tests/matrix.rs", test_file),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let files: Vec<String> = res
+        .report
+        .signals
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-SECURITY-LEXER-MATRIX-001")
+        .map(|s| s.file)
+        .collect();
+    assert_eq!(files, vec!["src/boundary.rs".to_owned()]);
+}

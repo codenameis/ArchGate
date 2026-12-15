@@ -4,19 +4,18 @@ use syn::visit::{self, Visit};
 use syn::{Block, Expr, Fields, ImplItem, Item, Stmt, TraitItem, Type};
 
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
-use crate::scip::ScipIndex;
+use crate::scip::ScipSymbolLookup;
 
 use super::mod_index::WorkspaceReturnTable;
 use super::signals::SignalFinding;
-use super::truncate_signal::{
-    LocalType, TruncateFileCtx, analyze_fn_truncate, classify_syn_type, unwrap_expr,
-};
+use super::truncate_flow::unwrap_expr;
+use super::truncate_signal::{LocalType, TruncateFileCtx, analyze_fn_truncate, classify_syn_type};
 
 pub(super) fn inspect_file_expr_signals(
     rel_path: &str,
     ast: &syn::File,
     ret_table: &WorkspaceReturnTable<'_>,
-    scip: Option<&ScipIndex>,
+    scip_lookup: Option<&ScipSymbolLookup<'_>>,
     findings: &mut Vec<SignalFinding>,
     skipped: &mut BTreeSet<String>,
 ) {
@@ -27,7 +26,7 @@ pub(super) fn inspect_file_expr_signals(
     let ctx = TruncateFileCtx {
         rel_path,
         ret_table,
-        scip,
+        scip_lookup,
         struct_fields: &struct_fields,
     };
     inspect_items(&ast.items, &ctx, findings, skipped);
@@ -179,7 +178,8 @@ fn stmt_propagates_error(stmt: &Stmt) -> bool {
                 return;
             }
             match node {
-                Expr::Try(_) | Expr::Return(_) => self.0 = true,
+                Expr::Try(_) => self.0 = true,
+                Expr::Return(ret) => visit::visit_expr_return(self, ret),
                 Expr::Path(ep) if ep.path.segments.last().is_some_and(|s| s.ident == "Err") => {
                     self.0 = true;
                 }

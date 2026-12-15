@@ -168,6 +168,8 @@ pub struct LocalAstSummary {
     #[serde(default)]
     pub reexport_edges: Vec<ReexportEntry>,
     #[serde(default)]
+    pub local_use_bindings: Vec<ReexportEntry>,
+    #[serde(default)]
     pub underscore_uses: Vec<UnderscoreUseFact>,
     #[serde(default)]
     pub test_only_imports: Vec<TestOnlyImportFact>,
@@ -176,5 +178,5 @@ pub struct LocalAstSummary {
     #[serde(default)]
     pub has_metamorphic_matrix_test: bool,
     #[serde(default)]
-    pub test_imported_modules: Vec<String>,
+    pub test_imported_modules: Vec<(String, String)>,
 }

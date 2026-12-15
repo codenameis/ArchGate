@@ -1,3 +1,4 @@
+mod lookup;
 mod proto;
 mod signature;
 
@@ -11,14 +12,15 @@ use thiserror::Error;
 use crate::workspace::{WorkspacePaths, normalize_rel_path};
 
 pub use crate::policy::{NetworkMode as ScipNetworkMode, ToolStrictness as ScipToolStrictness};
+pub use lookup::{
+    ScipSymbolLookup, ScipTruncateType, classify_scip_use_target_is_trait,
+    resolve_scip_truncate_receiver,
+};
 pub use proto::{
     RawDocument, RawIndex, RawMetadata, RawOccurrence, RawRelationship, RawSymbolInformation,
     RawToolInfo,
 };
-pub use signature::{
-    ReceiverAccess, ScipTruncateType, classify_scip_use_target_is_trait, parse_receiver_access,
-    resolve_scip_truncate_receiver,
-};
+pub use signature::{ReceiverAccess, parse_receiver_access};
 
 const SYMBOL_ROLE_DEFINITION: i32 = 0x1;
 const REL_REFERENCE: u8 = 0b0001;

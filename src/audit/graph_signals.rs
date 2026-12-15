@@ -143,7 +143,7 @@ fn append_call_triangles(
             };
             let in_scope =
                 scope_files.is_none_or(|s| s.contains(&a_entry.file) || s.contains(&b_entry.file));
-            if !in_scope || b_id == a_id {
+            if !c_ab.unconditional || !in_scope || b_id == a_id {
                 continue;
             }
             let Some(b_calls) = resolved_calls.get(b_id) else {
@@ -316,7 +316,7 @@ fn append_lexer_matrix_signals(
         .filter(|(_, a)| a.role == FileRole::Prod && a.summary.has_metamorphic_matrix_test)
         .map(|(rel, _)| rel)
         .collect();
-    let covered_test_modules: BTreeSet<String> = graph
+    let covered_test_modules: BTreeSet<(String, String)> = graph
         .files
         .values()
         .filter(|a| a.role == FileRole::Test && a.summary.has_metamorphic_matrix_test)
@@ -337,22 +337,20 @@ fn append_lexer_matrix_signals(
         {
             continue;
         }
-        let linked_test_covers = mod_idx
-            .file_mod
-            .get(rel_path)
-            .is_some_and(|(pkg, mod_path)| {
-                let top = mod_path.split("::").next().unwrap_or(mod_path);
-                let leaf = mod_path.rsplit("::").next().unwrap_or(mod_path);
-                covered_test_modules.contains(top)
-                    || covered_test_modules.contains(leaf)
-                    || ((mod_path == "lib" || mod_path == "main")
-                        && (covered_test_modules.contains(pkg)
-                            || analyzed
-                                .summary
-                                .prod_item_kinds
-                                .iter()
-                                .any(|k| covered_test_modules.contains(&k.name))))
-            });
+        let linked_test_covers =
+            mod_idx
+                .file_mod
+                .get(rel_path)
+                .is_some_and(|(pkg, mod_path)| {
+                    let top = mod_path.split("::").next().unwrap_or(mod_path);
+                    let leaf = mod_path.rsplit("::").next().unwrap_or(mod_path);
+                    covered_test_modules.contains(&(pkg.clone(), top.to_owned()))
+                        || covered_test_modules.contains(&(pkg.clone(), leaf.to_owned()))
+                        || ((mod_path == "lib" || mod_path == "main")
+                            && analyzed.summary.prod_item_kinds.iter().any(|k| {
+                                covered_test_modules.contains(&(pkg.clone(), k.name.clone()))
+                            }))
+                });
         if !linked_test_covers {
             findings.push(SignalFinding {
                 rule_id: "SIG-SECURITY-LEXER-MATRIX-001".to_owned(),
