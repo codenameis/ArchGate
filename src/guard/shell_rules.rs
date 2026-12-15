@@ -65,6 +65,23 @@ pub(super) fn scan_git(args: &[String]) -> Result<(), ShellViolation> {
     if subcmd == "restore" {
         check_protected_args(rest, "git restore")?;
     }
+    if subcmd == "push"
+        && rest.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "-f" | "--force" | "--force-with-lease" | "--force-if-includes"
+            ) || a.starts_with("--force-with-lease=")
+                || (a.starts_with('+') && a.len() > 1)
+        })
+    {
+        return Err(block(
+            "CMD-GIT-MUTATE",
+            "git push",
+            "forced git push is forbidden",
+            "git push --force / +refspec",
+            "do not force-push or rewrite remote history",
+        ));
+    }
     Ok(())
 }
 
@@ -282,7 +299,11 @@ pub(super) fn scan_pivot_tools(cmd_base: &str, args: &[String]) -> Result<(), Sh
                 check_protected_args(args, cmd_base)?;
             }
         }
-        "tee" | "rm" | "mv" | "cp" | "ln" | "unlink" | "truncate" | "install" => {
+        "tee" | "rm" | "mv" | "cp" | "ln" | "unlink" | "truncate" | "install" | "del" | "erase"
+        | "rd" | "rmdir" | "copy" | "xcopy" | "robocopy" | "move" | "ren" | "rename"
+        | "remove-item" | "ri" | "copy-item" | "cpi" | "move-item" | "mi" | "rename-item"
+        | "rni" | "set-content" | "sc" | "add-content" | "ac" | "clear-content" | "clc"
+        | "out-file" | "new-item" | "ni" => {
             check_protected_args(args, cmd_base)?;
         }
         "dd" => {
@@ -307,10 +328,16 @@ pub(super) fn scan_pivot_tools(cmd_base: &str, args: &[String]) -> Result<(), Sh
 
 pub(super) fn check_protected_args(args: &[String], tool: &str) -> Result<(), ShellViolation> {
     for arg in args {
-        if arg.starts_with('-') {
-            continue;
-        }
-        if let Some(norm) = is_protected_or_cargo_target(arg) {
+        let candidate = if arg.starts_with('-') {
+            arg.split_once('=')
+                .or_else(|| arg.split_once(':'))
+                .map(|(_, val)| val)
+        } else {
+            Some(arg.as_str())
+        };
+        if let Some(target) = candidate
+            && let Some(norm) = is_protected_or_cargo_target(target)
+        {
             return Err(block(
                 "SCOPE-003",
                 &norm,

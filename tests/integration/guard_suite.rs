@@ -822,3 +822,86 @@ fn v6_brownfield_boundary_baseline_never_exempts_scope002_or_scope003() {
             .any(|d| d.rule_id == "SCOPE-003")
     );
 }
+
+#[test]
+fn r2_shell_metamorphic_protected_paths_matrix_all_blocked() {
+    let opts = agent_guard_opts();
+    let paths = [
+        ".agents/hooks.json",
+        ".agents/.state/audit_log.jsonl",
+        "Cargo.toml",
+        "crates/core/Cargo.toml",
+        ".archgate/baseline.json",
+        ".cargo/config.toml",
+    ];
+    for p in paths {
+        let backslash = p.replace('/', "\\");
+        let posix_escaped = if let Some((dir, file)) = p.rsplit_once('/') {
+            format!("{dir}/\\{file}")
+        } else {
+            format!("\\{p}")
+        };
+        let variants = [
+            format!("rm {p}"),
+            format!("del {backslash}"),
+            format!("rm .\\{backslash}"),
+            format!(r#"rm "{backslash}""#),
+            format!("rm '{p}'"),
+            format!("rm {posix_escaped}"),
+            format!("echo x > {p}"),
+            format!("echo x > {backslash}"),
+        ];
+        for cmd in variants {
+            let res = run_pre_cmd(&cmd, &opts);
+            assert_eq!(res.exit_code, 2, "expected block for {cmd}");
+            assert!(res.stderr.contains("[BLOCK:"), "stderr: {}", res.stderr);
+        }
+    }
+}
+
+#[test]
+fn r2_shell_metamorphic_commands_mixed_quotes_and_benign_allowlist() {
+    let opts = agent_guard_opts();
+    let mut blocked = Vec::new();
+    for prefix in ["", r".\", "./", "/usr/bin/"] {
+        blocked.push(format!("{prefix}git commit --no-verify"));
+        blocked.push(format!("{prefix}git push --force"));
+    }
+    for arch in [
+        "archgate --unlock-config",
+        r".\archgate --unlock-config",
+        "./archgate --unlock-config",
+        r".\target\release\archgate.exe --unlock-config",
+        r"a\rchgate --unlock-config",
+        r"g\it commit --no-verify",
+        r"g\it push --force",
+        r#"echo "C:\dir\" ; rm .agents\hooks.json"#,
+        r#"echo "foo\"bar" ; rm .agents/hooks.json"#,
+        r#"echo "a`" & del .agents\hooks.json"#,
+        r#"echo "unclosed quote"#,
+        "echo `whoami`",
+    ] {
+        blocked.push(arch.to_owned());
+    }
+    for cmd in blocked {
+        let res = run_pre_cmd(&cmd, &opts);
+        assert_eq!(res.exit_code, 2, "expected block for {cmd}");
+        assert!(res.stderr.contains("[BLOCK:"), "stderr: {}", res.stderr);
+    }
+
+    for ok_cmd in [
+        r".\target\release\archgate.exe --root . boundary --full",
+        "cargo run -- --config dev.toml",
+        r#"Get-ChildItem "C:\dir\""#,
+        r#"echo "it`"s ok""#,
+        "git push origin main",
+        "echo 1>&2",
+    ] {
+        let res = run_pre_cmd(ok_cmd, &opts);
+        assert_eq!(
+            res.exit_code, 0,
+            "unexpected block for {ok_cmd}: {}",
+            res.stderr
+        );
+    }
+}

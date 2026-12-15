@@ -94,8 +94,6 @@ impl Default for GuardOptions {
     }
 }
 
-use serde_json as _;
-
 #[must_use]
 pub fn run_pre_cmd(cmd: &str, opts: &GuardOptions) -> HookOutcome {
     match shell::scan_command(cmd, 0) {

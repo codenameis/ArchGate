@@ -1,6 +1,6 @@
 use super::shell_lex::{
-    Segment, ShellViolation, block, command_basename, detect_unquoted_substitution,
-    is_protected_or_cargo_target, split_segments, strip_inner_quotes,
+    Segment, ShellDialect, ShellViolation, block, command_basename, detect_dialect_substitution,
+    is_protected_or_cargo_target, parse_command_dialect, strip_inner_quotes,
 };
 use super::shell_rules::{
     check_protected_args, check_script_targets, scan_archgate, scan_cargo, scan_git,
@@ -8,6 +8,12 @@ use super::shell_rules::{
 };
 
 const MAX_SCAN_DEPTH: usize = 4;
+const ALL_DIALECTS: [ShellDialect; 3] = [
+    ShellDialect::Posix,
+    ShellDialect::PowerShell,
+    ShellDialect::CmdLiteral,
+];
+const FAST_DIALECTS: [ShellDialect; 1] = [ShellDialect::Posix];
 
 pub(super) fn scan_command(cmd: &str, depth: usize) -> Result<(), ShellViolation> {
     if depth > MAX_SCAN_DEPTH {
@@ -20,18 +26,40 @@ pub(super) fn scan_command(cmd: &str, depth: usize) -> Result<(), ShellViolation
         ));
     }
 
-    if detect_unquoted_substitution(cmd).is_some() {
-        return Err(block(
-            "CMD-SUBST",
-            cmd.trim(),
-            "dynamic command substitution ($(...) or backticks) outside single quotes is forbidden",
-            "unquoted substitution token",
-            "pass explicit literal arguments without shell command substitution",
-        ));
+    let dialects = if !cmd.contains('\\') && !cmd.contains('`') {
+        &FAST_DIALECTS[..]
+    } else {
+        &ALL_DIALECTS[..]
+    };
+
+    let mut any_clean_quote = false;
+    for &dialect in dialects {
+        if detect_dialect_substitution(cmd, dialect).is_some() {
+            return Err(block(
+                "CMD-SUBST",
+                cmd.trim(),
+                "dynamic command substitution ($(...) or backticks) outside single quotes is forbidden",
+                "unquoted substitution token",
+                "pass explicit literal arguments without shell command substitution",
+            ));
+        }
+        let parsed = parse_command_dialect(cmd, dialect);
+        if !parsed.has_unclosed_quote {
+            any_clean_quote = true;
+        }
+        for seg in &parsed.segments {
+            scan_segment(seg, depth)?;
+        }
     }
 
-    for seg in split_segments(cmd) {
-        scan_segment(&seg, depth)?;
+    if !any_clean_quote {
+        return Err(block(
+            "CMD-UNCLOSED-QUOTE",
+            cmd.trim(),
+            "unclosed quote across all supported shell dialects (fail-closed)",
+            "unterminated quote",
+            "close all quoted strings before executing commands",
+        ));
     }
     Ok(())
 }
@@ -195,7 +223,7 @@ fn check_export_env(args: &[String]) -> Result<(), ShellViolation> {
 fn check_redirections(tokens: &[String], cmd_base: &str) -> Result<(), ShellViolation> {
     let mut i = 0;
     while let Some(tok) = tokens.get(i) {
-        if tok == "2>&1" {
+        if matches!(tok.as_str(), "2>&1" | "1>&2" | ">&1" | ">&2") {
             i += 1;
             continue;
         }

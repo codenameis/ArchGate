@@ -28,7 +28,7 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
     let mut pkgs = build_pkg_infos(input.root, input.metadata);
     let file_map = map_files_to_packages(&mut pkgs, input.graph);
 
-    check_workspace_crate_deps(input.metadata, &pkgs, input.policy, &mut diagnostics);
+    check_workspace_crate_deps(input.metadata, input.policy, &mut diagnostics);
     diagnostics.extend(check_crate_cycles(input.metadata));
 
     let mut module_edges = Vec::new();
@@ -381,7 +381,6 @@ fn check_zone_transition(
 
 fn check_workspace_crate_deps(
     metadata: &Metadata,
-    _pkgs: &[PkgInfo],
     policy: &BoundariesPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {

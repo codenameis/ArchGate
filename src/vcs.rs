@@ -14,6 +14,8 @@ use crate::workspace::{
     path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages,
 };
 
+use nogit::is_excluded_vcs_path;
+
 pub fn save_nogit_snapshot(paths: &WorkspacePaths) -> Result<(), VcsError> {
     nogit::save_nogit_snapshot(paths).map_err(VcsError::from)
 }
@@ -402,11 +404,10 @@ fn normalize_rel(rel: &str) -> String {
     normalize_rel_path(rel).trim_end_matches('/').to_owned()
 }
 
-use nogit::is_excluded_vcs_path;
-
 #[cfg(test)]
 mod tests {
-    use super::{deepest_owning_package, is_excluded_vcs_path, normalize_rel};
+    use super::nogit::is_excluded_vcs_path;
+    use super::{deepest_owning_package, normalize_rel};
 
     #[test]
     fn path_normalization_and_owner_matching_work() {

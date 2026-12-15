@@ -573,3 +573,49 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn r2_boundary_snapshot_update_refreshes_context_in_single_call() {
+    use archgate::boundary::{
+        BoundaryMode, BoundaryOptions, ScopeEnforce, SnapshotAction, run_boundary,
+    };
+    use archgate::vcs::{GitMode, save_nogit_snapshot};
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let tmp = make_temp_crate(
+        "snap_update_once",
+        &[("src/lib.rs", "pub fn v() -> i32 { 1 }\n")],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    save_nogit_snapshot(&paths).unwrap();
+
+    let updated = "pub fn v() -> i32 { 2 }\n";
+    write_file(tmp.path(), "src/lib.rs", updated);
+
+    let keep_opts = BoundaryOptions {
+        mode: BoundaryMode::Diff,
+        scope: ScopeEnforce::Off,
+        snapshot: SnapshotAction::Keep,
+        git_mode: GitMode::Auto,
+        agent_env: AgentEnv::new(true),
+        ..BoundaryOptions::default()
+    };
+    let keep_res = run_boundary(&paths, &keep_opts).unwrap();
+    assert!(keep_res.dirty_files.contains("src/lib.rs"));
+
+    let upd_opts = BoundaryOptions {
+        snapshot: SnapshotAction::Update,
+        agent_env: AgentEnv::new(false),
+        ..keep_opts
+    };
+    let upd_res = run_boundary(&paths, &upd_opts).unwrap();
+    assert_eq!(upd_res.exit_code, 0, "{}", upd_res.output);
+    assert!(
+        upd_res.dirty_files.is_empty(),
+        "expected fresh snapshot context with zero dirty files: {:?}",
+        upd_res.dirty_files
+    );
+    let snap_disk =
+        std::fs::read_to_string(tmp.path().join(".archgate/snapshots/src/lib.rs")).unwrap();
+    assert_eq!(snap_disk, updated);
+}

@@ -40,6 +40,8 @@ pub enum CompressorError {
     Toml(#[from] toml::de::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("cargo mutants --list failed (status {status:?}): {output}")]
+    MutantsListFailed { status: Option<i32>, output: String },
     #[error("cargo mutants did not produce outcomes.json at {path}: {stderr}")]
     MutantsOutputMissing { path: PathBuf, stderr: String },
     #[error("command `{cmd}` failed to start: {source}")]
@@ -294,37 +296,66 @@ pub(super) fn execute_mutants_cmd(
     opts: &MutantsOptions,
     retry_filter: Option<&str>,
 ) -> Result<Vec<MutantOutcome>, CompressorError> {
+    execute_mutants_with(diff_path, out_dir, opts, retry_filter, |args| {
+        run_cmd_owned(paths, "cargo", args, None)
+    })
+}
+
+fn execute_mutants_with<F>(
+    diff_path: &Path,
+    out_dir: &Path,
+    opts: &MutantsOptions,
+    retry_filter: Option<&str>,
+    mut run_cargo: F,
+) -> Result<Vec<MutantOutcome>, CompressorError>
+where
+    F: FnMut(&[String]) -> Result<Output, CompressorError>,
+{
     let shard = if retry_filter.is_none() && opts.max_mutants > 0 {
-        let mut list_args = vec![
-            "mutants".to_owned(),
-            "--in-diff".to_owned(),
-            diff_path.to_string_lossy().into_owned(),
-            "--list".to_owned(),
-        ];
+        let diff = diff_path.to_string_lossy().into_owned();
+        let mut list_args = ["mutants", "--in-diff", &diff, "--list"]
+            .map(str::to_owned)
+            .to_vec();
         append_mutants_offline_args(&mut list_args, opts.network);
-        let list_out = run_cmd_owned(paths, "cargo", &list_args, None)?;
-        list_out
-            .status
-            .success()
-            .then(|| {
-                let total = String::from_utf8_lossy(&list_out.stdout)
-                    .lines()
-                    .filter(|line| !line.trim().is_empty())
-                    .count();
-                compute_mutant_cap_shard(total, opts.max_mutants)
-            })
-            .flatten()
+        let list_out = run_cargo(&list_args)?;
+        parse_mutant_list_shard(&list_out, opts.max_mutants)?
     } else {
         None
     };
 
     let args = build_mutants_cmd_args(diff_path, out_dir, opts, retry_filter, shard.as_deref());
-    let out = run_cmd_owned(paths, "cargo", &args, None)?;
-    let mut outcomes = read_mutants_outcomes(out_dir, &out)?;
-    if retry_filter.is_none() && opts.max_mutants > 0 {
-        outcomes.truncate(opts.max_mutants);
+    let out = run_cargo(&args)?;
+    read_mutants_outcomes(out_dir, &out)
+}
+
+fn failure_detail(out: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if !stderr.is_empty() {
+        return stderr;
     }
-    Ok(outcomes)
+    let comb = combined_output(out);
+    if comb.trim().is_empty() {
+        format!("exit status: {}", out.status)
+    } else {
+        comb.trim().to_owned()
+    }
+}
+
+fn parse_mutant_list_shard(
+    list_out: &Output,
+    max_mutants: usize,
+) -> Result<Option<String>, CompressorError> {
+    if !list_out.status.success() {
+        return Err(CompressorError::MutantsListFailed {
+            status: list_out.status.code(),
+            output: failure_detail(list_out),
+        });
+    }
+    let total = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    Ok(compute_mutant_cap_shard(total, max_mutants))
 }
 
 fn compute_mutant_cap_shard(total_mutants: usize, max_mutants: usize) -> Option<String> {
@@ -342,31 +373,21 @@ fn build_mutants_cmd_args(
     retry_filter: Option<&str>,
     shard: Option<&str>,
 ) -> Vec<String> {
-    let mut args = vec![
-        "mutants".to_owned(),
-        "--in-diff".to_owned(),
-        diff_path.to_string_lossy().into_owned(),
-        "-o".to_owned(),
-        out_dir.to_string_lossy().into_owned(),
-        "--timeout".to_owned(),
-        opts.timeout_secs.to_string(),
-    ];
+    let mut args = Vec::with_capacity(14);
+    args.extend(["mutants", "--in-diff"].map(str::to_owned));
+    args.push(diff_path.to_string_lossy().into_owned());
+    args.extend(["-o".to_owned(), out_dir.to_string_lossy().into_owned()]);
+    args.extend(["--timeout".to_owned(), opts.timeout_secs.to_string()]);
     if retry_filter.is_some() {
-        args.push("-j".to_owned());
-        args.push("1".to_owned());
+        args.extend(["-j".to_owned(), "1".to_owned()]);
     } else if let Some(jobs) = opts.jobs {
-        args.push("-j".to_owned());
-        args.push(jobs.to_string());
+        args.extend(["-j".to_owned(), jobs.to_string()]);
     }
     if let Some(re) = retry_filter {
-        args.push("--re".to_owned());
-        args.push(escape_regex_literal(re));
+        args.extend(["--re".to_owned(), escape_regex_literal(re)]);
     }
     if let Some(shard_spec) = shard {
-        args.push("--shard".to_owned());
-        args.push(shard_spec.to_owned());
-        args.push("--sharding".to_owned());
-        args.push("slice".to_owned());
+        args.extend(["--shard", shard_spec, "--sharding", "slice"].map(str::to_owned));
     }
     append_mutants_offline_args(&mut args, opts.network);
     args
@@ -405,20 +426,9 @@ fn read_mutants_outcomes(
     let raw = match std::fs::read_to_string(&target) {
         Ok(raw) => raw,
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let detail = if stderr.is_empty() {
-                let comb = combined_output(out);
-                if comb.trim().is_empty() {
-                    format!("exit status: {}", out.status)
-                } else {
-                    comb.trim().to_owned()
-                }
-            } else {
-                stderr
-            };
             return Err(CompressorError::MutantsOutputMissing {
                 path: target,
-                stderr: detail,
+                stderr: failure_detail(out),
             });
         }
         Err(source) => {
@@ -484,5 +494,89 @@ mod tests {
         );
         assert!(args.windows(2).any(|w| w == ["--shard", "0/4"]));
         assert!(args.windows(2).any(|w| w == ["--sharding", "slice"]));
+    }
+
+    #[test]
+    fn r2_mutants_list_failure_is_fail_closed_and_outcomes_are_never_truncated() {
+        use super::{MutantStatus, execute_mutants_with};
+        use crate::compressor::mutants::evaluate_mutant_outcomes;
+        use crate::compressor::scope::StrictVerifyMode;
+        use crate::graph::WorkspaceGraph;
+
+        let tmp = TempDir::new().unwrap();
+        let diff_path = tmp.path().join("changes.diff");
+        let out_dir = tmp.path().join("out");
+        std::fs::write(&diff_path, "").unwrap();
+        let opts = MutantsOptions {
+            max_mutants: 2,
+            network: NetworkMode::Offline,
+            ..MutantsOptions::default()
+        };
+
+        let list_err = execute_mutants_with(&diff_path, &out_dir, &opts, None, |_| {
+            Ok(Command::new("cargo")
+                .arg("--definitely-invalid-list-flag-r2")
+                .output()
+                .unwrap())
+        })
+        .unwrap_err();
+        match list_err {
+            CompressorError::MutantsListFailed { output, .. } => {
+                assert!(output.contains("unexpected argument"), "output: {output}");
+            }
+            other => panic!("expected MutantsListFailed, got: {other:?}"),
+        }
+
+        let ok_status = Command::new("cargo")
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status;
+        let json_body = serde_json::json!([
+            {"file":"src/lib.rs","function":"f1","replacement":"0","line":1,"status":"caught"},
+            {"file":"src/lib.rs","function":"f2","replacement":"1","line":2,"status":"caught"},
+            {"file":"src/lib.rs","function":"f3","replacement":"2","line":3,"status":"missed"},
+            {"file":"src/lib.rs","function":"f4","replacement":"3","line":4,"status":"timeout"}
+        ])
+        .to_string();
+        let outcomes = execute_mutants_with(&diff_path, &out_dir, &opts, None, |args| {
+            if args.iter().any(|a| a == "--list") {
+                Ok(std::process::Output {
+                    status: ok_status,
+                    stdout: b"m1\nm2\nm3\nm4\n".to_vec(),
+                    stderr: Vec::new(),
+                })
+            } else {
+                std::fs::create_dir_all(&out_dir).unwrap();
+                std::fs::write(out_dir.join("outcomes.json"), &json_body).unwrap();
+                Ok(std::process::Output {
+                    status: ok_status,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        })
+        .unwrap();
+        assert_eq!(outcomes.len(), 4);
+        assert_eq!(
+            outcomes.get(2).map(|o| o.status),
+            Some(MutantStatus::Missed)
+        );
+        assert_eq!(
+            outcomes.get(3).map(|o| o.status),
+            Some(MutantStatus::Timeout)
+        );
+
+        let report = evaluate_mutant_outcomes(
+            &outcomes,
+            &[],
+            "",
+            &WorkspaceGraph::default(),
+            StrictVerifyMode::Strict,
+        );
+        assert_eq!(report.exit_code, 2);
+        assert_eq!(report.evaluated_count, 4);
+        assert_eq!(report.missed.len(), 1);
+        assert_eq!(report.timed_out.len(), 1);
     }
 }

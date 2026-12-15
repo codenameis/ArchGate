@@ -123,6 +123,11 @@ struct CompactReport<'a> {
     raw: Option<&'static str>,
 }
 
+#[derive(Debug)]
+pub(crate) struct BoundaryPermit {
+    _private: (),
+}
+
 pub fn run_boundary(
     paths: &WorkspacePaths,
     opts: &BoundaryOptions,
@@ -135,9 +140,41 @@ pub fn run_boundary_with_baseline(
     opts: &BoundaryOptions,
     baseline_action: BoundaryBaselineAction,
 ) -> Result<BoundaryResult, BoundaryError> {
-    check_boundary_privileges(paths, opts, baseline_action)?;
-    let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
-    run_boundary_with_ctx(paths, opts, baseline_action, &ctx)
+    let (permit, ctx) = prepare_boundary_context(paths, opts, baseline_action)?;
+    run_boundary_with_ctx(paths, opts, baseline_action, &ctx, &permit)
+}
+
+pub(crate) fn prepare_boundary_context(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+) -> Result<(BoundaryPermit, WorkspaceContext), BoundaryError> {
+    prepare_boundary_context_with(
+        paths,
+        opts,
+        baseline_action,
+        vcs::save_nogit_snapshot,
+        vcs::build_workspace_context,
+    )
+}
+
+fn prepare_boundary_context_with<S, B>(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+    mut save_snapshot: S,
+    build_ctx: B,
+) -> Result<(BoundaryPermit, WorkspaceContext), BoundaryError>
+where
+    S: FnMut(&WorkspacePaths) -> Result<(), VcsError>,
+    B: FnOnce(&WorkspacePaths, GitMode, NetworkMode) -> Result<WorkspaceContext, VcsError>,
+{
+    let permit = validate_boundary_privileges(opts, baseline_action)?;
+    if opts.snapshot == SnapshotAction::Update {
+        save_snapshot(paths)?;
+    }
+    let ctx = build_ctx(paths, opts.git_mode, opts.network)?;
+    Ok((permit, ctx))
 }
 
 pub(crate) fn run_boundary_with_ctx(
@@ -145,8 +182,9 @@ pub(crate) fn run_boundary_with_ctx(
     opts: &BoundaryOptions,
     baseline_action: BoundaryBaselineAction,
     ctx: &WorkspaceContext,
+    permit: &BoundaryPermit,
 ) -> Result<BoundaryResult, BoundaryError> {
-    check_boundary_privileges(paths, opts, baseline_action)?;
+    let _ = permit;
 
     let metadata = &ctx.metadata;
     let pkg_summaries = workspace::summarize_packages(metadata);
@@ -323,11 +361,10 @@ fn scope001_diag(file: &str, message: String) -> Diagnostic {
     }
 }
 
-fn check_boundary_privileges(
-    paths: &WorkspacePaths,
+fn validate_boundary_privileges(
     opts: &BoundaryOptions,
     baseline_action: BoundaryBaselineAction,
-) -> Result<(), BoundaryError> {
+) -> Result<BoundaryPermit, BoundaryError> {
     if baseline_action == BoundaryBaselineAction::Write {
         opts.agent_env
             .check_privileged_action(PrivilegedAction::WriteBaseline)?;
@@ -342,9 +379,8 @@ fn check_boundary_privileges(
     if opts.snapshot == SnapshotAction::Update {
         opts.agent_env
             .check_privileged_action(PrivilegedAction::SnapshotUpdate)?;
-        vcs::save_nogit_snapshot(paths)?;
     }
-    Ok(())
+    Ok(BoundaryPermit { _private: () })
 }
 
 fn apply_boundary_baseline(
@@ -377,5 +413,84 @@ fn clear_last_fail_log(path: &std::path::Path) -> Result<(), BoundaryError> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(BoundaryError::Io(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn r2_boundary_permit_is_zero_sized_and_snapshot_runs_once_before_context() {
+        use std::cell::Cell;
+
+        use super::{
+            BoundaryBaselineAction, BoundaryOptions, BoundaryPermit, SnapshotAction,
+            prepare_boundary_context_with, validate_boundary_privileges,
+        };
+        use crate::vcs::GitMode;
+        use crate::workspace::{AgentEnv, WorkspacePaths};
+        use tempfile::TempDir;
+
+        assert_eq!(std::mem::size_of::<BoundaryPermit>(), 0);
+
+        let agent_opts = BoundaryOptions {
+            snapshot: SnapshotAction::Update,
+            agent_env: AgentEnv::new(true),
+            ..BoundaryOptions::default()
+        };
+        assert!(validate_boundary_privileges(&agent_opts, BoundaryBaselineAction::Apply).is_err());
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"snap_once\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+
+        let events: std::cell::RefCell<Vec<&'static str>> = std::cell::RefCell::new(Vec::new());
+        let save_count = Cell::new(0_usize);
+        let update_opts = BoundaryOptions {
+            snapshot: SnapshotAction::Update,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(false),
+            ..BoundaryOptions::default()
+        };
+        let (_permit, _ctx) = prepare_boundary_context_with(
+            &paths,
+            &update_opts,
+            BoundaryBaselineAction::Apply,
+            |p| {
+                save_count.set(save_count.get() + 1);
+                events.borrow_mut().push("save");
+                crate::vcs::save_nogit_snapshot(p)
+            },
+            |p, mode, net| {
+                events.borrow_mut().push("ctx");
+                crate::vcs::build_workspace_context(p, mode, net)
+            },
+        )
+        .unwrap();
+        assert_eq!(save_count.get(), 1);
+        assert_eq!(*events.borrow(), vec!["save", "ctx"]);
+
+        let keep_opts = BoundaryOptions {
+            snapshot: SnapshotAction::Keep,
+            ..update_opts
+        };
+        let keep_saves = Cell::new(0_usize);
+        let _keep_ctx = prepare_boundary_context_with(
+            &paths,
+            &keep_opts,
+            BoundaryBaselineAction::Apply,
+            |_| {
+                keep_saves.set(keep_saves.get() + 1);
+                Ok(())
+            },
+            crate::vcs::build_workspace_context,
+        )
+        .unwrap();
+        assert_eq!(keep_saves.get(), 0);
     }
 }

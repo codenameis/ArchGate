@@ -25,6 +25,13 @@ pub(super) fn block(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellDialect {
+    Posix,
+    PowerShell,
+    CmdLiteral,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Segment {
     pub(super) tokens: Vec<String>,
@@ -32,109 +39,120 @@ pub(super) struct Segment {
     pub(super) raw: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedCommand {
+    pub(super) segments: Vec<Segment>,
+    pub(super) has_unclosed_quote: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ScanDefect {
     CommandSubstitution,
 }
 
-pub(super) fn detect_unquoted_substitution(cmd: &str) -> Option<ScanDefect> {
+pub(super) fn detect_dialect_substitution(cmd: &str, dialect: ShellDialect) -> Option<ScanDefect> {
     let chars: Vec<char> = cmd.chars().collect();
+    match dialect {
+        ShellDialect::Posix => detect_posix_substitution(&chars),
+        ShellDialect::PowerShell => detect_powershell_substitution(&chars),
+        ShellDialect::CmdLiteral => None,
+    }
+}
+
+fn detect_posix_substitution(chars: &[char]) -> Option<ScanDefect> {
     let mut in_single = false;
     let mut in_double = false;
+    let mut open_backtick = false;
     let mut i = 0;
 
     while let Some(&ch) = chars.get(i) {
-        if !in_single && ch == '\\' {
-            i += 2;
-            continue;
-        }
-        if ch == '\'' && !in_double {
-            in_single = !in_single;
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
             i += 1;
             continue;
         }
-        if ch == '"' && !in_single {
+        if ch == '\\' {
+            if !in_double {
+                i += 2;
+                continue;
+            }
+            if let Some(&esc) = chars.get(i + 1)
+                && matches!(esc, '"' | '\\' | '$' | '`' | '\n')
+            {
+                i += 2;
+                continue;
+            }
+        }
+        if ch == '\'' && !in_double {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
             in_double = !in_double;
             i += 1;
             continue;
         }
-        if !in_single {
-            if ch == '`' {
+        if ch == '`' {
+            if open_backtick {
                 return Some(ScanDefect::CommandSubstitution);
             }
-            if ch == '$' && chars.get(i + 1).copied() == Some('(') {
-                return Some(ScanDefect::CommandSubstitution);
-            }
+            open_backtick = true;
+            i += 1;
+            continue;
+        }
+        if ch == '$' && chars.get(i + 1).copied() == Some('(') {
+            return Some(ScanDefect::CommandSubstitution);
         }
         i += 1;
     }
     None
 }
 
-pub(super) fn split_segments(cmd: &str) -> Vec<Segment> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut segments = Vec::new();
-    let mut start = 0_usize;
-    let mut piped_from_prev = false;
+fn detect_powershell_substitution(chars: &[char]) -> Option<ScanDefect> {
     let mut in_single = false;
     let mut in_double = false;
-    let mut i = 0_usize;
+    let mut i = 0;
 
     while let Some(&ch) = chars.get(i) {
-        if !in_single && ch == '\\' {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '`' {
             i += 2;
             continue;
         }
         if ch == '\'' && !in_double {
-            in_single = !in_single;
+            in_single = true;
             i += 1;
             continue;
         }
-        if ch == '"' && !in_single {
+        if ch == '"' {
             in_double = !in_double;
             i += 1;
             continue;
         }
-        if !in_single && !in_double {
-            let next = chars.get(i + 1).copied();
-            let sep_info = match (ch, next) {
-                ('|', Some('|')) | ('&', Some('&')) => Some((2_usize, false)),
-                ('|', _) => Some((1_usize, true)),
-                (';' | '\n', _) => Some((1_usize, false)),
-                _ => None,
-            };
-            if let Some((step, is_pipe)) = sep_info {
-                let slice: String = chars.get(start..i).unwrap_or(&[]).iter().collect();
-                push_segment(&mut segments, &slice, piped_from_prev);
-                piped_from_prev = is_pipe;
-                i += step;
-                start = i;
-                continue;
-            }
+        if ch == '$' && chars.get(i + 1).copied() == Some('(') {
+            return Some(ScanDefect::CommandSubstitution);
         }
         i += 1;
     }
-
-    let tail: String = chars.get(start..).unwrap_or(&[]).iter().collect();
-    push_segment(&mut segments, &tail, piped_from_prev);
-    segments
+    None
 }
 
-fn push_segment(segments: &mut Vec<Segment>, raw_slice: &str, piped_from_prev: bool) {
-    let trimmed = raw_slice.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    segments.push(Segment {
-        tokens: tokenize_words(trimmed),
-        piped_from_prev,
-        raw: trimmed.to_owned(),
-    });
-}
-
-fn tokenize_words(segment: &str) -> Vec<String> {
-    let chars: Vec<char> = segment.chars().collect();
-    let mut tokens = Vec::new();
+pub(super) fn parse_command_dialect(cmd: &str, dialect: ShellDialect) -> ParsedCommand {
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut segments = Vec::new();
+    let mut cur_tokens = Vec::new();
+    let mut has_unclosed_quote = false;
+    let mut seg_start = 0_usize;
+    let mut piped_from_prev = false;
     let mut i = 0_usize;
 
     while let Some(&ch) = chars.get(i) {
@@ -143,113 +161,184 @@ fn tokenize_words(segment: &str) -> Vec<String> {
             continue;
         }
         if let Some((op, step)) = match_operator(&chars, i) {
-            tokens.push(op);
+            cur_tokens.push(op);
             i += step;
             continue;
         }
-        let mut word = String::new();
-        while let Some(&c) = chars.get(i) {
-            if c.is_ascii_whitespace() || match_operator(&chars, i).is_some() {
-                break;
-            }
-            if c == '\'' {
-                i += 1;
-                while let Some(&sc) = chars.get(i) {
-                    i += 1;
-                    if sc == '\'' {
-                        break;
-                    }
-                    word.push(sc);
-                }
-            } else if c == '"' {
-                i += 1;
-                while let Some(&dc) = chars.get(i) {
-                    i += 1;
-                    if dc == '"' {
-                        break;
-                    }
-                    if dc == '\\'
-                        && let Some(&esc) = chars.get(i)
-                    {
-                        if matches!(esc, '"' | '\\' | '$' | '`') {
-                            word.push(esc);
-                            i += 1;
-                        } else {
-                            word.push('\\');
-                        }
-                    } else {
-                        word.push(dc);
-                    }
-                }
-            } else if c == '\\' {
-                i += 1;
-                if let Some(&esc) = chars.get(i) {
-                    if esc != '\n' {
-                        word.push(esc);
-                    }
-                    i += 1;
-                }
-            } else {
-                word.push(c);
-                i += 1;
-            }
+        if let Some((step, is_pipe)) = match_segment_separator(&chars, i) {
+            let raw_slice: String = chars.get(seg_start..i).unwrap_or(&[]).iter().collect();
+            push_parsed_segment(
+                &mut segments,
+                std::mem::take(&mut cur_tokens),
+                &raw_slice,
+                piped_from_prev,
+            );
+            piped_from_prev = is_pipe;
+            i += step;
+            seg_start = i;
+            continue;
         }
-        tokens.push(word);
+        let word = consume_word(&chars, &mut i, dialect, &mut has_unclosed_quote);
+        cur_tokens.push(word);
     }
-    tokens
+
+    let tail_raw: String = chars.get(seg_start..).unwrap_or(&[]).iter().collect();
+    push_parsed_segment(&mut segments, cur_tokens, &tail_raw, piped_from_prev);
+    ParsedCommand {
+        segments,
+        has_unclosed_quote,
+    }
+}
+
+fn push_parsed_segment(
+    segments: &mut Vec<Segment>,
+    tokens: Vec<String>,
+    raw_slice: &str,
+    piped_from_prev: bool,
+) {
+    let trimmed = raw_slice.trim();
+    if tokens.is_empty() && trimmed.is_empty() {
+        return;
+    }
+    segments.push(Segment {
+        tokens,
+        piped_from_prev,
+        raw: trimmed.to_owned(),
+    });
+}
+
+fn match_segment_separator(chars: &[char], idx: usize) -> Option<(usize, bool)> {
+    let c0 = chars.get(idx).copied()?;
+    let c1 = chars.get(idx + 1).copied();
+    match (c0, c1) {
+        ('|', Some('|')) | ('&', Some('&')) => Some((2, false)),
+        ('|', _) => Some((1, true)),
+        ('&', next) if next != Some('>') => Some((1, false)),
+        (';' | '\n', _) => Some((1, false)),
+        _ => None,
+    }
+}
+
+fn consume_word(
+    chars: &[char],
+    idx: &mut usize,
+    dialect: ShellDialect,
+    has_unclosed_quote: &mut bool,
+) -> String {
+    let mut word = String::new();
+    while let Some(&c) = chars.get(*idx) {
+        if c.is_ascii_whitespace()
+            || match_operator(chars, *idx).is_some()
+            || match_segment_separator(chars, *idx).is_some()
+        {
+            break;
+        }
+        if c == '\'' {
+            *idx += 1;
+            let mut closed = false;
+            while let Some(&sc) = chars.get(*idx) {
+                *idx += 1;
+                if sc == '\'' {
+                    closed = true;
+                    break;
+                }
+                word.push(sc);
+            }
+            if !closed {
+                *has_unclosed_quote = true;
+            }
+        } else if c == '"' {
+            *idx += 1;
+            if !consume_double_quoted(chars, idx, dialect, &mut word) {
+                *has_unclosed_quote = true;
+            }
+        } else if (c == '\\' && dialect == ShellDialect::Posix)
+            || (c == '`' && dialect == ShellDialect::PowerShell)
+        {
+            *idx += 1;
+            if let Some(&esc) = chars.get(*idx) {
+                if esc != '\n' {
+                    word.push(esc);
+                }
+                *idx += 1;
+            }
+        } else {
+            word.push(c);
+            *idx += 1;
+        }
+    }
+    word
+}
+
+fn consume_double_quoted(
+    chars: &[char],
+    idx: &mut usize,
+    dialect: ShellDialect,
+    word: &mut String,
+) -> bool {
+    while let Some(&dc) = chars.get(*idx) {
+        *idx += 1;
+        if dc == '"' {
+            return true;
+        }
+        if dialect == ShellDialect::Posix && dc == '\\' {
+            match chars.get(*idx).copied() {
+                Some('\n') => *idx += 1,
+                Some(esc) if matches!(esc, '"' | '\\' | '$' | '`') => {
+                    word.push(esc);
+                    *idx += 1;
+                }
+                _ => word.push('\\'),
+            }
+        } else if dialect == ShellDialect::PowerShell && dc == '`' {
+            if let Some(&esc) = chars.get(*idx) {
+                if esc != '\n' {
+                    word.push(esc);
+                }
+                *idx += 1;
+            }
+        } else {
+            word.push(dc);
+        }
+    }
+    false
 }
 
 fn match_operator(chars: &[char], idx: usize) -> Option<(String, usize)> {
     let c0 = chars.get(idx).copied()?;
     let c1 = chars.get(idx + 1).copied();
     let c2 = chars.get(idx + 2).copied();
+    let c3 = chars.get(idx + 3).copied();
 
-    if c0 == '2' && c1 == Some('>') && c2 == Some('&') && chars.get(idx + 3) == Some(&'1') {
-        return Some(("2>&1".to_owned(), 4));
+    let fixed4 = match (c0, c1, c2, c3) {
+        ('2', Some('>'), Some('&'), Some('1')) => Some(("2>&1", 4)),
+        ('1', Some('>'), Some('&'), Some('2')) => Some(("1>&2", 4)),
+        _ => None,
+    };
+    if let Some((op, step)) = fixed4 {
+        return Some((op.to_owned(), step));
     }
-    if c0 == '2' && c1 == Some('>') && c2 == Some('>') {
-        return Some(("2>>".to_owned(), 3));
-    }
-    if c0 == '2' && c1 == Some('>') && c2 == Some('|') {
-        return Some(("2>|".to_owned(), 3));
-    }
-    if c0 == '2' && c1 == Some('>') {
-        return Some(("2>".to_owned(), 2));
-    }
-    if c0 == '&' && c1 == Some('>') && c2 == Some('>') {
-        return Some(("&>>".to_owned(), 3));
-    }
-    if c0 == '&' && c1 == Some('>') && c2 == Some('|') {
-        return Some(("&>|".to_owned(), 3));
-    }
-    if c0 == '&' && c1 == Some('>') {
-        return Some(("&>".to_owned(), 2));
-    }
-    if c0 == '1' && c1 == Some('>') && c2 == Some('>') {
-        return Some(("1>>".to_owned(), 3));
-    }
-    if c0 == '1' && c1 == Some('>') && c2 == Some('|') {
-        return Some(("1>|".to_owned(), 3));
-    }
-    if c0 == '1' && c1 == Some('>') {
-        return Some(("1>".to_owned(), 2));
-    }
-    if c0 == '<' && c1 == Some('<') && c2 == Some('<') {
-        return Some(("<<<".to_owned(), 3));
-    }
-    if c0 == '<' && c1 == Some('<') {
-        return Some(("<<".to_owned(), 2));
-    }
-    if c0 == '>' && c1 == Some('>') {
-        return Some((">>".to_owned(), 2));
-    }
-    if c0 == '>' && c1 == Some('|') {
-        return Some((">|".to_owned(), 2));
-    }
-    if c0 == '>' {
-        return Some((">".to_owned(), 1));
-    }
-    None
+
+    let op = match (c0, c1, c2) {
+        ('2', Some('>'), Some('>')) => Some(("2>>", 3)),
+        ('2', Some('>'), Some('|')) => Some(("2>|", 3)),
+        ('2', Some('>'), _) => Some(("2>", 2)),
+        ('&', Some('>'), Some('>')) => Some(("&>>", 3)),
+        ('&', Some('>'), Some('|')) => Some(("&>|", 3)),
+        ('&', Some('>'), _) => Some(("&>", 2)),
+        ('1', Some('>'), Some('>')) => Some(("1>>", 3)),
+        ('1', Some('>'), Some('|')) => Some(("1>|", 3)),
+        ('1', Some('>'), _) => Some(("1>", 2)),
+        ('>', Some('&'), Some('1')) => Some((">&1", 3)),
+        ('>', Some('&'), Some('2')) => Some((">&2", 3)),
+        ('<', Some('<'), Some('<')) => Some(("<<<", 3)),
+        ('<', Some('<'), _) => Some(("<<", 2)),
+        ('>', Some('>'), _) => Some((">>", 2)),
+        ('>', Some('|'), _) => Some((">|", 2)),
+        ('>', _, _) => Some((">", 1)),
+        _ => None,
+    };
+    op.map(|(s, step)| (s.to_owned(), step))
 }
 
 fn normalize_shell_path(raw: &str) -> String {
@@ -287,9 +376,9 @@ pub(super) fn is_protected_or_cargo_target(token: &str) -> Option<String> {
 }
 
 pub(super) fn command_basename(token: &str) -> String {
-    let norm = normalize_shell_path(token);
-    let base = norm.rsplit('/').next().unwrap_or(&norm);
-    base.strip_suffix(".exe")
-        .unwrap_or(base)
-        .to_ascii_lowercase()
+    let unquoted = strip_inner_quotes(token);
+    let trimmed = unquoted.trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
 }

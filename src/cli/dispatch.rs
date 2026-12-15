@@ -162,11 +162,15 @@ fn run_fast_cmd(
 ) -> CommandOutput {
     let boundary_opts = args.to_boundary_options(agent_env, offline);
     let fast_opts = args.to_fast_options(agent_env, offline);
-    let ctx = match vcs::build_workspace_context(paths, fast_opts.git_mode, fast_opts.network) {
-        Ok(ctx) => ctx,
+    let (permit, ctx) = match boundary::prepare_boundary_context(
+        paths,
+        &boundary_opts,
+        crate::boundary::BoundaryBaselineAction::Apply,
+    ) {
+        Ok(res) => res,
         Err(err) => return err_output(&format!("error: {err}")),
     };
-    run_fast_pipeline_with_ctx(paths, &boundary_opts, &fast_opts, &ctx)
+    run_fast_pipeline_with_ctx(paths, &boundary_opts, &fast_opts, &ctx, &permit)
 }
 
 fn run_verify_cmd(
@@ -178,11 +182,15 @@ fn run_verify_cmd(
     let boundary_opts = args.to_boundary_options(agent_env, offline);
     let fast_opts = args.to_fast_options(agent_env, offline);
     let verify_opts = args.to_verify_options(agent_env, offline);
-    let ctx = match vcs::build_workspace_context(paths, verify_opts.git_mode, verify_opts.network) {
-        Ok(ctx) => ctx,
+    let (permit, ctx) = match boundary::prepare_boundary_context(
+        paths,
+        &boundary_opts,
+        crate::boundary::BoundaryBaselineAction::Apply,
+    ) {
+        Ok(res) => res,
         Err(err) => return err_output(&format!("error: {err}")),
     };
-    let fast_out = run_fast_pipeline_with_ctx(paths, &boundary_opts, &fast_opts, &ctx);
+    let fast_out = run_fast_pipeline_with_ctx(paths, &boundary_opts, &fast_opts, &ctx, &permit);
     if fast_out.exit_code != 0 {
         return fast_out;
     }
@@ -201,12 +209,14 @@ fn run_fast_pipeline_with_ctx(
     boundary_opts: &BoundaryOptions,
     fast_opts: &FastOptions,
     ctx: &WorkspaceContext,
+    permit: &boundary::BoundaryPermit,
 ) -> CommandOutput {
     let b_res = match boundary::run_boundary_with_ctx(
         paths,
         boundary_opts,
         crate::boundary::BoundaryBaselineAction::Apply,
         ctx,
+        permit,
     ) {
         Ok(res) => res,
         Err(err) => return err_output(&format!("error: {err}")),
