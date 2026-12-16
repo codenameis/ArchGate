@@ -10,6 +10,7 @@ mod shattering;
 mod summary;
 mod test_assertions;
 mod test_checks;
+mod unsafe_facts;
 mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,7 +34,7 @@ pub use summary::{
     DirectCallFact, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary, ModDecl,
     ProdFnFact, ProdItemKindFact, PubStructField, ReexportEntry, RestrictedPubSymbol,
     ReturnTypeKind, RuleViolation, TestOnlyImportFact, TypeMutSummary, UnderscoreUseFact,
-    UnusedParamFact, UseEdge, UseGlobKind,
+    UnsafeSurfaceFact, UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
 };
 
 #[derive(Debug, Error)]
@@ -62,7 +63,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 5;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {

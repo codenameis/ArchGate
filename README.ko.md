@@ -8,7 +8,7 @@
 
 **Rust Edition 2024 워크스페이스를 위한 Zero-LLM, Zero-Network, Fail-Closed 검증 하네스 및 정적 아키텍처 오케스트레이터입니다.**
 
-ArchGate는 아키텍처 계층 경계 검증, 훅 기반 편집 및 명령 차단, 컴파일러와 테스트 진단 압축을 확률적 LLM 컨텍스트 밖으로 꺼내어 단일 네이티브 바이너리(`6.65 MB` 스트립 릴리스 빌드)로 결정론적으로 집행합니다.
+ArchGate는 아키텍처 계층 경계 검증, 훅 기반 편집 및 명령 차단, 컴파일러와 테스트 진단 압축을 확률적 LLM 컨텍스트 밖으로 꺼내어 단일 네이티브 바이너리(`6.65 MB` 스트립 릴리스 빌드)로 결정론적으로 집행합니다. 핵심 목표는 기계적으로 차단 가능한 안티패턴과 AI 에이전트 슬롭을 사전 제거해 코드리뷰 비용을 줄이면서, 사람이 읽는 Rust 코드는 깔끔하고 관용적으로 유지하는 것입니다.
 
 - **대상 에디션:** Rust 2024 (`rustc >= 1.100.1`)
 - **런타임 특성:** LLM 호출 0건, 네트워크 접근 0건, `build.rs` 0건
@@ -25,6 +25,7 @@ ArchGate는 이 검증을 AST(`syn`), 그래프(`petgraph`), SCIP(`rust-analyzer
 1. **실행 전 사전 차단:** `pre-edit` 및 `pre-cmd` 훅이 파일이나 저장소 상태가 바뀌기 전에 메모리에서 정책 위반을 차단함.
 2. **인과 기반 신호 압축:** 통과 시 `OK\n`(`3바이트`)만 출력하고, 실패 시 전체 원본 로그를 `.archgate/last_fail.log`에 저장한 뒤 상한이 적용된 핵심 진단만 반환함.
 3. **정직한 도구 저하 보고:** 선택적 외부 도구(`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`)가 미설치된 경우 추측으로 대체하지 않고 `skipped`에 명시함.
+4. **FFI/SIMD `allow_unsafe` 크레이트 격리 (`v6.2`):** 일반 크레이트는 `unsafe_code = "deny"` 불변식을 강제하고(`ARCH-UNSAFE-001`), 전용 Leaf FFI/SIMD 크레이트(`crates = [...]`)만 필수 안전 린트와 비차단 `SIG-UNSAFE-SURFACE-001` 감사 좌표 추적 하에 `allow_unsafe = true`를 허용함.
 
 ---
 
@@ -204,11 +205,11 @@ archgate audit --full-repo --scip auto --format agent
 | 명령어 | 핵심 역할 | 통과 시 출력 |
 | :--- | :--- | :--- |
 | `init` | 내장 하네스 템플릿 17종 배포 및 드리프트 검사 | JSON 요약 |
-| `boundary` | 크레이트/Zone DAG, `tarjan_scc` 순환, `DDD-001`, Ironclad AST, 잠금 검증 | `OK\n` (3 B) |
+| `boundary` | 크레이트/Zone DAG, `tarjan_scc` 순환, `DDD-001`, `ARCH-UNSAFE-001`, Ironclad AST, 잠금 검증 | `OK\n` (3 B) |
 | `fast` | `boundary`, `cargo fmt --check`, `clippy` JSON, `ast-grep` 실행 | `OK\n` (3 B) |
 | `verify` | `fast`, `nextest`/`test`, `--doc`, `cargo doc` 실행 및 영수증 기록 | `OK\n` (3 B) |
 | `mutants` | `cargo mutants --in-diff` 실행 및 `MUT-001..003` 판정 | `OK\n` (3 B) |
-| `audit` | `COH-001..004`, `SHOTGUN-*`, 위생 검사, 베이스라인 래칫 실행 | 1줄 JSON |
+| `audit` | `COH-001..004`, `SHOTGUN-*`, 위생, `SIG-*` (`SIG-UNSAFE-SURFACE-001`), 베이스라인 래칫 실행 | 1줄 JSON |
 | `deny` | `cargo deny check` 실행 및 실패 시 원본 로그 분리 저장 | `OK\n` (3 B) |
 | `hook` | 고속 `pre-edit`, `pre-cmd`, `post-audit`, `stop` 게이트 | 0 B (무출력) |
 

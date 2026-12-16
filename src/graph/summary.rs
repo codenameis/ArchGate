@@ -146,6 +146,21 @@ pub struct TestOnlyImportFact {
     pub is_late_use: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsafeUsageFact {
+    pub kind: String,
+    pub line: usize,
+    pub symbol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsafeSurfaceFact {
+    pub kind: String,
+    pub line: usize,
+    pub symbol: String,
+    pub has_safety_doc: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
     pub prod_lines: usize,
@@ -179,4 +194,8 @@ pub struct LocalAstSummary {
     pub has_metamorphic_matrix_test: bool,
     #[serde(default)]
     pub test_imported_modules: Vec<(String, String)>,
+    #[serde(default)]
+    pub unsafe_usages: Vec<UnsafeUsageFact>,
+    #[serde(default)]
+    pub unsafe_surfaces: Vec<UnsafeSurfaceFact>,
 }

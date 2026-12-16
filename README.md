@@ -8,7 +8,7 @@
 
 **A zero-LLM, zero-network, fail-closed verification harness and static architecture orchestrator for Rust Edition 2024 workspaces.**
 
-ArchGate moves structural architecture enforcement, dependency-layer checks, hook-based edit/command guards, and compiler/test diagnostics out of probabilistic LLM context windows into a single native binary (`6.65 MB` stripped release build).
+ArchGate moves structural architecture enforcement, dependency-layer checks, hook-based edit/command guards, and compiler/test diagnostics out of probabilistic LLM context windows into a single native binary (`6.65 MB` stripped release build). Its core design eliminates mechanical antipatterns and AI agent slop upfront to slash code-review cost while keeping human-written Rust clean, linear, and idiomatic.
 
 - **Edition:** Rust 2024 (`rustc >= 1.100.1`)
 - **Runtime:** Zero LLM calls, zero network access, zero `build.rs`
@@ -25,6 +25,7 @@ ArchGate compiles those checks into deterministic AST (`syn`), graph (`petgraph`
 1. **Pre-execution containment:** `pre-edit` and `pre-cmd` hooks validate edits in memory before files or repository state change.
 2. **Causal signal compression:** Passing gates emit `OK\n` (`3 bytes`); failing runs spill full raw logs to `.archgate/last_fail.log` and print capped 1-shot diagnostics.
 3. **Honest degradation:** Missing optional binaries (`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`) are explicitly recorded in `skipped` instead of guessed with heuristics.
+4. **Targeted FFI/SIMD `unsafe` isolation (`v6.2`):** Normal crates keep `unsafe_code = "deny"` (`ARCH-UNSAFE-001`), while dedicated Leaf FFI/SIMD crates can opt into `allow_unsafe = true` under mandatory safety-lint enforcement and non-blocking `SIG-UNSAFE-SURFACE-001` audit coordinates.
 
 ---
 
@@ -204,11 +205,11 @@ Zero-config fallback works automatically on Rust crates without `boundaries.toml
 | Command | Primary Role | Pass Output |
 | :--- | :--- | :--- |
 | `init` | Deploy or drift-check 17 embedded harness templates | JSON summary |
-| `boundary` | Enforce crate/zone DAGs, `tarjan_scc` cycles, `DDD-001`, Ironclad AST, diff locks | `OK\n` (3 B) |
+| `boundary` | Enforce crate/zone DAGs, `tarjan_scc` cycles, `DDD-001`, `ARCH-UNSAFE-001`, Ironclad AST, diff locks | `OK\n` (3 B) |
 | `fast` | Run `boundary`, `cargo fmt --check`, `clippy` JSON, and `ast-grep` | `OK\n` (3 B) |
 | `verify` | Run `fast`, `nextest`/`test`, `--doc`, `cargo doc`, and issue receipt | `OK\n` (3 B) |
 | `mutants` | Run `cargo mutants --in-diff` with `MUT-001..003` checks | `OK\n` (3 B) |
-| `audit` | Run `COH-001..004`, `SHOTGUN-*`, hygiene, and baseline ratcheting | 1-line JSON |
+| `audit` | Run `COH-001..004`, `SHOTGUN-*`, hygiene, `SIG-*` (`SIG-UNSAFE-SURFACE-001`), and baseline ratcheting | 1-line JSON |
 | `deny` | Run `cargo deny check` and spill raw logs on failure | `OK\n` (3 B) |
 | `hook` | Fast-path `pre-edit`, `pre-cmd`, `post-audit`, and `stop` gates | 0 B (silent) |
 

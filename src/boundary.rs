@@ -2,6 +2,7 @@ mod arch;
 mod cycles;
 mod layout;
 mod scope;
+mod unsafe_gate;
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -492,5 +493,184 @@ mod tests {
         )
         .unwrap();
         assert_eq!(keep_saves.get(), 0);
+    }
+
+    #[test]
+    fn v62_allow_unsafe_default_compat_and_blocks_unsafe_or_relaxed_lint() {
+        use std::path::Path;
+        use tempfile::TempDir;
+
+        use super::{BoundaryMode, BoundaryOptions, run_boundary};
+        use crate::policy::parse_boundaries_toml;
+        use crate::vcs::GitMode;
+        use crate::workspace::{AgentEnv, WorkspacePaths};
+
+        let write_f = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        };
+        let leg = "[[zones]]\nname = \"app\"\nprofile = \"application\"\nmodules = [\"lib\"]\n";
+        let legacy = parse_boundaries_toml(leg).unwrap();
+        assert!(!legacy.zones[0].allow_unsafe);
+        assert_eq!(legacy.zones[0].crates, Vec::<String>::new());
+
+        let repo = TempDir::new().unwrap();
+        let pkg = "[package]\nname = \"v62_safe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let test_ok = "#[cfg(test)]\nmod t { #[test] fn ok() { let x = 2_i32; let p: *const i32 = &x; let v = unsafe { p.read() }; assert_eq!(v, 2); } }\npub fn ok() {}\n";
+        write_f(repo.path(), "Cargo.toml", pkg);
+        write_f(repo.path(), "src/lib.rs", test_ok);
+        let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+        let opts = BoundaryOptions {
+            mode: BoundaryMode::Full,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..BoundaryOptions::default()
+        };
+        let r0 = run_boundary(&paths, &opts).unwrap();
+        assert_eq!(r0.exit_code, 0, "{}", r0.output);
+
+        write_f(
+            repo.path(),
+            "src/lib.rs",
+            "pub fn bad() { let _ = unsafe { 1_u8 }; }\n",
+        );
+        let ast_bad = run_boundary(&paths, &opts).unwrap();
+        assert_eq!(ast_bad.exit_code, 1);
+        assert!(
+            ast_bad
+                .violations
+                .iter()
+                .any(|d| d.rule_id == "ARCH-UNSAFE-001")
+        );
+
+        write_f(repo.path(), "src/lib.rs", "pub fn ok() {}\n");
+        for lvl in ["allow", "warn"] {
+            let toml = format!("{pkg}[lints.rust]\nunsafe_code = \"{lvl}\"\n");
+            write_f(repo.path(), "Cargo.toml", &toml);
+            let lint_bad = run_boundary(&paths, &opts).unwrap();
+            assert_eq!(lint_bad.exit_code, 1);
+            assert!(
+                lint_bad
+                    .violations
+                    .iter()
+                    .any(|d| d.rule_id == "ARCH-UNSAFE-001")
+            );
+        }
+    }
+
+    #[test]
+    fn v62_allow_unsafe_on_module_zone_is_rejected_by_policy() {
+        use tempfile::TempDir;
+
+        use super::{BoundaryError, BoundaryMode, BoundaryOptions, run_boundary};
+        use crate::policy::PolicyError;
+        use crate::vcs::GitMode;
+        use crate::workspace::{AgentEnv, WorkspacePaths};
+
+        for cfg in [
+            "[[zones]]\nname = \"m\"\nprofile = \"application\"\nmodules = [\"foo\"]\nallow_unsafe = true\n",
+            "[[zones]]\nname = \"x\"\nprofile = \"application\"\ncrates = [\"a\"]\nmodules = [\"b\"]\nallow_unsafe = true\n",
+            "[[zones]]\nname = \"e\"\nprofile = \"application\"\nallow_unsafe = true\n",
+        ] {
+            let repo = TempDir::new().unwrap();
+            std::fs::create_dir_all(repo.path().join("src")).unwrap();
+            std::fs::write(
+                repo.path().join("Cargo.toml"),
+                "[package]\nname = \"v62_rej\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(repo.path().join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            std::fs::write(repo.path().join("boundaries.toml"), cfg).unwrap();
+            let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+            let opts = BoundaryOptions {
+                mode: BoundaryMode::Full,
+                git_mode: GitMode::Off,
+                agent_env: AgentEnv::new(true),
+                ..BoundaryOptions::default()
+            };
+            let err = run_boundary(&paths, &opts).unwrap_err();
+            assert!(matches!(
+                err,
+                BoundaryError::Policy(PolicyError::InvalidPolicy(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn v62_multicrate_allow_unsafe_boundary_dag_and_required_lints() {
+        use std::path::Path;
+        use tempfile::TempDir;
+
+        use super::{BoundaryMode, BoundaryOptions, run_boundary};
+        use crate::policy::check_cargo_toml_lock;
+        use crate::vcs::GitMode;
+        use crate::workspace::{AgentEnv, WorkspacePaths};
+
+        let write_f = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            if let Some(dir) = p.parent() {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            std::fs::write(p, body).unwrap();
+        };
+        let lints = "[lints.rust]\nunsafe_code = \"allow\"\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_must_use = \"deny\"\nunfulfilled_lint_expectations = \"deny\"\n[lints.clippy]\nundocumented_unsafe_blocks = \"deny\"\nmultiple_unsafe_ops_per_block = \"deny\"\nmissing_safety_doc = \"deny\"\ncast_ptr_alignment = \"deny\"\nptr_as_ptr = \"deny\"\nallow_attributes = \"deny\"\nallow_attributes_without_reason = \"deny\"\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\npanic = \"deny\"\ntodo = \"deny\"\nunimplemented = \"deny\"\nunreachable = \"deny\"\n";
+        let simd_ok = format!(
+            "[package]\nname = \"foo-simd\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nfoo-core = {{ path = \"../foo-core\" }}\n{lints}"
+        );
+        let pol = "[[zones]]\nname = \"core\"\nprofile = \"application\"\ncrates = [\"foo-core\"]\n[[zones]]\nname = \"simd\"\nprofile = \"application\"\ncrates = [\"foo-simd\"]\nallow_depends_on = [\"core\"]\nallow_unsafe = true\n";
+        let simd_src = "use foo_core::Val;\nunsafe extern \"C\" { fn ext(v: i32) -> i32; }\npub unsafe trait RawOp { unsafe fn step(&self); }\npub unsafe fn kernel(v: Val) -> i32 { unsafe { ext(v.0) } }\n";
+        let repo = TempDir::new().unwrap();
+        for (rel, body) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/foo-core\", \"crates/foo-simd\"]\nresolver = \"2\"\n",
+            ),
+            ("boundaries.toml", pol),
+            (
+                "crates/foo-core/Cargo.toml",
+                "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("crates/foo-core/src/lib.rs", "pub struct Val(pub i32);\n"),
+            ("crates/foo-simd/Cargo.toml", simd_ok.as_str()),
+            ("crates/foo-simd/src/lib.rs", simd_src),
+        ] {
+            write_f(repo.path(), rel, body);
+        }
+        let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+        let opts = BoundaryOptions {
+            mode: BoundaryMode::Full,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..BoundaryOptions::default()
+        };
+        let ok = run_boundary(&paths, &opts).unwrap();
+        assert_eq!(ok.exit_code, 0, "{}", ok.output);
+        assert_eq!(ok.output, "OK\n");
+
+        for miss in [
+            "undocumented_unsafe_blocks = \"deny\"\n",
+            "allow_attributes = \"deny\"\n",
+        ] {
+            write_f(
+                repo.path(),
+                "crates/foo-simd/Cargo.toml",
+                &simd_ok.replace(miss, ""),
+            );
+            let res = run_boundary(&paths, &opts).unwrap();
+            assert_eq!(res.exit_code, 1);
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|d| d.rule_id == "ARCH-UNSAFE-001")
+            );
+        }
+        let unlocked = simd_ok.replace(
+            "allow_attributes = \"deny\"",
+            "allow_attributes = \"allow\"",
+        );
+        assert!(check_cargo_toml_lock(Some(&simd_ok), &unlocked).is_err());
     }
 }

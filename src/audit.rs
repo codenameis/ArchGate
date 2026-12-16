@@ -321,7 +321,8 @@ fn execute_audit_core(
     scope_files: Option<&BTreeSet<String>>,
     scip_exec: AuditScipExec<'_>,
 ) -> Result<AuditResult, AuditError> {
-    let policy_mode = baseline::resolve_policy_mode_with_metadata(paths, &ctx.metadata)?;
+    let policy = baseline::load_policy_with_metadata(paths, &ctx.metadata)?;
+    let policy_mode = policy.policy_mode;
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
     let scip_lookup = scip_exec.index.map(scip::ScipSymbolLookup::new);
     let stream_ctx = StreamScipCtx {
@@ -330,7 +331,7 @@ fn execute_audit_core(
     };
     let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
         stream_prod_files(paths, graph, &mod_idx, scope_files, stream_ctx);
-    graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
+    graph_signals::append_graph_signals(graph, &mod_idx, &policy, scope_files, &mut signals);
     signals::sort_signals(&mut signals);
     let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
     let hist_opts = GitHistoryOptions {

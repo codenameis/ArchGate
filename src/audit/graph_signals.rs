@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::{DirectCallFact, ProdFnFact, WorkspaceGraph};
-use crate::policy::FileRole;
+use crate::policy::{BoundariesPolicy, FileRole};
 use crate::workspace;
 
 use super::mod_index::{ModKey, ResolvedTarget, WorkspaceModIndex};
@@ -12,6 +12,7 @@ type FnLookupKey = (ModKey, Option<String>, String);
 pub(super) fn append_graph_signals(
     graph: &WorkspaceGraph,
     mod_idx: &WorkspaceModIndex<'_>,
+    policy: &BoundariesPolicy,
     scope_files: Option<&BTreeSet<String>>,
     findings: &mut Vec<SignalFinding>,
 ) {
@@ -19,6 +20,7 @@ pub(super) fn append_graph_signals(
     append_call_triangles(&fn_idx, scope_files, findings);
     append_cqs_effects(&fn_idx, scope_files, findings);
     append_lexer_matrix_signals(graph, mod_idx, scope_files, findings);
+    append_unsafe_surface_signals(graph, mod_idx, policy, scope_files, findings);
 }
 
 struct FnEntry<'a> {
@@ -371,6 +373,126 @@ fn is_cqs_query_name(name: &str) -> bool {
         || name.starts_with("compute_")
 }
 
+fn append_unsafe_surface_signals(
+    graph: &WorkspaceGraph,
+    mod_idx: &WorkspaceModIndex<'_>,
+    policy: &BoundariesPolicy,
+    scope_files: Option<&BTreeSet<String>>,
+    findings: &mut Vec<SignalFinding>,
+) {
+    for (rel_path, analyzed) in &graph.files {
+        if analyzed.role != FileRole::Prod || scope_files.is_some_and(|s| !s.contains(rel_path)) {
+            continue;
+        }
+        let Some((pkg, _)) = mod_idx.file_mod.get(rel_path) else {
+            continue;
+        };
+        if !policy.crate_allows_unsafe(pkg) {
+            continue;
+        }
+        for surf in &analyzed.summary.unsafe_surfaces {
+            findings.push(SignalFinding {
+                rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
+                file: rel_path.clone(),
+                line: surf.line.max(1),
+                detail: format!("{}:{}", surf.kind, surf.symbol),
+                message: format!(
+                    "unsafe boundary `{}` (`{}`) in `allow_unsafe` crate `{pkg}` (safety_doc={})",
+                    surf.kind, surf.symbol, surf.has_safety_doc
+                ),
+            });
+        }
+        for usage in &analyzed.summary.unsafe_usages {
+            if usage.kind == "unsafe_block" {
+                findings.push(SignalFinding {
+                    rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
+                    file: rel_path.clone(),
+                    line: usage.line.max(1),
+                    detail: format!("unsafe_block:{}", usage.symbol),
+                    message: format!(
+                        "`unsafe` block in `{}` inside `allow_unsafe` crate `{pkg}`",
+                        usage.symbol
+                    ),
+                });
+            }
+        }
+    }
+}
+
 fn is_write_named_fn(name: &str) -> bool {
     name.starts_with("save_") || name.starts_with("write_") || name.starts_with("delete_")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn v62_multicrate_allow_unsafe_audit_surface_and_baseline_ratchet() {
+        use crate::audit::{AuditBaselineMode, AuditOptions, AuditScopeMode, run_audit};
+        use crate::scip::ScipMode;
+        use crate::vcs::GitMode;
+        use crate::workspace::{AgentEnv, WorkspacePaths};
+
+        let pol = "[[zones]]\nname=\"core\"\nprofile=\"application\"\ncrates=[\"foo-core\"]\n[[zones]]\nname=\"simd\"\nprofile=\"application\"\ncrates=[\"foo-simd\"]\nallow_depends_on=[\"core\"]\nallow_unsafe=true\n";
+        let s_toml = "[package]\nname=\"foo-simd\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nfoo-core={path=\"../foo-core\"}\n";
+        let s_rs = "unsafe extern \"C\" { fn c_add(x: i32) -> i32; }\npub unsafe trait Ext {}\n/// # Safety\npub unsafe fn run(x: i32) -> i32 { unsafe { c_add(x) } }\n";
+        let c_toml = "[package]\nname=\"foo-core\"\nversion=\"0.1.0\"\nedition=\"2024\"\n";
+        let ws = "[workspace]\nmembers=[\"crates/foo-core\",\"crates/foo-simd\"]\nresolver=\"2\"\n";
+        let repo = tempfile::TempDir::new().unwrap();
+        for (rel, body) in [
+            ("Cargo.toml", ws),
+            ("boundaries.toml", pol),
+            ("crates/foo-core/Cargo.toml", c_toml),
+            (
+                "crates/foo-core/src/lib.rs",
+                "pub fn safe_core(x: i32) -> i32 { x + 1 }\n",
+            ),
+            ("crates/foo-simd/Cargo.toml", s_toml),
+            ("crates/foo-simd/src/lib.rs", s_rs),
+        ] {
+            let p = repo.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+        let run_sigs = |baseline_mode: AuditBaselineMode, agent: bool| -> Vec<String> {
+            let res = run_audit(
+                &paths,
+                &AuditOptions {
+                    scope_mode: AuditScopeMode::FullRepo,
+                    scip_mode: ScipMode::Off,
+                    git_mode: GitMode::Off,
+                    baseline_mode,
+                    unlock_config: !agent,
+                    agent_env: AgentEnv::new(agent),
+                    ..AuditOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(res.exit_code, 0);
+            res.report
+                .signals
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.rule_id == "SIG-UNSAFE-SURFACE-001")
+                .map(|s| format!("{}:{}", s.file, s.detail))
+                .collect()
+        };
+        let sigs = run_sigs(AuditBaselineMode::None, true);
+        assert!(
+            sigs.iter()
+                .all(|s| s.starts_with("crates/foo-simd/src/lib.rs:"))
+        );
+        let joined = sigs.join(",");
+        assert!(
+            joined.contains("extern_block:")
+                && joined.contains("pub_unsafe_trait:")
+                && joined.contains("pub_unsafe_fn:")
+                && joined.contains("unsafe_block:")
+        );
+        assert_eq!(run_sigs(AuditBaselineMode::Write, false), sigs);
+        assert_eq!(
+            run_sigs(AuditBaselineMode::Diff, true),
+            Vec::<String>::new()
+        );
+    }
 }

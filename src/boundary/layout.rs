@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cargo_metadata::Metadata;
 
@@ -11,7 +11,8 @@ use crate::workspace::{path_to_slash_string, strip_windows_verbatim_prefix, work
 pub(super) struct PkgInfo {
     pub(super) name: String,
     pub(super) crate_ident: String,
-    rel_dir: String,
+    pub(super) rel_dir: String,
+    pub(super) manifest_path: PathBuf,
     pub(super) known_mods: BTreeSet<String>,
 }
 
@@ -34,11 +35,11 @@ pub(super) struct ModuleGraphEdge {
 pub(super) fn build_pkg_infos(root: &Path, metadata: &Metadata) -> Vec<PkgInfo> {
     let mut pkgs = Vec::new();
     for pkg in workspace_packages(metadata) {
-        let manifest_dir = strip_windows_verbatim_prefix(
-            pkg.manifest_path
-                .parent()
-                .map_or_else(|| root.to_path_buf(), |p| p.as_std_path().to_path_buf()),
-        );
+        let manifest_path =
+            strip_windows_verbatim_prefix(pkg.manifest_path.as_std_path().to_path_buf());
+        let manifest_dir = manifest_path
+            .parent()
+            .map_or_else(|| root.to_path_buf(), Path::to_path_buf);
         let rel_dir = manifest_dir
             .strip_prefix(root)
             .ok()
@@ -53,6 +54,7 @@ pub(super) fn build_pkg_infos(root: &Path, metadata: &Metadata) -> Vec<PkgInfo> 
             name,
             crate_ident,
             rel_dir,
+            manifest_path,
             known_mods: BTreeSet::new(),
         });
     }
@@ -208,14 +210,5 @@ pub(super) fn resolve_zone<'a>(
     pkg_name: &str,
     component: &str,
 ) -> Option<&'a ZoneConfig> {
-    policy
-        .zones
-        .iter()
-        .find(|z| z.modules.iter().any(|m| m == component))
-        .or_else(|| {
-            policy
-                .zones
-                .iter()
-                .find(|z| z.modules.iter().any(|m| m == pkg_name))
-        })
+    policy.resolve_zone(pkg_name, component)
 }

@@ -61,29 +61,9 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
         let src_zone = resolve_zone(input.policy, &pkg.name, &finfo.top_component);
         if in_scope
             && analyzed.role == FileRole::Prod
-            && let Some(zone) = src_zone
-            && zone.profile == ZoneProfile::DomainModel
+            && src_zone.is_some_and(|z| z.profile == ZoneProfile::DomainModel)
         {
-            for pub_field in &analyzed.summary.pub_struct_pub_fields {
-                diagnostics.push(Diagnostic {
-                    rule_id: "DDD-001".to_owned(),
-                    severity: Severity::Error,
-                    file: rel_path.clone(),
-                    line: pub_field.line,
-                    message: format!(
-                        "domain_model pub struct `{}` exposes pub field `{}`",
-                        pub_field.struct_name, pub_field.field_name
-                    ),
-                    baseline_key: Some(policy::boundary_key(
-                        "DDD-001",
-                        &format!(
-                            "pub_field:{}.{}",
-                            pub_field.struct_name, pub_field.field_name
-                        ),
-                        rel_path,
-                    )),
-                });
-            }
+            check_domain_model_pub_fields(rel_path, analyzed, &mut diagnostics);
         }
 
         if analyzed.role == FileRole::Prod && finfo.is_src_file {
@@ -108,7 +88,45 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
         "module",
         input.scope_files,
     ));
+    super::unsafe_gate::check_unsafe_isolation(
+        &super::unsafe_gate::UnsafeGateInput {
+            root: input.root,
+            policy: input.policy,
+            graph: input.graph,
+            pkgs: &pkgs,
+            file_map: &file_map,
+            scope_files: input.scope_files,
+        },
+        &mut diagnostics,
+    );
     diagnostics
+}
+
+fn check_domain_model_pub_fields(
+    rel_path: &str,
+    analyzed: &AnalyzedFile,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for pub_field in &analyzed.summary.pub_struct_pub_fields {
+        diagnostics.push(Diagnostic {
+            rule_id: "DDD-001".to_owned(),
+            severity: Severity::Error,
+            file: rel_path.to_owned(),
+            line: pub_field.line,
+            message: format!(
+                "domain_model pub struct `{}` exposes pub field `{}`",
+                pub_field.struct_name, pub_field.field_name
+            ),
+            baseline_key: Some(policy::boundary_key(
+                "DDD-001",
+                &format!(
+                    "pub_field:{}.{}",
+                    pub_field.struct_name, pub_field.field_name
+                ),
+                rel_path,
+            )),
+        });
+    }
 }
 
 fn push_arch_diag(
@@ -439,9 +457,11 @@ mod tests {
             name: "L2".to_owned(),
             profile: ZoneProfile::Application,
             modules: vec!["guard".to_owned(), "boundary".to_owned()],
+            crates: Vec::new(),
             allow_depends_on: vec!["L0".to_owned()],
             forbid_crates: Vec::new(),
             allow_intra_zone: false,
+            allow_unsafe: false,
         };
         let mut diags = Vec::new();
         check_zone_transition(

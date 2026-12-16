@@ -60,6 +60,8 @@ pub enum PolicyError {
     },
     #[error("invalid boundaries.toml schema: {0}")]
     InvalidBoundariesToml(#[from] toml::de::Error),
+    #[error("invalid boundaries.toml policy: {0}")]
+    InvalidPolicy(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -90,13 +92,18 @@ fn default_receipt_extra_globs() -> Vec<String> {
 pub struct ZoneConfig {
     pub name: String,
     pub profile: ZoneProfile,
+    #[serde(default)]
     pub modules: Vec<String>,
+    #[serde(default)]
+    pub crates: Vec<String>,
     #[serde(default)]
     pub allow_depends_on: Vec<String>,
     #[serde(default)]
     pub forbid_crates: Vec<String>,
     #[serde(default = "default_true")]
     pub allow_intra_zone: bool,
+    #[serde(default)]
+    pub allow_unsafe: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +118,36 @@ pub struct BoundariesPolicy {
     pub zones: Vec<ZoneConfig>,
 }
 
+impl BoundariesPolicy {
+    #[must_use]
+    pub fn resolve_zone(&self, pkg_name: &str, component: &str) -> Option<&ZoneConfig> {
+        self.zones
+            .iter()
+            .find(|z| z.crates.iter().any(|c| crate_name_matches(c, pkg_name)))
+            .or_else(|| {
+                self.zones
+                    .iter()
+                    .find(|z| z.modules.iter().any(|m| m == component))
+            })
+            .or_else(|| {
+                self.zones
+                    .iter()
+                    .find(|z| z.modules.iter().any(|m| crate_name_matches(m, pkg_name)))
+            })
+    }
+
+    #[must_use]
+    pub fn crate_allows_unsafe(&self, pkg_name: &str) -> bool {
+        self.zones
+            .iter()
+            .any(|z| z.allow_unsafe && z.crates.iter().any(|c| crate_name_matches(c, pkg_name)))
+    }
+}
+
+fn crate_name_matches(declared: &str, pkg_name: &str) -> bool {
+    declared == pkg_name || declared.replace('-', "_") == pkg_name.replace('-', "_")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageTargetSummary {
     pub name: String,
@@ -119,6 +156,14 @@ pub struct PackageTargetSummary {
 
 pub fn parse_boundaries_toml(raw: &str) -> Result<BoundariesPolicy, PolicyError> {
     let mut policy: BoundariesPolicy = toml::from_str(raw)?;
+    for zone in &policy.zones {
+        if zone.allow_unsafe && (!zone.modules.is_empty() || zone.crates.is_empty()) {
+            return Err(PolicyError::InvalidPolicy(format!(
+                "zone `{}` sets `allow_unsafe = true`, which is only allowed on crate-level `crates = [...]` zones (module-level `modules = [...]` is forbidden)",
+                zone.name
+            )));
+        }
+    }
     policy.policy_mode = PolicyMode::Explicit;
     Ok(policy)
 }
@@ -135,9 +180,11 @@ pub fn synthesize_zero_config(packages: &[PackageTargetSummary]) -> BoundariesPo
                 ZoneProfile::AppShell
             },
             modules: vec![pkg.name.clone()],
+            crates: Vec::new(),
             allow_depends_on: Vec::new(),
             forbid_crates: Vec::new(),
             allow_intra_zone: true,
+            allow_unsafe: false,
         })
         .collect();
     BoundariesPolicy {

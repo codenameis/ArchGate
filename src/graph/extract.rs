@@ -26,10 +26,13 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
     let mut mut_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     summary.mod_decls = extract_mod_decls(&ast.items, &mut summary);
-    UseEdgeVisitor {
+    let mut visitor = UseEdgeVisitor {
         out: &mut summary.use_edges,
-    }
-    .visit_file(&ast);
+        unsafe_state: super::unsafe_facts::UnsafeState::default(),
+    };
+    visitor.visit_file(&ast);
+    summary.unsafe_usages = visitor.unsafe_state.usages;
+    summary.unsafe_surfaces = visitor.unsafe_state.surfaces;
     extract_items_info(&ast.items, false, &mut summary, &mut mut_map);
 
     summary.type_mut_summaries = mut_map
@@ -158,6 +161,7 @@ fn extract_impl_info(
 
 struct UseEdgeVisitor<'a> {
     out: &'a mut Vec<UseEdge>,
+    unsafe_state: super::unsafe_facts::UnsafeState,
 }
 
 impl UseEdgeVisitor<'_> {
@@ -199,10 +203,16 @@ impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
         if attrs_have_cfg_test(item_attrs(node).unwrap_or(&[])) {
             return;
         }
+        let saved: super::unsafe_facts::SavedUnsafeScope =
+            super::unsafe_facts::enter_item(&mut self.unsafe_state, node, type_to_ident_name);
         match node {
-            Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => return,
+            Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
+                super::unsafe_facts::leave_item(&mut self.unsafe_state, saved);
+                return;
+            }
             Item::Use(u) => {
                 flatten_use_tree(&u.tree, &[], u.use_token.span.start().line, false, self.out);
+                super::unsafe_facts::leave_item(&mut self.unsafe_state, saved);
                 return;
             }
             Item::Impl(imp) => {
@@ -213,19 +223,24 @@ impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
             _ => {}
         }
         visit::visit_item(self, node);
+        super::unsafe_facts::leave_item(&mut self.unsafe_state, saved);
     }
 
     fn visit_impl_item(&mut self, node: &'ast ImplItem) {
         let is_test = matches!(node, ImplItem::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
         if !is_test && !attrs_have_cfg_test(impl_item_attrs(node).unwrap_or(&[])) {
+            let prev = super::unsafe_facts::enter_impl_item(&mut self.unsafe_state, node);
             visit::visit_impl_item(self, node);
+            super::unsafe_facts::leave_fn_scope(&mut self.unsafe_state, prev);
         }
     }
 
     fn visit_trait_item(&mut self, node: &'ast TraitItem) {
         let is_test = matches!(node, TraitItem::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
         if !is_test && !attrs_have_cfg_test(trait_item_attrs(node).unwrap_or(&[])) {
+            let prev = super::unsafe_facts::enter_trait_item(&mut self.unsafe_state, node);
             visit::visit_trait_item(self, node);
+            super::unsafe_facts::leave_fn_scope(&mut self.unsafe_state, prev);
         }
     }
 
@@ -275,6 +290,13 @@ impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
     fn visit_trait_bound(&mut self, node: &'ast syn::TraitBound) {
         self.record_qualified_path(&node.path);
         visit::visit_trait_bound(self, node);
+    }
+
+    fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            super::unsafe_facts::record_expr_unsafe(node, &mut self.unsafe_state);
+            visit::visit_expr_unsafe(self, node);
+        }
     }
 }
 

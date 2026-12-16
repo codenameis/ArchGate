@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::cohesion::CohesionFinding;
-use crate::policy::{self, PolicyError, PolicyMode};
+use crate::policy::{self, BoundariesPolicy, PolicyError};
 use crate::workspace::{self, WorkspaceError, WorkspacePaths};
 
 use super::hygiene::HygieneFinding;
@@ -137,17 +137,16 @@ fn is_over_baseline_cap(
     *count > max_allowed
 }
 
-pub(super) fn resolve_policy_mode_with_metadata(
+pub(super) fn load_policy_with_metadata(
     paths: &WorkspacePaths,
     metadata: &cargo_metadata::Metadata,
-) -> Result<PolicyMode, PolicyError> {
+) -> Result<BoundariesPolicy, PolicyError> {
     let pkgs = workspace::summarize_packages(metadata);
-    let pol = policy::load_or_synthesize_policy(
+    policy::load_or_synthesize_policy(
         paths.explicit_config.as_deref(),
         &paths.boundaries_toml,
         &pkgs,
-    )?;
-    Ok(pol.policy_mode)
+    )
 }
 
 pub(super) fn extract_coh003_pairs(cohesion: &[CohesionFinding]) -> BTreeSet<(String, String)> {
