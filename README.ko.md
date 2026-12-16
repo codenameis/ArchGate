@@ -26,6 +26,7 @@ ArchGate는 이 검증을 AST(`syn`), 그래프(`petgraph`), SCIP(`rust-analyzer
 2. **인과 기반 신호 압축:** 통과 시 `OK\n`(`3바이트`)만 출력하고, 실패 시 전체 원본 로그를 `.archgate/last_fail.log`에 저장한 뒤 상한이 적용된 핵심 진단만 반환함.
 3. **정직한 도구 저하 보고:** 선택적 외부 도구(`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`)가 미설치된 경우 추측으로 대체하지 않고 `skipped`에 명시함.
 4. **FFI/SIMD `allow_unsafe` 크레이트 격리 (`v6.2`):** 일반 크레이트는 `unsafe_code = "deny"` 불변식을 강제하고(`ARCH-UNSAFE-001`), 전용 Leaf FFI/SIMD 크레이트(`crates = [...]`)만 필수 안전 린트와 비차단 `SIG-UNSAFE-SURFACE-001` 감사 좌표 추적 하에 `allow_unsafe = true`를 허용함.
+5. **스탠드얼론 무흔적 실행 모드 (`archgate scan`):** `boundaries.toml`이나 `.archgate/`, 훅 설정 없이도 대상 저장소 내부에 어떤 파일도 쓰지 않고 Clippy처럼 단독 실행할 수 있음. `boundaries.toml`이 없는 멀티 크레이트 워크스페이스도 Zero-Config로 형제 크레이트 의존성을 자동 합성함.
 
 ---
 
@@ -169,6 +170,22 @@ export ARCHGATE_FULL_SCAN=1
 | `archgate audit` | `--touched-only` | `--full-repo` | `--touched-only` |
 | `archgate hook stop` | diff 경계 검사 | 전체 경계 검사 | `-` |
 
+### 스탠드얼론 무흔적 실행 (`archgate scan`)
+
+대상 저장소 내부에 설정이나 상태 파일을 쓰지 않고 Clippy처럼 독립 실행할 수 있습니다.
+
+```bash
+# 전체 저장소 스탠드얼론 검사 (기본 범위: full, 저장소 내부 쓰기 0건)
+archgate scan path/to/repo
+
+# 변경분 diff 검사, JSON 출력, 외부 베이스라인 지정
+archgate scan . --diff --format json --baseline ~/archgate-baseline.json
+```
+
+- **저장소 무오염:** 대상 저장소 안에 `.archgate/` 디렉터리나 설정 파일을 만들지 않습니다. AST 캐시는 OS 사용자 캐시 디렉터리(Windows: `%LOCALAPPDATA%\archgate\cache\<hash>\ast_cache.json`, Linux/macOS: `$XDG_CACHE_HOME/archgate/cache/<hash>/ast_cache.json`)에 분리 저장되며, `--no-cache` 또는 `--stateless` 지정 시 캐시도 쓰지 않습니다.
+- **기본 전역 검사:** 별도 옵션이 없으면 워크스페이스 전체를 검사하며, `--diff` 지정 시 변경 파일만 검사합니다. 경계 위반이 있으면 종료 코드 `1`로 종료하고, `audit` 좌표만 검출되면 종료 코드 `0`을 유지합니다.
+- **멀티 크레이트 Zero-Config 합성:** `boundaries.toml`이 없는 멀티 크레이트 워크스페이스에서도 형제 크레이트 간 의존성을 자동 합성해 오탐 없이 검증합니다.
+
 ### 기본 워크플로
 
 ```bash
@@ -198,12 +215,15 @@ archgate audit --full-repo --scip auto --format agent
 
 - `--root <DIR>`: 대상 워크스페이스 루트 경로 (기본값: `.`)
 - `--config <FILE>`: 명시적 `boundaries.toml` 경로 (미존재 시 종료 코드 `1`)
+- `--baseline <FILE>`: 외부 `baseline.json` 경로 (스탠드얼론 실행 시 대상 저장소 무오염 유지)
 - `--offline`: Cargo 도구에 `--offline --locked`, `rust-analyzer`에 `CARGO_NET_OFFLINE=true` 강제 주입
+- `--stateless`: 디스크 AST 캐시와 `.archgate/` 로그 및 영수증 기록 비활성화
 
 ### 서브커맨드
 
 | 명령어 | 핵심 역할 | 통과 시 출력 |
 | :--- | :--- | :--- |
+| `scan` | `[PATH]` 대상 스탠드얼론 무흔적 `boundary` + `audit` 검사 실행 (기본 `full`, `--diff` 선택) | 요약 + 좌표 / JSON |
 | `init` | 내장 하네스 템플릿 17종 배포 및 드리프트 검사 | JSON 요약 |
 | `boundary` | 크레이트/Zone DAG, `tarjan_scc` 순환, `DDD-001`, `ARCH-UNSAFE-001`, Ironclad AST, 잠금 검증 | `OK\n` (3 B) |
 | `fast` | `boundary`, `cargo fmt --check`, `clippy` JSON, `ast-grep` 실행 | `OK\n` (3 B) |
@@ -216,6 +236,7 @@ archgate audit --full-repo --scip auto --format agent
 <details>
 <summary>서브커맨드별 상세 플래그</summary>
 
+- `scan`: `[PATH]`, `--diff`, `--no-cache`, `--format <text|json>`, `--checks <all|boundary|audit>`, `--scip <auto|on|off>`, `--git <auto|on|off>`
 - `init`: `--check`, `--dry-run`, `--force`, `--toolchain <VER>`
 - `boundary`: `--diff` | `--full`, `--max-issues <N>`, `--scope <FILE>`, `--lock-tests`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git <auto|on|off>`
 - `fast`: `--workspace`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`

@@ -26,6 +26,7 @@ ArchGate compiles those checks into deterministic AST (`syn`), graph (`petgraph`
 2. **Causal signal compression:** Passing gates emit `OK\n` (`3 bytes`); failing runs spill full raw logs to `.archgate/last_fail.log` and print capped 1-shot diagnostics.
 3. **Honest degradation:** Missing optional binaries (`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`) are explicitly recorded in `skipped` instead of guessed with heuristics.
 4. **Targeted FFI/SIMD `unsafe` isolation (`v6.2`):** Normal crates keep `unsafe_code = "deny"` (`ARCH-UNSAFE-001`), while dedicated Leaf FFI/SIMD crates can opt into `allow_unsafe = true` under mandatory safety-lint enforcement and non-blocking `SIG-UNSAFE-SURFACE-001` audit coordinates.
+5. **Standalone zero-footprint mode (`archgate scan`):** Run `archgate scan [PATH]` like Clippy on any Rust workspace without writing `.archgate/`, `boundaries.toml`, `justfile`, or hooks into the target repository. Multi-crate workspaces without `boundaries.toml` automatically synthesize sibling workspace crate dependencies.
 
 ---
 
@@ -169,6 +170,22 @@ When `ARCHGATE_FULL_SCAN` is truthy (`1`, `true`, `yes`, `on`, `full`), bare com
 | `archgate audit` | `--touched-only` | `--full-repo` | `--touched-only` |
 | `archgate hook stop` | diff boundary | full boundary | `-` |
 
+### Standalone Zero-Footprint Mode (`archgate scan`)
+
+Run ArchGate like Clippy against any target repository without writing configuration or state files inside it:
+
+```bash
+# Full-repo standalone scan (default scope: full; zero repo writes)
+archgate scan path/to/repo
+
+# Diff-only scan for dirty files, JSON output, and an external baseline
+archgate scan . --diff --format json --baseline ~/archgate-baseline.json
+```
+
+- **Zero repository footprint:** Writes no `.archgate/` directory or repository config; AST caches go to the user cache directory (`%LOCALAPPDATA%\archgate\cache\<hash>\ast_cache.json` on Windows, `$XDG_CACHE_HOME/archgate/cache/<hash>/ast_cache.json` on Linux/macOS) unless `--no-cache` or `--stateless` is passed.
+- **Default full scope:** Scans the entire workspace by default; pass `--diff` for changed files only. Hard boundary violations exit `1`, while advisory `audit` findings alone exit `0`.
+- **Zero-config multi-crate synthesis:** Workspaces without `boundaries.toml` automatically resolve sibling workspace crate dependencies without false cross-crate errors.
+
 ### Typical Workflow
 
 ```bash
@@ -198,12 +215,15 @@ Zero-config fallback works automatically on Rust crates without `boundaries.toml
 
 - `--root <DIR>`: Target workspace root (default: `.`)
 - `--config <FILE>`: Explicit `boundaries.toml` path (exits `1` if absent)
+- `--baseline <FILE>`: External `baseline.json` path (keeps target repository untouched in standalone scans)
 - `--offline`: Injects `--offline --locked` into Cargo tools and `CARGO_NET_OFFLINE=true` into `rust-analyzer`
+- `--stateless`: Disables on-disk AST caches and `.archgate/` log or receipt writes
 
 ### Subcommands
 
 | Command | Primary Role | Pass Output |
 | :--- | :--- | :--- |
+| `scan` | Run standalone zero-footprint `boundary` + `audit` scan on `[PATH]` (`full` by default, `--diff` optional) | Summary + coordinates / JSON |
 | `init` | Deploy or drift-check 17 embedded harness templates | JSON summary |
 | `boundary` | Enforce crate/zone DAGs, `tarjan_scc` cycles, `DDD-001`, `ARCH-UNSAFE-001`, Ironclad AST, diff locks | `OK\n` (3 B) |
 | `fast` | Run `boundary`, `cargo fmt --check`, `clippy` JSON, and `ast-grep` | `OK\n` (3 B) |
@@ -216,6 +236,7 @@ Zero-config fallback works automatically on Rust crates without `boundaries.toml
 <details>
 <summary>Detailed Subcommand Flags</summary>
 
+- `scan`: `[PATH]`, `--diff`, `--no-cache`, `--format <text|json>`, `--checks <all|boundary|audit>`, `--scip <auto|on|off>`, `--git <auto|on|off>`
 - `init`: `--check`, `--dry-run`, `--force`, `--toolchain <VER>`
 - `boundary`: `--diff` | `--full`, `--max-issues <N>`, `--scope <FILE>`, `--lock-tests`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git <auto|on|off>`
 - `fast`: `--workspace`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
