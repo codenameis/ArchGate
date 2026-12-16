@@ -88,10 +88,19 @@ impl AgentEnv {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactPersistence {
+    RepoLocal,
+    ExternalCache,
+    Stateless,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePaths {
     pub root: PathBuf,
     pub explicit_config: Option<PathBuf>,
+    pub explicit_baseline: Option<PathBuf>,
+    pub persistence: ArtifactPersistence,
     pub boundaries_toml: PathBuf,
     pub audit_log: PathBuf,
     pub scope_contract: PathBuf,
@@ -112,13 +121,7 @@ impl WorkspacePaths {
             source,
         })?;
         let root = strip_windows_verbatim_prefix(canonical_root);
-        let explicit_config = explicit_config.map(|cfg| {
-            if cfg.is_relative() {
-                root.join(cfg)
-            } else {
-                cfg
-            }
-        });
+        let explicit_config = explicit_config.map(|cfg| resolve_cfg_path(&root, cfg));
         let agents_state = root.join(".agents").join(".state");
         let archgate_dir = root.join(".archgate");
         Ok(Self {
@@ -135,7 +138,60 @@ impl WorkspacePaths {
             nogit_snapshots_dir: archgate_dir.join("snapshots"),
             root,
             explicit_config,
+            explicit_baseline: None,
+            persistence: ArtifactPersistence::RepoLocal,
         })
+    }
+
+    pub fn standalone(
+        root: &Path,
+        explicit_config: Option<PathBuf>,
+        explicit_baseline: Option<PathBuf>,
+        cache_mode: ArtifactPersistence,
+    ) -> Result<Self, WorkspaceError> {
+        let mut paths = Self::new(root, explicit_config)?.with_baseline(explicit_baseline);
+        paths.persistence = match cache_mode {
+            ArtifactPersistence::RepoLocal | ArtifactPersistence::Stateless => {
+                ArtifactPersistence::Stateless
+            }
+            ArtifactPersistence::ExternalCache => match default_user_cache_dir(&paths.root) {
+                Some(cache_dir) => {
+                    paths.ast_cache = cache_dir.join("ast_cache.json");
+                    ArtifactPersistence::ExternalCache
+                }
+                None => ArtifactPersistence::Stateless,
+            },
+        };
+        Ok(paths)
+    }
+
+    #[must_use]
+    pub const fn should_write_ast_cache(&self) -> bool {
+        matches!(
+            self.persistence,
+            ArtifactPersistence::RepoLocal | ArtifactPersistence::ExternalCache
+        )
+    }
+
+    #[must_use]
+    pub const fn should_write_repo_logs(&self) -> bool {
+        matches!(self.persistence, ArtifactPersistence::RepoLocal)
+    }
+
+    #[must_use]
+    pub fn with_baseline(mut self, explicit_baseline: Option<PathBuf>) -> Self {
+        let resolved = explicit_baseline.map(|path| resolve_cfg_path(&self.root, path));
+        if let Some(ref baseline_path) = resolved {
+            self.baseline.clone_from(baseline_path);
+        }
+        self.explicit_baseline = resolved;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_persistence(mut self, persistence: ArtifactPersistence) -> Self {
+        self.persistence = persistence;
+        self
     }
 
     pub fn resolve_jailed_path(&self, raw_path: &Path) -> Result<String, WorkspaceError> {
@@ -254,6 +310,33 @@ fn resolve_existing_prefix(cur: PathBuf, depth: usize) -> Result<PathBuf, Worksp
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(cur),
         Err(source) => Err(WorkspaceError::Io { path: cur, source }),
     }
+}
+
+fn resolve_cfg_path(root: &Path, path: PathBuf) -> PathBuf {
+    if path.is_relative() {
+        root.join(path)
+    } else {
+        path
+    }
+}
+
+fn default_user_cache_dir(canonical_root: &Path) -> Option<PathBuf> {
+    let base = user_cache_root()?;
+    let root_key = integrity::hash_str_prefix16(&canonical_root.to_string_lossy());
+    Some(base.join("archgate").join("cache").join(root_key))
+}
+
+fn user_cache_root() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache"))
 }
 
 fn read_truthy_env(name: &str) -> bool {

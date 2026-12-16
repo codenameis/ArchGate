@@ -127,8 +127,13 @@ pub(crate) fn analyze_workspace_with_metadata(
     paths: &WorkspacePaths,
     metadata: &Metadata,
 ) -> Result<WorkspaceGraph, GraphError> {
+    let persist_cache = paths.should_write_ast_cache();
     let mut state = GraphWalkState {
-        disk_cache: load_ast_cache(&paths.ast_cache)?,
+        disk_cache: if persist_cache {
+            load_ast_cache(&paths.ast_cache)?
+        } else {
+            AstDiskCache::default()
+        },
         parsed_files: BTreeMap::new(),
         reached_prod: BTreeSet::new(),
         reached_test: BTreeSet::new(),
@@ -148,12 +153,14 @@ pub(crate) fn analyze_workspace_with_metadata(
     }
 
     let files = assemble_analyzed_files(&state);
-    state.disk_cache.schema_version = AST_CACHE_SCHEMA_VERSION;
-    state
-        .disk_cache
-        .entries
-        .retain(|rel, _| state.parsed_files.contains_key(rel));
-    workspace::write_json_atomic(&paths.ast_cache, &state.disk_cache)?;
+    if persist_cache {
+        state.disk_cache.schema_version = AST_CACHE_SCHEMA_VERSION;
+        state
+            .disk_cache
+            .entries
+            .retain(|rel, _| state.parsed_files.contains_key(rel));
+        workspace::write_json_atomic(&paths.ast_cache, &state.disk_cache)?;
+    }
     Ok(WorkspaceGraph {
         files,
         cache_hits: state.cache_hits,

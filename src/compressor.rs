@@ -174,13 +174,15 @@ pub(crate) fn run_verify_checks_with_ctx(
     }
 
     clear_fail_log(paths)?;
-    let receipt = VerifiedReceipt {
-        head_oid: paths.read_head_oid()?,
-        tree_sha256: paths.compute_tree_sha256(&policy.receipt_extra_globs)?,
-        policy_mode: policy.policy_mode,
-        passed_checks: vec!["verify".to_owned()],
-    };
-    workspace::write_json_atomic(&paths.verified_receipt, &receipt)?;
+    if paths.should_write_repo_logs() {
+        let receipt = VerifiedReceipt {
+            head_oid: paths.read_head_oid()?,
+            tree_sha256: paths.compute_tree_sha256(&policy.receipt_extra_globs)?,
+            policy_mode: policy.policy_mode,
+            passed_checks: vec!["verify".to_owned()],
+        };
+        workspace::write_json_atomic(&paths.verified_receipt, &receipt)?;
+    }
 
     Ok(CompressorResult {
         exit_code: 0,

@@ -1,0 +1,294 @@
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use clap::{Args, ValueEnum};
+use serde::Serialize;
+
+use crate::audit::{
+    self, AuditBaselineMode, AuditFormat, AuditOptions, AuditReport, AuditScopeMode,
+};
+use crate::boundary::{
+    self, BoundaryBaselineAction, BoundaryMode, BoundaryOptions, ConfigLockRequest, ScopeEnforce,
+    SnapshotAction, ToolStrictness,
+};
+use crate::policy::Diagnostic;
+use crate::vcs;
+use crate::workspace::{AgentEnv, WorkspacePaths};
+
+use super::analysis_args::{CliGitMode, CliScipMode, network_mode};
+
+pub(super) struct ScanOutput {
+    pub(super) exit_code: u8,
+    pub(super) stdout: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ScanFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ScanChecks {
+    All,
+    Boundary,
+    Audit,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct ScanArgs {
+    #[arg(value_name = "PATH")]
+    pub(super) path: Option<PathBuf>,
+    #[arg(long)]
+    diff: bool,
+    #[arg(long)]
+    no_cache: bool,
+    #[arg(long, value_enum, default_value_t = ScanFormat::Text)]
+    format: ScanFormat,
+    #[arg(long, value_enum, default_value_t = ScanChecks::All)]
+    checks: ScanChecks,
+    #[arg(long, value_enum, default_value_t = CliScipMode::Off)]
+    scip: CliScipMode,
+    #[arg(long, value_enum, default_value_t = CliGitMode::Auto)]
+    git: CliGitMode,
+}
+
+impl ScanArgs {
+    pub(super) const fn no_cache(&self) -> bool {
+        self.no_cache
+    }
+}
+
+#[derive(Serialize)]
+struct ScanJsonReport {
+    status: &'static str,
+    root: String,
+    scope: &'static str,
+    boundary_errors: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    boundary_skipped: Vec<String>,
+    boundary: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit: Option<AuditReport>,
+}
+
+pub(super) fn run_scan(
+    paths: &WorkspacePaths,
+    args: &ScanArgs,
+    offline: bool,
+) -> Result<ScanOutput, String> {
+    let git_mode = args.git.into();
+    let net_mode = network_mode(offline);
+    let ctx = vcs::build_workspace_context(paths, git_mode, net_mode)
+        .map_err(|err| format!("error: {err}"))?;
+
+    let (boundary, boundary_skipped) =
+        if matches!(args.checks, ScanChecks::All | ScanChecks::Boundary) {
+            run_scan_boundary(paths, args, &ctx, git_mode, net_mode)
+                .map_err(|err| format!("error: {err}"))?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+    let audit = if matches!(args.checks, ScanChecks::All | ScanChecks::Audit) {
+        Some(
+            run_scan_audit(paths, args, &ctx, git_mode, net_mode)
+                .map_err(|err| format!("error: {err}"))?,
+        )
+    } else {
+        None
+    };
+
+    let boundary_errors = boundary.len();
+    let hard_failed = boundary_errors > 0;
+    let has_audit_issues = audit.as_ref().is_some_and(|rep| rep.status == "issues");
+    let report = ScanJsonReport {
+        status: if hard_failed || has_audit_issues {
+            "issues"
+        } else {
+            "ok"
+        },
+        root: paths.root.display().to_string(),
+        scope: if args.diff { "diff" } else { "full" },
+        boundary_errors,
+        boundary_skipped,
+        boundary,
+        audit,
+    };
+
+    let stdout = match args.format {
+        ScanFormat::Json => {
+            let mut line = serde_json::to_string(&report).map_err(|err| format!("error: {err}"))?;
+            line.push('\n');
+            line
+        }
+        ScanFormat::Text => render_text_report(&report).map_err(|err| format!("error: {err}"))?,
+    };
+
+    Ok(ScanOutput {
+        exit_code: u8::from(hard_failed),
+        stdout,
+    })
+}
+
+fn run_scan_boundary(
+    paths: &WorkspacePaths,
+    args: &ScanArgs,
+    ctx: &vcs::WorkspaceContext,
+    git_mode: crate::vcs::GitMode,
+    net_mode: crate::policy::NetworkMode,
+) -> Result<(Vec<Diagnostic>, Vec<String>), boundary::BoundaryError> {
+    let b_opts = BoundaryOptions {
+        mode: if args.diff {
+            BoundaryMode::Diff
+        } else {
+            BoundaryMode::Full
+        },
+        max_issues: usize::MAX,
+        scope: ScopeEnforce::Off,
+        lock_tests: false,
+        config_lock: ConfigLockRequest::Unlock,
+        snapshot: SnapshotAction::Keep,
+        strict_tools: ToolStrictness::Lenient,
+        network: net_mode,
+        git_mode,
+        agent_env: AgentEnv::new(false),
+    };
+    let res = boundary::run_standalone_boundary_with_ctx(
+        paths,
+        &b_opts,
+        BoundaryBaselineAction::Apply,
+        ctx,
+    )?;
+    Ok((res.violations, res.skipped_tools))
+}
+
+fn run_scan_audit(
+    paths: &WorkspacePaths,
+    args: &ScanArgs,
+    ctx: &vcs::WorkspaceContext,
+    git_mode: crate::vcs::GitMode,
+    net_mode: crate::policy::NetworkMode,
+) -> Result<AuditReport, audit::AuditError> {
+    let a_opts = AuditOptions {
+        scope_mode: if args.diff {
+            AuditScopeMode::TouchedOnly
+        } else {
+            AuditScopeMode::FullRepo
+        },
+        top: 20,
+        max_hygiene: 50,
+        scip_mode: args.scip.into(),
+        baseline_mode: if paths.baseline.is_file() {
+            AuditBaselineMode::Diff
+        } else {
+            AuditBaselineMode::None
+        },
+        git_mode,
+        network: net_mode,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(false),
+        ..AuditOptions::default()
+    };
+    let res = audit::run_audit_with_ctx(paths, &a_opts, ctx)?;
+    Ok(res.report)
+}
+
+fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error> {
+    let (coh_n, shot_n, hyg_n, sig_n) = report.audit.as_ref().map_or((0, 0, 0, 0), |a| {
+        (
+            a.cohesion.len(),
+            a.shotgun.len(),
+            a.hygiene.len(),
+            a.signals.as_ref().map_or(0, Vec::len),
+        )
+    });
+
+    let mut out = String::new();
+    writeln!(
+        out,
+        "archgate scan: status={} root={} scope={} boundary={} cohesion={} shotgun={} hygiene={} signals={}",
+        report.status,
+        report.root,
+        report.scope,
+        report.boundary_errors,
+        coh_n,
+        shot_n,
+        hyg_n,
+        sig_n,
+    )?;
+
+    if !report.boundary.is_empty() {
+        writeln!(out, "[boundary]")?;
+        for d in &report.boundary {
+            writeln!(
+                out,
+                "  - [{}] {}:{} - {}",
+                d.rule_id, d.file, d.line, d.message
+            )?;
+        }
+    }
+
+    if let Some(audit) = &report.audit {
+        render_audit_sections(&mut out, audit)?;
+    }
+
+    if !report.boundary_skipped.is_empty() {
+        writeln!(out, "[skipped]")?;
+        for item in &report.boundary_skipped {
+            writeln!(out, "  - {item}")?;
+        }
+    }
+
+    Ok(out)
+}
+
+fn render_audit_sections(out: &mut String, audit: &AuditReport) -> Result<(), std::fmt::Error> {
+    if !audit.cohesion.is_empty() {
+        writeln!(out, "[cohesion]")?;
+        for f in &audit.cohesion {
+            writeln!(out, "  - [{}] {}", f.rule_id(), f.primary_file())?;
+        }
+    }
+    if !audit.shotgun.is_empty() {
+        writeln!(out, "[shotgun]")?;
+        for f in &audit.shotgun {
+            writeln!(
+                out,
+                "  - [{}] {} (score={:.1}, co_changes={})",
+                f.rule_id,
+                f.files.join(", "),
+                f.score,
+                f.co_change_count
+            )?;
+        }
+    }
+    if !audit.hygiene.is_empty() {
+        writeln!(out, "[hygiene]")?;
+        for f in &audit.hygiene {
+            writeln!(
+                out,
+                "  - [{}] {}:{} ({}) - {}",
+                f.kind, f.file, f.line, f.symbol, f.message
+            )?;
+        }
+    }
+    if let Some(signals) = &audit.signals
+        && !signals.is_empty()
+    {
+        writeln!(out, "[signals]")?;
+        for f in signals {
+            writeln!(
+                out,
+                "  - [{}] {}:{} ({}) - {}",
+                f.rule_id, f.file, f.line, f.detail, f.message
+            )?;
+        }
+    }
+    if !audit.skipped.is_empty() {
+        writeln!(out, "[audit_skipped]")?;
+        for item in &audit.skipped {
+            writeln!(out, "  - {item}")?;
+        }
+    }
+    Ok(())
+}

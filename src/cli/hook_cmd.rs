@@ -13,6 +13,7 @@ use crate::vcs::GitMode;
 use crate::workspace::{AgentEnv, WorkspacePaths};
 
 use super::args::{HookArgs, HookCommand};
+use super::hook_antigravity::{self, AntigravityEnvelope};
 
 pub(super) fn run_hook<R: Read>(
     root: &Path,
@@ -23,31 +24,31 @@ pub(super) fn run_hook<R: Read>(
 ) -> HookOutcome {
     let code = args.block_exit_code();
     let opts = args.to_guard_options(AgentEnv::from_process_env());
+    let raw = match read_hook_input(args.input_path(), stdin, code) {
+        Ok(text) => text,
+        Err(outcome) => return outcome,
+    };
+
+    if let Some(env) = hook_antigravity::parse_envelope(&raw) {
+        let eff_root = hook_antigravity::resolve_effective_root(root, &env);
+        let outcome = run_antigravity_hook(&eff_root, config, offline, args, &env, opts);
+        return hook_antigravity::format_outcome(args.event(), &outcome);
+    }
 
     match args.event() {
-        HookCommand::PreCmd => {
-            let raw = match read_hook_input(args.input_path(), stdin, code) {
-                Ok(text) => text,
-                Err(outcome) => return outcome,
-            };
-            match extract_pre_cmd(&raw, code) {
-                Ok(cmd) => guard::run_pre_cmd(&cmd, &opts),
-                Err(outcome) => outcome,
-            }
-        }
+        HookCommand::PreCmd => match extract_pre_cmd(&raw, code) {
+            Ok(cmd) => guard::run_pre_cmd(&cmd, &opts),
+            Err(outcome) => outcome,
+        },
         HookCommand::PreEdit => {
             let paths = match WorkspacePaths::new(root, None) {
                 Ok(p) => p,
                 Err(err) => return block_root_err(code, root, &err),
             };
-            let raw = match read_hook_input(args.input_path(), stdin, code) {
-                Ok(text) => text,
-                Err(outcome) => return outcome,
-            };
             let payload = unwrap_tool_input_json_if_wrapped(&raw);
             guard::run_pre_edit(&paths, &payload, &opts)
         }
-        HookCommand::PostAudit => run_post_audit_hook(root, args, stdin, code),
+        HookCommand::PostAudit => run_post_audit_raw(root, &raw, code),
         HookCommand::Stop => {
             let stop_boundary_mode = if opts.agent_env.is_full_scan() {
                 BoundaryMode::Full
@@ -59,14 +60,119 @@ pub(super) fn run_hook<R: Read>(
     }
 }
 
-fn run_post_audit_hook<R: Read>(root: &Path, args: &HookArgs, stdin: R, code: u8) -> HookOutcome {
+fn run_antigravity_hook(
+    eff_root: &Path,
+    config: Option<&PathBuf>,
+    offline: bool,
+    args: &HookArgs,
+    env: &AntigravityEnvelope,
+    opts: guard::GuardOptions,
+) -> HookOutcome {
+    let code = args.block_exit_code();
+    match args.event() {
+        HookCommand::PreCmd => {
+            let cmds = match hook_antigravity::extract_commands(env) {
+                Ok(list) => list,
+                Err(msg) => {
+                    return HookOutcome::block(
+                        code,
+                        "HOOK_PAYLOAD_INVALID",
+                        "<payload>",
+                        "invalid Antigravity pre-cmd JSON payload",
+                        &msg,
+                        "provide toolCall.args with CommandLine or commands",
+                    );
+                }
+            };
+            for cmd in cmds {
+                let outcome = guard::run_pre_cmd(&cmd, &opts);
+                if outcome.exit_code != 0 {
+                    return outcome;
+                }
+            }
+            HookOutcome::allow()
+        }
+        HookCommand::PreEdit => run_antigravity_pre_edit(eff_root, env, opts, code),
+        HookCommand::PostAudit => run_antigravity_post_audit(eff_root, env, code),
+        HookCommand::Stop => {
+            let mode = if opts.agent_env.is_full_scan() {
+                BoundaryMode::Full
+            } else {
+                BoundaryMode::Diff
+            };
+            run_stop_hook(eff_root, config, offline, code, mode)
+        }
+    }
+}
+
+fn run_antigravity_pre_edit(
+    eff_root: &Path,
+    env: &AntigravityEnvelope,
+    opts: guard::GuardOptions,
+    code: u8,
+) -> HookOutcome {
+    let paths = match WorkspacePaths::new(eff_root, None) {
+        Ok(p) => p,
+        Err(err) => return block_root_err(code, eff_root, &err),
+    };
+    let edits = match hook_antigravity::normalize_edits(env, &paths.root) {
+        Ok(list) => list,
+        Err(msg) => {
+            return HookOutcome::block(
+                code,
+                "HOOK_PAYLOAD_INVALID",
+                "<payload>",
+                "invalid Antigravity pre-edit JSON payload",
+                &msg,
+                "provide toolCall.args with TargetFile/Path and edit content",
+            );
+        }
+    };
+    let payloads: Vec<String> = edits.into_iter().filter_map(|e| e.payload_json).collect();
+    match payloads.as_slice() {
+        [] => HookOutcome::allow(),
+        [single] => guard::run_pre_edit(&paths, single, &opts),
+        batch => guard::run_pre_edit_batch(&paths, batch, &opts),
+    }
+}
+
+fn run_antigravity_post_audit(eff_root: &Path, env: &AntigravityEnvelope, code: u8) -> HookOutcome {
+    let paths = match WorkspacePaths::new(eff_root, None) {
+        Ok(p) => p,
+        Err(err) => return block_root_err(code, eff_root, &err),
+    };
+    let post_paths = match hook_antigravity::extract_post_paths(env, &paths.root) {
+        Ok(list) => list,
+        Err(msg) => {
+            return HookOutcome::block(
+                code,
+                "HOOK_PAYLOAD_INVALID",
+                "<payload>",
+                "invalid Antigravity post-audit JSON payload",
+                &msg,
+                "provide toolCall.args with TargetFile/Path",
+            );
+        }
+    };
+    for raw_path in post_paths {
+        if let Err(err) = guard::record_post_audit(&paths, Path::new(&raw_path)) {
+            return HookOutcome::block(
+                code,
+                "HOOK_AUDIT_ERROR",
+                &raw_path,
+                "failed to record post-edit audit log entry",
+                &err.to_string(),
+                "ensure target path resides inside the workspace root",
+            );
+        }
+    }
+    HookOutcome::allow()
+}
+
+fn run_post_audit_raw(root: &Path, raw: &str, code: u8) -> HookOutcome {
     let paths = match WorkspacePaths::new(root, None) {
         Ok(p) => p,
         Err(err) => return block_root_err(code, root, &err),
-    };
-    let raw = match read_hook_input(args.input_path(), stdin, code) {
-        Ok(text) => text,
-        Err(outcome) => return outcome,
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {

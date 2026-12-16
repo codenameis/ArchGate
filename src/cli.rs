@@ -1,10 +1,12 @@
 mod analysis_args;
 mod args;
 mod dispatch;
+mod hook_antigravity;
 mod hook_cmd;
+mod scan_cmd;
 
 use std::ffi::OsString;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -17,15 +19,35 @@ pub fn run() -> ExitCode {
     let stderr = std::io::stderr();
     let mut out_buf = BufWriter::new(stdout.lock());
     let mut err_buf = BufWriter::new(stderr.lock());
-    run_with_io(
+    let stdin_lock = stdin.lock();
+    let is_tty = stdin_lock.is_terminal();
+    run_with_io_tty(
         std::env::args_os(),
-        stdin.lock(),
+        stdin_lock,
+        is_tty,
         &mut out_buf,
         &mut err_buf,
     )
 }
 
 pub fn run_with_io<I, T, R, W1, W2>(args: I, stdin: R, stdout: &mut W1, stderr: &mut W2) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    R: Read,
+    W1: Write,
+    W2: Write,
+{
+    run_with_io_tty(args, stdin, false, stdout, stderr)
+}
+
+fn run_with_io_tty<I, T, R, W1, W2>(
+    args: I,
+    stdin: R,
+    stdin_is_tty: bool,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> ExitCode
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -51,13 +73,30 @@ where
 
     let (code, out_str, err_str) = match cli.command() {
         Command::Hook(hook_args) => {
-            let outcome =
-                hook_cmd::run_hook(cli.root(), cli.config(), cli.offline(), hook_args, stdin);
+            let outcome = if stdin_is_tty && hook_args.event() == args::HookCommand::Stop {
+                hook_cmd::run_hook(
+                    cli.root(),
+                    cli.config(),
+                    cli.offline(),
+                    hook_args,
+                    std::io::empty(),
+                )
+            } else {
+                hook_cmd::run_hook(cli.root(), cli.config(), cli.offline(), hook_args, stdin)
+            };
             (outcome.exit_code, outcome.stdout, outcome.stderr)
         }
         other => {
-            let out =
-                dispatch::run_subcommand(cli.root(), cli.config().cloned(), cli.offline(), other);
+            let out = dispatch::run_subcommand(
+                &dispatch::GlobalCliOpts {
+                    root: cli.root(),
+                    config: cli.config().cloned(),
+                    baseline: cli.baseline().cloned(),
+                    offline: cli.offline(),
+                    stateless: cli.stateless(),
+                },
+                other,
+            );
             (
                 out.exit_code(),
                 out.stdout().to_owned(),

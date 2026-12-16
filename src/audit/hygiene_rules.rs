@@ -155,6 +155,11 @@ fn append_harness_orphans(
     paths: &WorkspacePaths,
     findings: &mut Vec<HygieneFinding>,
 ) -> Result<(), WorkspaceError> {
+    if !paths.root.join(".agents/hooks.json").is_file()
+        && !paths.root.join("boundaries.toml").is_file()
+    {
+        return Ok(());
+    }
     let agents_dir = paths.root.join(".agents");
     if !agents_dir.is_dir() {
         return Ok(());
@@ -176,7 +181,10 @@ fn append_harness_orphans(
             continue;
         };
         let rel = path_to_slash_string(rel_raw)?;
-        if !managed.contains(rel.as_str()) && !rel.starts_with(".agents/.state/") {
+        if !managed.contains(rel.as_str())
+            && !rel.starts_with(".agents/.state/")
+            && !rel.starts_with(".agents/skills/")
+        {
             findings.push(simple_hyg(
                 "HYG-HARNESS-ORPHAN-001",
                 &rel,

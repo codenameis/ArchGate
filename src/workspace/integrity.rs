@@ -112,6 +112,14 @@ pub fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[must_use]
+pub(super) fn hash_str_prefix16(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    let hex = encode_hex(&hasher.finalize());
+    hex.chars().take(16).collect()
+}
+
 pub(super) fn read_head_oid(root: &Path) -> Result<String, WorkspaceError> {
     let dot_git = root.join(".git");
     let Some(git_dir) = resolve_git_dir(root, &dot_git)? else {

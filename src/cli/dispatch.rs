@@ -7,10 +7,21 @@ use crate::boundary::{self, BoundaryOptions};
 use crate::compressor::{self, FastOptions};
 use crate::scaffold::{self, ScaffoldMode};
 use crate::vcs::{self, WorkspaceContext};
-use crate::workspace::{AgentEnv, PrivilegedAction, WorkspacePaths};
+use crate::workspace::{
+    AgentEnv, ArtifactPersistence, PrivilegedAction, WorkspacePaths, strip_windows_verbatim_prefix,
+};
 
 use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
 use super::args::{BoundaryArgs, Command, InitArgs};
+use super::scan_cmd;
+
+pub(super) struct GlobalCliOpts<'a> {
+    pub(super) root: &'a Path,
+    pub(super) config: Option<PathBuf>,
+    pub(super) baseline: Option<PathBuf>,
+    pub(super) offline: bool,
+    pub(super) stateless: bool,
+}
 
 pub(super) struct CommandOutput {
     exit_code: u8,
@@ -19,6 +30,14 @@ pub(super) struct CommandOutput {
 }
 
 impl CommandOutput {
+    const fn new(exit_code: u8, stdout: String, stderr: String) -> Self {
+        Self {
+            exit_code,
+            stdout,
+            stderr,
+        }
+    }
+
     pub(super) const fn exit_code(&self) -> u8 {
         self.exit_code
     }
@@ -39,39 +58,38 @@ struct InitSummary {
     skipped: Vec<String>,
 }
 
-pub(super) fn run_subcommand(
-    root: &Path,
-    config: Option<PathBuf>,
-    offline: bool,
-    command: &Command,
-) -> CommandOutput {
-    let mut paths = match WorkspacePaths::new(root, config) {
-        Ok(p) => p,
+pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> CommandOutput {
+    if let Command::Scan(scan_args) = command {
+        return dispatch_scan(opts, scan_args);
+    }
+    let resolved_cfg = resolve_cli_optional_path(opts.root, opts.config.clone());
+    let resolved_base = resolve_cli_optional_path(opts.root, opts.baseline.clone());
+    let mut paths = match WorkspacePaths::new(opts.root, resolved_cfg) {
+        Ok(p) => p.with_baseline(resolved_base),
         Err(err) => {
             return err_output(&format!(
                 "error: invalid workspace root {}: {err}",
-                root.display()
+                opts.root.display()
             ));
         }
     };
+    if opts.stateless {
+        paths = paths.with_persistence(ArtifactPersistence::Stateless);
+    }
 
-    if let Some(cfg) = &paths.explicit_config
-        && !cfg.is_file()
-    {
-        return err_output(&format!(
-            "error: explicit boundaries config file not found: {}",
-            cfg.display()
-        ));
+    if let Some(err) = validate_explicit_files(&paths) {
+        return err;
     }
 
     let agent_env = AgentEnv::from_process_env();
     match command {
+        Command::Scan(_) => err_output("error: unreachable scan dispatch"),
         Command::Init(args) => run_init(&paths, args, agent_env),
-        Command::Boundary(args) => run_boundary_cmd(&mut paths, args, agent_env, offline),
-        Command::Fast(args) => run_fast_cmd(&paths, args, agent_env, offline),
-        Command::Verify(args) => run_verify_cmd(&paths, args, agent_env, offline),
+        Command::Boundary(args) => run_boundary_cmd(&mut paths, args, agent_env, opts.offline),
+        Command::Fast(args) => run_fast_cmd(&paths, args, agent_env, opts.offline),
+        Command::Verify(args) => run_verify_cmd(&paths, args, agent_env, opts.offline),
         Command::Mutants(args) => {
-            match compressor::run_mutants_check(&paths, &args.to_mutants_options(offline)) {
+            match compressor::run_mutants_check(&paths, &args.to_mutants_options(opts.offline)) {
                 Ok(res) => CommandOutput {
                     exit_code: res.exit_code,
                     stdout: res.output,
@@ -80,10 +98,71 @@ pub(super) fn run_subcommand(
                 Err(err) => err_output(&format!("error: {err}")),
             }
         }
-        Command::Audit(args) => run_audit_cmd(&paths, args, agent_env, offline),
-        Command::Deny(args) => run_deny_cmd(&paths, args, offline),
+        Command::Audit(args) => run_audit_cmd(&paths, args, agent_env, opts.offline),
+        Command::Deny(args) => run_deny_cmd(&paths, args, opts.offline),
         Command::Hook(_) => err_output("error: hook command routed through wrong dispatcher"),
     }
+}
+
+fn dispatch_scan(opts: &GlobalCliOpts<'_>, scan_args: &scan_cmd::ScanArgs) -> CommandOutput {
+    let target_root = scan_args.path.as_deref().unwrap_or(opts.root);
+    let resolved_cfg = resolve_cli_optional_path(target_root, opts.config.clone());
+    let resolved_base = resolve_cli_optional_path(target_root, opts.baseline.clone());
+    let cache_mode = if opts.stateless || scan_args.no_cache() {
+        ArtifactPersistence::Stateless
+    } else {
+        ArtifactPersistence::ExternalCache
+    };
+    let paths =
+        match WorkspacePaths::standalone(target_root, resolved_cfg, resolved_base, cache_mode) {
+            Ok(p) => p,
+            Err(err) => {
+                return err_output(&format!(
+                    "error: invalid workspace root {}: {err}",
+                    target_root.display()
+                ));
+            }
+        };
+    if let Some(err) = validate_explicit_files(&paths) {
+        return err;
+    }
+    match scan_cmd::run_scan(&paths, scan_args, opts.offline) {
+        Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+        Err(msg) => err_output(&msg),
+    }
+}
+
+fn validate_explicit_files(paths: &WorkspacePaths) -> Option<CommandOutput> {
+    if let Some(cfg) = &paths.explicit_config
+        && !cfg.is_file()
+    {
+        return Some(err_output(&format!(
+            "error: explicit boundaries config file not found: {}",
+            cfg.display()
+        )));
+    }
+    if let Some(base) = &paths.explicit_baseline
+        && !base.is_file()
+    {
+        return Some(err_output(&format!(
+            "error: explicit baseline file not found: {}",
+            base.display()
+        )));
+    }
+    None
+}
+
+fn resolve_cli_optional_path(root: &Path, raw: Option<PathBuf>) -> Option<PathBuf> {
+    raw.map(|path| {
+        if path.is_relative()
+            && !root.join(&path).exists()
+            && path.is_file()
+            && let Ok(canon) = std::fs::canonicalize(&path)
+        {
+            return strip_windows_verbatim_prefix(canon);
+        }
+        path
+    })
 }
 
 fn run_init(paths: &WorkspacePaths, args: &InitArgs, agent_env: AgentEnv) -> CommandOutput {

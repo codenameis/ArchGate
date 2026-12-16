@@ -1,24 +1,44 @@
 {
-  "hooks": {
+  "rust-ste-ironclad": {
+    "enabled": true,
     "PreToolUse": [
       {
-        "matcher": "Edit|Write",
-        "command": "archgate hook pre-edit"
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "archgate --root .. hook pre-edit",
+            "timeout": 10
+          }
+        ]
       },
       {
-        "matcher": "Bash|Shell",
-        "command": "archgate hook pre-cmd"
+        "matcher": "run_command|mcp_agy-fast_fast_run_checks",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "archgate --root .. hook pre-cmd",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write",
-        "command": "archgate hook post-audit"
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "archgate --root .. hook post-audit",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
       {
-        "command": "archgate hook stop"
+        "command": "archgate --root .. hook stop",
+        "timeout": 120
       }
     ]
   }

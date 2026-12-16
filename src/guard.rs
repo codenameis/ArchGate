@@ -234,6 +234,45 @@ fn resolve_and_reconstruct(
     Ok((rel_key, before_opt, reconstructed.after_content))
 }
 
+#[must_use]
+pub fn run_pre_edit_batch(
+    paths: &WorkspacePaths,
+    payload_jsons: &[String],
+    opts: &GuardOptions,
+) -> HookOutcome {
+    let mut batch_rel_keys = std::collections::BTreeSet::new();
+    for payload_json in payload_jsons {
+        let outcome = run_pre_edit(paths, payload_json, opts);
+        if outcome.exit_code != 0 {
+            return outcome;
+        }
+        if let Ok(raw_path) = pre_edit::extract_payload_path(payload_json)
+            && let Ok(rel_key) = paths.resolve_jailed_path(Path::new(&raw_path))
+        {
+            batch_rel_keys.insert(rel_key);
+        }
+    }
+    if !paths.scope_contract.is_file() && batch_rel_keys.len() > 1 {
+        let Ok(current_head) = paths.read_head_oid() else {
+            return HookOutcome::allow();
+        };
+        let mut touched =
+            stop::read_audit_paths_for_head(&paths.audit_log, &current_head).unwrap_or_default();
+        touched.extend(batch_rel_keys);
+        if touched.len() > 5 {
+            return HookOutcome::block(
+                opts.block_exit_code,
+                "SCOPE-001",
+                ".agents/.state/scope_contract.json",
+                "batched uncontracted edit exceeds 5-file anti-shotgun limit",
+                &format!("unique_files={} > 5", touched.len()),
+                "write .agents/.state/scope_contract.json or consolidate edits <= 5 files",
+            );
+        }
+    }
+    HookOutcome::allow()
+}
+
 pub fn record_post_audit(paths: &WorkspacePaths, raw_path: &Path) -> Result<(), GuardError> {
     let rel_key = paths.resolve_jailed_path(raw_path)?;
     let head_oid = paths.read_head_oid()?;

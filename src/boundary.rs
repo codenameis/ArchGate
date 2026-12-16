@@ -178,6 +178,12 @@ where
     Ok((permit, ctx))
 }
 
+#[derive(Clone, Copy)]
+enum LockEnforcement {
+    Harness,
+    Standalone,
+}
+
 pub(crate) fn run_boundary_with_ctx(
     paths: &WorkspacePaths,
     opts: &BoundaryOptions,
@@ -186,7 +192,31 @@ pub(crate) fn run_boundary_with_ctx(
     permit: &BoundaryPermit,
 ) -> Result<BoundaryResult, BoundaryError> {
     let _ = permit;
+    execute_boundary_with_ctx(paths, opts, baseline_action, ctx, LockEnforcement::Harness)
+}
 
+pub(crate) fn run_standalone_boundary_with_ctx(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+    ctx: &WorkspaceContext,
+) -> Result<BoundaryResult, BoundaryError> {
+    execute_boundary_with_ctx(
+        paths,
+        opts,
+        baseline_action,
+        ctx,
+        LockEnforcement::Standalone,
+    )
+}
+
+fn execute_boundary_with_ctx(
+    paths: &WorkspacePaths,
+    opts: &BoundaryOptions,
+    baseline_action: BoundaryBaselineAction,
+    ctx: &WorkspaceContext,
+    locks: LockEnforcement,
+) -> Result<BoundaryResult, BoundaryError> {
     let metadata = &ctx.metadata;
     let pkg_summaries = workspace::summarize_packages(metadata);
     let policy = policy::load_or_synthesize_policy(
@@ -194,28 +224,16 @@ pub(crate) fn run_boundary_with_ctx(
         &paths.boundaries_toml,
         &pkg_summaries,
     )?;
-
     let dirty_files = ctx.vcs.dirty_files(paths)?;
     let ast_graph = graph::analyze_workspace_with_metadata(paths, metadata)?;
-
-    let effective_mode = if baseline_action == BoundaryBaselineAction::Write {
-        BoundaryMode::Full
-    } else {
-        opts.mode
-    };
-    let scope_filter = match effective_mode {
-        BoundaryMode::Diff => Some(&dirty_files),
-        BoundaryMode::Full => None,
-    };
-
+    let full = baseline_action == BoundaryBaselineAction::Write || opts.mode == BoundaryMode::Full;
     let mut violations = arch::check_arch_and_ddd(&ArchCheckInput {
         root: &paths.root,
         metadata,
         policy: &policy,
         graph: &ast_graph,
-        scope_files: scope_filter,
+        scope_files: (!full).then_some(&dirty_files),
     });
-
     let mut skipped_tools = Vec::new();
     violations.extend(cycles::run_cargo_modules_acyclic(
         paths,
@@ -224,29 +242,32 @@ pub(crate) fn run_boundary_with_ctx(
         opts.network,
         &mut skipped_tools,
     ));
-
-    let requested_locks = LockPolicyFlags {
-        lock_tests: opts.lock_tests,
-        lock_config: opts.config_lock != ConfigLockRequest::Unlock,
+    let effective_locks = match locks {
+        LockEnforcement::Harness => opts.agent_env.effective_locks(LockPolicyFlags {
+            lock_tests: opts.lock_tests,
+            lock_config: opts.config_lock != ConfigLockRequest::Unlock,
+        }),
+        LockEnforcement::Standalone => LockPolicyFlags {
+            lock_tests: false,
+            lock_config: false,
+        },
     };
-    let effective_locks = opts.agent_env.effective_locks(requested_locks);
     violations.extend(scope::check_scope_and_integrity(
         paths,
         &ctx.vcs,
         &ast_graph,
         &dirty_files,
         effective_locks,
-        effective_mode == BoundaryMode::Full,
+        full,
     )?);
-
-    if opts.scope == ScopeEnforce::On {
+    if matches!(locks, LockEnforcement::Harness) && opts.scope == ScopeEnforce::On {
         enforce_scope_contract_or_cap(paths, &dirty_files, &mut violations)?;
     }
-
     violations = apply_boundary_baseline(paths, violations, baseline_action)?;
-
     let (exit_code, output) = if violations.is_empty() {
-        clear_last_fail_log(&paths.last_fail_log)?;
+        if paths.should_write_repo_logs() {
+            clear_last_fail_log(&paths.last_fail_log)?;
+        }
         (0, "OK\n".to_owned())
     } else {
         (
@@ -254,7 +275,6 @@ pub(crate) fn run_boundary_with_ctx(
             write_and_format_failure(paths, opts.max_issues, &violations)?,
         )
     };
-
     Ok(BoundaryResult {
         exit_code,
         output,
@@ -270,11 +290,14 @@ fn write_and_format_failure(
     max_issues: usize,
     violations: &[Diagnostic],
 ) -> Result<String, BoundaryError> {
-    workspace::write_json_atomic(&paths.last_fail_log, &violations)?;
+    let write_log = paths.should_write_repo_logs();
+    if write_log {
+        workspace::write_json_atomic(&paths.last_fail_log, &violations)?;
+    }
     let limit = max_issues.min(violations.len());
     let shown = violations.get(..limit).unwrap_or(&[]);
     let truncated = (violations.len() > limit).then_some(violations.len() - limit);
-    let raw = truncated.map(|_| ".archgate/last_fail.log");
+    let raw = (truncated.is_some() && write_log).then_some(".archgate/last_fail.log");
 
     let compact = CompactReport {
         passed: false,

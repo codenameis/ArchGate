@@ -22,6 +22,7 @@ struct TextReplacement {
 
 enum EditMode {
     Overwrite(String),
+    Append(String),
     Replacements(Vec<TextReplacement>),
 }
 
@@ -81,6 +82,9 @@ fn extract_edit_mode(obj: &Map<String, Value>) -> Result<EditMode, PreEditError>
         let Some(content) = obj.get("content").and_then(Value::as_str) else {
             return Err(invalid("content must be a string"));
         };
+        if obj.get("append").and_then(Value::as_bool) == Some(true) {
+            return Ok(EditMode::Append(content.to_owned()));
+        }
         return Ok(EditMode::Overwrite(content.to_owned()));
     }
 
@@ -156,6 +160,7 @@ pub fn reconstruct_pre_edit(
     let mode = extract_edit_mode(obj)?;
     let after_content = match mode {
         EditMode::Overwrite(text) => text,
+        EditMode::Append(text) => format!("{}{text}", before_content.unwrap_or("")),
         EditMode::Replacements(steps) => apply_replacements(before_content, &steps)?,
     };
 

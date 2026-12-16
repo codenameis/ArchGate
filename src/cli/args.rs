@@ -26,8 +26,12 @@ pub(super) struct Cli {
     root: PathBuf,
     #[arg(long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
+    #[arg(long, global = true, value_name = "FILE")]
+    baseline: Option<PathBuf>,
     #[arg(long, global = true)]
     offline: bool,
+    #[arg(long, global = true)]
+    stateless: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,8 +45,16 @@ impl Cli {
         self.config.as_ref()
     }
 
+    pub(super) const fn baseline(&self) -> Option<&PathBuf> {
+        self.baseline.as_ref()
+    }
+
     pub(super) const fn offline(&self) -> bool {
         self.offline
+    }
+
+    pub(super) const fn stateless(&self) -> bool {
+        self.stateless
     }
 
     pub(super) const fn command(&self) -> &Command {
@@ -52,6 +64,7 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
+    Scan(super::scan_cmd::ScanArgs),
     Hook(HookArgs),
     Init(InitArgs),
     Boundary(BoundaryArgs),

@@ -776,3 +776,321 @@ fn v6_unified_baseline_merges_boundary_and_audit_atomically() {
     let doc2: serde_json::Value = serde_json::from_str(&raw_after_reboundary).unwrap();
     assert_eq!(doc2["audit"], doc1["audit"]);
 }
+
+#[test]
+fn v6_antigravity_hook_envelope_and_json_decisions() {
+    let tmp = init_configured_git_crate("e2e_agy_hooks");
+    let root_s = tmp.path().to_string_lossy().into_owned();
+    let agy = |ev: &str, name: &str, args: serde_json::Value| {
+        serde_json::json!({ "hookEventName": ev, "cwd": root_s, "toolCall": { "name": name, "args": args } }).to_string()
+    };
+    let ok_e = run_bin(
+        tmp.path(),
+        &["hook", "pre-edit"],
+        Some(&agy(
+            "PreToolUse",
+            "edit_file",
+            serde_json::json!({"Path": "src/core.rs", "Target": "x + 1", "Replacement": "x + 2"}),
+        )),
+        &[],
+    );
+    assert_eq!((ok_e.status.code(), serde_json::from_str::<serde_json::Value>(stdout_str(&ok_e).trim()).unwrap()["decision"].as_str()), (Some(0), Some("allow")));
+    let bad_e = run_bin(
+        tmp.path(),
+        &["hook", "pre-edit"],
+        Some(&agy(
+            "PreToolUse",
+            "write_file",
+            serde_json::json!({"Path": "clippy.toml", "Content": "x"}),
+        )),
+        &[],
+    );
+    assert_eq!((bad_e.status.code(), serde_json::from_str::<serde_json::Value>(stdout_str(&bad_e).trim()).unwrap()["decision"].as_str()), (Some(0), Some("deny")));
+    let bad_c = run_bin(
+        tmp.path(),
+        &["hook", "pre-cmd"],
+        Some(&agy(
+            "PreToolUse",
+            "run_command",
+            serde_json::json!({"CommandLine": "git commit -m x"}),
+        )),
+        &[],
+    );
+    assert_eq!((bad_c.status.code(), serde_json::from_str::<serde_json::Value>(stdout_str(&bad_c).trim()).unwrap()["decision"].as_str()), (Some(0), Some("deny")));
+    assert_eq!(
+        run_bin(
+            tmp.path(),
+            &["hook", "post-audit"],
+            Some(&agy(
+                "PostToolUse",
+                "edit_file",
+                serde_json::json!({"Path": "src/core.rs"})
+            )),
+            &[]
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let stop_b = run_bin(tmp.path(), &["hook", "stop"], Some(&serde_json::json!({"hookEventName": "Stop", "cwd": root_s, "terminationReason": "NO_TOOL_CALL"}).to_string()), &[]);
+    assert_eq!((stop_b.status.code(), serde_json::from_str::<serde_json::Value>(stdout_str(&stop_b).trim()).unwrap()["decision"].as_str()), (Some(0), Some("continue")));
+}
+
+#[test]
+fn v63_standalone_scan_zero_footprint_multicrate_full() {
+    let repo = TempDir::new().unwrap();
+    for (p, c) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/core\", \"crates/app\"]\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"sc_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crates/core/src/lib.rs",
+            "#[must_use]\npub const fn base_val() -> i32 { 7 }\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"sc_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsc_core = { path = \"../core\" }\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "#[must_use]\npub const fn app_val() -> i32 { sc_core::base_val() }\n",
+        ),
+    ] {
+        write_file(repo.path(), p, c);
+    }
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let clean_out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .args(["scan", &repo_arg, "--no-cache", "--format", "json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&clean_out)
+    );
+    let clean_json: serde_json::Value =
+        serde_json::from_str(stdout_str(&clean_out).trim()).unwrap();
+    assert_eq!(
+        (
+            clean_json["status"].as_str(),
+            clean_json["scope"].as_str(),
+            clean_json["boundary_errors"].as_u64()
+        ),
+        (Some("ok"), Some("full"), Some(0))
+    );
+    assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".agents").exists());
+}
+
+#[test]
+fn v63_standalone_scan_detects_violations_without_writes() {
+    let repo = TempDir::new().unwrap();
+    for (p, c) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/core\"]\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"sc_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crates/core/src/lib.rs",
+            "pub fn bad(v: &mut Vec<i32>) -> i32 {\n    for _ in 0..2 { let _ = v.remove(0); }\n    unsafe { 7 }\n}\n",
+        ),
+    ] {
+        write_file(repo.path(), p, c);
+    }
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let scan = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_archgate"))
+            .current_dir(outside.path())
+            .args(["scan", &repo_arg, "--no-cache"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let bad_out = scan(&["--format", "json"]);
+    assert_eq!(bad_out.status.code(), Some(1));
+    let bad_json: serde_json::Value = serde_json::from_str(stdout_str(&bad_out).trim()).unwrap();
+    assert!(
+        bad_json["boundary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["rule_id"].as_str() == Some("ARCH-UNSAFE-001"))
+    );
+    assert!(
+        bad_json["audit"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["rule_id"].as_str() == Some("PERF-LOOP-001"))
+    );
+    let text = stdout_str(&scan(&[]));
+    assert!(
+        text.contains("[boundary]")
+            && text.contains("ARCH-UNSAFE-001")
+            && text.contains("PERF-LOOP-001")
+    );
+    assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".agents").exists());
+}
+
+#[test]
+fn v63_standalone_scan_external_config_and_baseline() {
+    let repo = TempDir::new().unwrap();
+    for (p, c) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/core\", \"crates/app\"]\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"sc_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crates/core/src/lib.rs",
+            "pub fn slow_clean(v: &mut Vec<i32>) -> i32 {\n    for _ in 0..2 { let _ = v.remove(0); }\n    unsafe { 7 }\n}\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"sc_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsc_core = { path = \"../core\" }\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "#[must_use]\npub const fn app_val() -> i32 { sc_core::base_val() }\n",
+        ),
+    ] {
+        write_file(repo.path(), p, c);
+    }
+    let outside = TempDir::new().unwrap();
+    write_file(
+        outside.path(),
+        "ext_boundaries.toml",
+        "[[zones]]\nname = \"app\"\nprofile = \"application\"\ncrates = [\"sc_app\"]\nallow_depends_on = []\n\n[[zones]]\nname = \"core\"\nprofile = \"application\"\ncrates = [\"sc_core\"]\nallow_depends_on = []\n",
+    );
+    write_file(
+        outside.path(),
+        "ext_baseline.json",
+        "{\n  \"version\": 2,\n  \"boundary\": {\"ARCH-UNSAFE-001:unsafe_usage:unsafe_block:slow_clean::crates/core/src/lib.rs\": 1},\n  \"audit\": {\"fingerprints\": {}}\n}\n",
+    );
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let cfg_s = outside
+        .path()
+        .join("ext_boundaries.toml")
+        .to_string_lossy()
+        .into_owned();
+    let base_s = outside
+        .path()
+        .join("ext_baseline.json")
+        .to_string_lossy()
+        .into_owned();
+    let run_j = |extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+            .current_dir(outside.path())
+            .args(["scan", &repo_arg, "--no-cache", "--format", "json"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_str(stdout_str(&out).trim()).unwrap();
+        (out.status.code(), val)
+    };
+    let (cfg_code, cfg_json) = run_j(&["--config", &cfg_s]);
+    assert_eq!(cfg_code, Some(1));
+    assert!(
+        cfg_json["boundary"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["rule_id"].as_str() == Some("ARCH-001"))
+    );
+    let (base_code, base_json) = run_j(&["--baseline", &base_s]);
+    assert_eq!(
+        (base_code, base_json["boundary_errors"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(
+        base_json["audit"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["rule_id"].as_str() == Some("PERF-LOOP-001"))
+    );
+    assert!(!repo.path().join(".archgate").exists());
+}
+
+#[test]
+fn v63_standalone_scan_diff_scope() {
+    let repo = TempDir::new().unwrap();
+    for (p, c) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nresolver = \"3\"\nmembers = [\"crates/core\", \"crates/app\"]\n",
+        ),
+        (
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"sc_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crates/core/src/lib.rs",
+            "pub fn slow_clean(v: &mut Vec<i32>) -> i32 {\n    for _ in 0..2 { let _ = v.remove(0); }\n    unsafe { 7 }\n}\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"sc_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nsc_core = { path = \"../core\" }\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "#[must_use]\npub const fn app_val() -> i32 { 1 }\n",
+        ),
+    ] {
+        write_file(repo.path(), p, c);
+    }
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["config", "user.email", "ci@example.com"]);
+    run_git(repo.path(), &["config", "user.name", "CI"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "with_core_issue"]);
+    write_file(
+        repo.path(),
+        "crates/app/src/lib.rs",
+        "#[must_use]\npub const fn app_val() -> i32 { 11 }\n",
+    );
+
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let diff_out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .args([
+            "scan",
+            &repo_arg,
+            "--no-cache",
+            "--diff",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let diff_json: serde_json::Value = serde_json::from_str(stdout_str(&diff_out).trim()).unwrap();
+    assert_eq!(
+        (
+            diff_out.status.code(),
+            diff_json["scope"].as_str(),
+            diff_json["boundary_errors"].as_u64()
+        ),
+        (Some(0), Some("diff"), Some(0))
+    );
+    assert!(!repo.path().join(".archgate").exists());
+}

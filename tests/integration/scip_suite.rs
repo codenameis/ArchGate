@@ -1091,3 +1091,62 @@ fn r4_security_lexer_matrix_scoping_no_cross_mod_or_cross_crate_leak() {
         .collect();
     assert_eq!(files, vec!["src/boundary.rs".to_owned()]);
 }
+
+#[test]
+fn v63_hygiene_exempts_project_skills_and_non_harness_repos() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let with_harness = make_temp_crate(
+        "v63_skills_ok",
+        &[
+            ("src/lib.rs", "pub fn ok() {}\n"),
+            (".agents/hooks.json", "{}"),
+            (".agents/skills/custom-skill/SKILL.md", "# custom skill"),
+            (".agents/orphan.md", "orphan"),
+        ],
+    );
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        scip_mode: ScipMode::Off,
+        git_mode: GitMode::Off,
+        format: AuditFormat::Agent,
+        agent_env: AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res_a = run_audit(
+        &WorkspacePaths::new(with_harness.path(), None).unwrap(),
+        &opts,
+    )
+    .unwrap();
+    let orphans_a: Vec<String> = res_a
+        .report
+        .hygiene
+        .into_iter()
+        .filter(|h| h.kind == "HYG-HARNESS-ORPHAN-001")
+        .map(|h| h.file)
+        .collect();
+    assert_eq!(orphans_a, vec![".agents/orphan.md".to_owned()]);
+
+    let without_harness = make_temp_crate(
+        "v63_non_harness",
+        &[
+            ("src/lib.rs", "pub fn ok() {}\n"),
+            (".agents/skills/custom-skill/SKILL.md", "# custom"),
+            (".agents/custom.md", "project note"),
+        ],
+    );
+    let res_b = run_audit(
+        &WorkspacePaths::new(without_harness.path(), None).unwrap(),
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        !res_b
+            .report
+            .hygiene
+            .iter()
+            .any(|h| h.kind == "HYG-HARNESS-ORPHAN-001")
+    );
+}

@@ -170,21 +170,29 @@ pub fn parse_boundaries_toml(raw: &str) -> Result<BoundariesPolicy, PolicyError>
 
 #[must_use]
 pub fn synthesize_zero_config(packages: &[PackageTargetSummary]) -> BoundariesPolicy {
+    let all_names: Vec<String> = packages.iter().map(|pkg| pkg.name.clone()).collect();
     let zones = packages
         .iter()
-        .map(|pkg| ZoneConfig {
-            name: pkg.name.clone(),
-            profile: if pkg.has_lib_or_proc_macro {
-                ZoneProfile::Application
-            } else {
-                ZoneProfile::AppShell
-            },
-            modules: vec![pkg.name.clone()],
-            crates: Vec::new(),
-            allow_depends_on: Vec::new(),
-            forbid_crates: Vec::new(),
-            allow_intra_zone: true,
-            allow_unsafe: false,
+        .map(|pkg| {
+            let allow_depends_on = all_names
+                .iter()
+                .filter(|other| other.as_str() != pkg.name.as_str())
+                .cloned()
+                .collect();
+            ZoneConfig {
+                name: pkg.name.clone(),
+                profile: if pkg.has_lib_or_proc_macro {
+                    ZoneProfile::Application
+                } else {
+                    ZoneProfile::AppShell
+                },
+                modules: vec![pkg.name.clone()],
+                crates: Vec::new(),
+                allow_depends_on,
+                forbid_crates: Vec::new(),
+                allow_intra_zone: true,
+                allow_unsafe: false,
+            }
         })
         .collect();
     BoundariesPolicy {

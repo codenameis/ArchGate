@@ -224,10 +224,16 @@ pub(super) fn combined_output(out: &Output) -> String {
 }
 
 pub(super) fn write_fail_log(paths: &WorkspacePaths, raw: &str) -> Result<(), CompressorError> {
+    if !paths.should_write_repo_logs() {
+        return Ok(());
+    }
     workspace::write_bytes_atomic(&paths.last_fail_log, raw.as_bytes()).map_err(Into::into)
 }
 
 pub(super) fn clear_fail_log(paths: &WorkspacePaths) -> Result<(), CompressorError> {
+    if !paths.should_write_repo_logs() {
+        return Ok(());
+    }
     match std::fs::remove_file(&paths.last_fail_log) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
