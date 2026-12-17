@@ -65,16 +65,14 @@ const RAW_METHODS: &[&str] = &[
 
 #[derive(Default)]
 pub(super) struct FileUnsafeSymbols {
-    pub(super) unsafe_free_fns: BTreeSet<String>,
-    pub(super) unsafe_methods: BTreeSet<String>,
-    pub(super) mut_statics: BTreeSet<String>,
+    unsafe_free_fns: BTreeSet<String>,
+    unsafe_methods: BTreeSet<String>,
+    mut_statics: BTreeSet<String>,
 }
 
-pub(super) fn collect_file_unsafe_symbols(file: &syn::File) -> FileUnsafeSymbols {
+pub(super) fn collect_file_unsafe_symbols(items: &[Item]) -> FileUnsafeSymbols {
     let mut out = FileUnsafeSymbols::default();
-    if !attrs_have_cfg_test(&file.attrs) {
-        collect_items_unsafe_symbols(&file.items, &mut out);
-    }
+    collect_items_unsafe_symbols(items, &mut out);
     out
 }
 

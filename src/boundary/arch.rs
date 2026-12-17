@@ -214,20 +214,17 @@ fn check_use_globs_and_ironclad(
             }
         }
     }
-    for v in &analyzed.summary.rule_violations {
-        if !v.rule_id.starts_with("IRONCLAD-")
-            || analyzed
-                .summary
-                .is_standalone_allowed_unsafe_expect(policy.policy_mode, v)
-        {
-            continue;
+    let sum = &analyzed.summary;
+    for v in &sum.rule_violations {
+        let allow = sum.is_standalone_allowed_unsafe_expect(policy.policy_mode, v);
+        if v.rule_id.starts_with("IRONCLAD-") && !allow {
+            let sub = if v.subkind.is_empty() {
+                &v.rule_id
+            } else {
+                &v.subkind
+            };
+            push_arch_diag(rel_path, v.line, sub, v.message.clone(), diagnostics);
         }
-        let sub = if v.subkind.is_empty() {
-            &v.rule_id
-        } else {
-            &v.subkind
-        };
-        push_arch_diag(rel_path, v.line, sub, v.message.clone(), diagnostics);
     }
 }
 
@@ -378,11 +375,7 @@ fn check_zone_transition(
         return;
     }
 
-    if !src_zone
-        .allow_depends_on
-        .iter()
-        .any(|z| z == &dst_zone.name)
-    {
+    if !src_zone.allow_depends_on.contains(&dst_zone.name) {
         diagnostics.push(Diagnostic {
             rule_id: "ARCH-001".to_owned(),
             severity: Severity::Error,

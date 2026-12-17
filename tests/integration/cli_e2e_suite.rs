@@ -1094,3 +1094,159 @@ fn v63_standalone_scan_diff_scope() {
     );
     assert!(!repo.path().join(".archgate").exists());
 }
+
+#[test]
+fn v65_standalone_scan_unsafe_stats_and_safe_diff_silent() {
+    let repo = TempDir::new().unwrap();
+    let ffi = concat!(
+        "#![deny(unsafe_code)]\n\n// SAFETY: Called by JVM under C ABI.\n",
+        "#[expect(unsafe_code, reason = \"JNI C ABI entrypoint\")]\n#[unsafe(no_mangle)]\n",
+        "pub extern \"system\" fn jni_entry() -> i32 { 1 }\n\n",
+    );
+    write_file(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname=\"ffi_scan\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        &format!("{ffi}#[must_use]\npub const fn safe_helper() -> i32 {{ 10 }}\n"),
+    );
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "ci@example.com"],
+        &["config", "user.name", "CI"],
+        &["add", "."],
+        &["commit", "-m", "init_ffi"],
+    ] {
+        run_git(repo.path(), args);
+    }
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let scan = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_archgate"))
+            .current_dir(outside.path())
+            .args(["scan", &repo_arg, "--no-cache"])
+            .args(extra)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let full_txt = scan(&["--format", "text"]);
+    assert_eq!(full_txt.status.code(), Some(0));
+    let full_s = stdout_str(&full_txt);
+    assert!(
+        full_s.contains("boundary=0")
+            && full_s.contains("signals=0")
+            && full_s.contains("unsafe=1"),
+        "{full_s}"
+    );
+
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        &format!("{ffi}#[must_use]\npub const fn safe_helper() -> i32 {{ 20 }}\n"),
+    );
+    let diff_s = stdout_str(&scan(&["--diff", "--format", "text"]));
+    assert!(
+        diff_s.contains("signals=0") && diff_s.contains("unsafe=1"),
+        "{diff_s}"
+    );
+    let diff_json: serde_json::Value =
+        serde_json::from_str(stdout_str(&scan(&["--diff", "--format", "json"])).trim()).unwrap();
+    let sig_n = diff_json["audit"]["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rule_id"].as_str() == Some("SIG-UNSAFE-SURFACE-001"))
+        .count();
+    assert_eq!(
+        (diff_json["audit"]["unsafe_count"].as_u64(), sig_n),
+        (Some(1), 0)
+    );
+    assert!(!repo.path().join(".archgate").exists());
+}
+
+#[test]
+fn v65_standalone_scan_diff_emits_signal_only_on_unsafe_edit() {
+    let repo = TempDir::new().unwrap();
+    let ffi = concat!(
+        "#![deny(unsafe_code)]\n\n// SAFETY: Called by JVM under C ABI.\n",
+        "#[expect(unsafe_code, reason = \"JNI C ABI entrypoint\")]\n#[unsafe(no_mangle)]\n",
+        "pub extern \"system\" fn jni_entry() -> i32 { 1 }\n\n",
+    );
+    write_file(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname=\"ffi_scan\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+    );
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        &format!("{ffi}#[must_use]\npub const fn safe_helper() -> i32 {{ 10 }}\n"),
+    );
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "ci@example.com"],
+        &["config", "user.name", "CI"],
+        &["add", "."],
+        &["commit", "-m", "init_ffi"],
+    ] {
+        run_git(repo.path(), args);
+    }
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let scan_json = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+            .current_dir(outside.path())
+            .args([
+                "scan",
+                &repo_arg,
+                "--no-cache",
+                "--diff",
+                "--format",
+                "json",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        serde_json::from_str::<serde_json::Value>(stdout_str(&out).trim()).unwrap()
+    };
+    let sig_n = |j: &serde_json::Value| {
+        j["audit"]["signals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["rule_id"].as_str() == Some("SIG-UNSAFE-SURFACE-001"))
+            .count()
+    };
+
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        &format!(
+            "{ffi}#[must_use]\npub const fn safe_helper() -> i32 {{ 10 }}\npub fn read_ptr(p: *const u8) -> u8 {{\n    // SAFETY: valid ptr\n    #[expect(unsafe_code, reason = \"read\")]\n    unsafe {{ *p }}\n}}\n"
+        ),
+    );
+    let add_json = scan_json();
+    assert_eq!(
+        (add_json["audit"]["unsafe_count"].as_u64(), sig_n(&add_json)),
+        (Some(2), 1)
+    );
+
+    let mod_ffi = concat!(
+        "#![deny(unsafe_code)]\n\n// SAFETY: Called by JVM under C ABI.\n",
+        "#[expect(unsafe_code, reason = \"JNI C ABI entrypoint\")]\n#[unsafe(no_mangle)]\n",
+        "pub extern \"system\" fn jni_entry(v: i32) -> i32 { v }\n\n",
+        "#[must_use]\npub const fn safe_helper() -> i32 { 10 }\n",
+    );
+    write_file(repo.path(), "src/lib.rs", mod_ffi);
+    let mod_json = scan_json();
+    assert_eq!(
+        (mod_json["audit"]["unsafe_count"].as_u64(), sig_n(&mod_json)),
+        (Some(1), 1)
+    );
+    assert!(!repo.path().join(".archgate").exists());
+}

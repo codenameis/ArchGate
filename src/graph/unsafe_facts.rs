@@ -21,31 +21,39 @@ use super::walk::{
 };
 
 pub(super) fn extract_unsafe_facts(ast: &syn::File, src: &str, summary: &mut LocalAstSummary) {
+    let in_test = attrs_have_cfg_test(&ast.attrs);
     let mut visitor = UnsafeFactVisitor {
         lines: src.lines().collect(),
-        file_syms: collect_file_unsafe_symbols(ast),
-        usages: Vec::new(),
-        surfaces: Vec::new(),
-        documented_expect_unsafe_lines: BTreeSet::new(),
+        file_syms: if in_test {
+            FileUnsafeSymbols::default()
+        } else {
+            collect_file_unsafe_symbols(&ast.items)
+        },
+        out: CollectedUnsafe::default(),
         current_impl: None,
         current_fn: None,
         raw_ptrs: BTreeSet::new(),
         current_stmt_start: None,
         in_pub_trait: false,
-        in_test: attrs_have_cfg_test(&ast.attrs),
+        in_test,
     };
     visitor.visit_file(ast);
-    summary.unsafe_usages = visitor.usages;
-    summary.unsafe_surfaces = visitor.surfaces;
-    summary.documented_expect_unsafe_lines = visitor.documented_expect_unsafe_lines;
+    summary.unsafe_usages = visitor.out.usages;
+    summary.unsafe_surfaces = visitor.out.surfaces;
+    summary.documented_expect_unsafe_lines = visitor.out.documented_expect_unsafe_lines;
+}
+
+#[derive(Default)]
+struct CollectedUnsafe {
+    usages: Vec<UnsafeUsageFact>,
+    surfaces: Vec<UnsafeSurfaceFact>,
+    documented_expect_unsafe_lines: BTreeSet<usize>,
 }
 
 struct UnsafeFactVisitor<'a> {
     lines: Vec<&'a str>,
     file_syms: FileUnsafeSymbols,
-    usages: Vec<UnsafeUsageFact>,
-    surfaces: Vec<UnsafeSurfaceFact>,
-    documented_expect_unsafe_lines: BTreeSet<usize>,
+    out: CollectedUnsafe,
     current_impl: Option<String>,
     current_fn: Option<String>,
     raw_ptrs: BTreeSet<String>,
@@ -60,12 +68,13 @@ impl UnsafeFactVisitor<'_> {
         F: FnOnce(&mut Self) -> bool,
     {
         let expect_lines = valid_outer_expect_unsafe_lines(attrs);
-        let before = self.usages.len();
+        let before = self.out.usages.len();
         let node_doc = f(self);
         if expect_lines.is_empty() {
             return;
         }
         let inner_doc = self
+            .out
             .usages
             .get(before..)
             .is_some_and(|s| s.iter().any(usage_is_documented));
@@ -73,7 +82,7 @@ impl UnsafeFactVisitor<'_> {
         let test_doc =
             self.in_test && scan_range_for_safety(&self.lines, start, span.1.max(start) + 1);
         if node_doc || inner_doc || test_doc {
-            self.documented_expect_unsafe_lines.extend(expect_lines);
+            self.out.documented_expect_unsafe_lines.extend(expect_lines);
         }
     }
 
@@ -89,14 +98,14 @@ impl UnsafeFactVisitor<'_> {
         surface_doc: bool,
     ) {
         if let Some(kind) = surface_kind {
-            self.surfaces.push(UnsafeSurfaceFact {
+            self.out.surfaces.push(UnsafeSurfaceFact {
                 kind: kind.to_owned(),
                 line: usage.line,
                 symbol: usage.symbol.clone(),
                 has_safety_doc: surface_doc,
             });
         }
-        self.usages.push(usage);
+        self.out.usages.push(usage);
     }
 
     fn visit_fn_like(
@@ -107,13 +116,13 @@ impl UnsafeFactVisitor<'_> {
         is_pub: bool,
         symbol: String,
     ) -> bool {
-        let before = self.usages.len();
+        let before = self.out.usages.len();
         if !self.in_test {
             self.record_fn_unsafe(attrs, sig, body, is_pub, &symbol);
         }
-        let sig_doc = self.usages.get(before).is_some_and(usage_is_documented);
+        let sig_doc = self.out.usages.get(before).is_some_and(usage_is_documented);
         let fn_line = sig.fn_token.span.start().line;
-        let non_unsafe_doc = self.usages.len() == before
+        let non_unsafe_doc = self.out.usages.len() == before
             && self.doc_and_start(attrs, fn_line).1 != UnsafeDocStatus::Missing;
 
         let prev_fn = self.current_fn.replace(symbol);
@@ -382,9 +391,9 @@ impl<'ast> Visit<'ast> for UnsafeFactVisitor<'_> {
             let clears_stmt = expr_clears_stmt(node);
             let saves_ptrs = matches!(node, Expr::Unsafe(_) | Expr::Block(_));
             if let Expr::Unsafe(eu) = node {
-                let before = s.usages.len();
+                let before = s.out.usages.len();
                 s.record_expr_unsafe(eu);
-                doc |= s.usages.get(before).is_some_and(usage_is_documented);
+                doc |= s.out.usages.get(before).is_some_and(usage_is_documented);
             }
             let prev_stmt = if clears_stmt {
                 s.current_stmt_start.take()

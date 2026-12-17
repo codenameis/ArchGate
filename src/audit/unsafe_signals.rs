@@ -38,7 +38,7 @@ pub(super) fn collect_unsafe_signals(
     Ok(unsafe_count)
 }
 
-pub(super) fn count_scoped_prod_unsafe(
+fn count_scoped_prod_unsafe(
     graph: &WorkspaceGraph,
     scope_files: Option<&BTreeSet<String>>,
 ) -> usize {
@@ -52,7 +52,7 @@ pub(super) fn count_scoped_prod_unsafe(
         .sum()
 }
 
-pub(super) fn collect_scoped_unsafe_files(
+fn collect_scoped_unsafe_files(
     graph: &WorkspaceGraph,
     scope_files: Option<&BTreeSet<String>>,
 ) -> BTreeSet<String> {

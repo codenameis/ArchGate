@@ -489,3 +489,138 @@ fn v64_pre_edit_respects_allow_mod_rs_policy() {
     );
     assert_eq!(blocked_mod.exit_code, 2);
 }
+
+#[test]
+fn v65_standalone_disciplined_unsafe_passes_and_attr_bypasses_block() {
+    let run_src = |name: &str, src: &str| {
+        let tmp = make_temp_crate(name, &[("src/lib.rs", src)]);
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        run_boundary(&paths, &full_boundary_opts()).unwrap()
+    };
+
+    let valid_ffi = concat!(
+        "#![deny(unsafe_code)]\n",
+        "// SAFETY: Called by JVM under C ABI.\n",
+        "#[expect(unsafe_code, reason = \"JNI C ABI entrypoint\")]\n",
+        "#[unsafe(no_mangle)]\n",
+        "pub extern \"system\" fn jni_entry() -> i32 { 7 }\n",
+        "/// Read one byte.\n///\n/// # Safety\n/// Caller passes valid ptr.\n",
+        "#[expect(unsafe_code, reason = \"FFI pointer read\")]\n",
+        "pub unsafe fn read_one(p: *const u8) -> u8 {\n",
+        "    // SAFETY: Caller guarantees non-null valid byte.\n",
+        "    unsafe { *p }\n",
+        "}\n",
+    );
+    let ok = run_src("v65_valid_ffi", valid_ffi);
+    assert_eq!(ok.exit_code, 0, "violations: {:?}", ok.violations);
+
+    for (tag, src, expected_rule) in [
+        (
+            "missing_reason",
+            "pub fn f(p: *const u8) -> u8 {\n    // SAFETY: ptr\n    #[expect(unsafe_code)]\n    unsafe { *p }\n}\n",
+            "ARCH-001",
+        ),
+        (
+            "inner_expect",
+            "#![expect(unsafe_code, reason = \"crate\")]\npub fn f(p: *const u8) -> u8 { // SAFETY: ptr\n unsafe { *p } }\n",
+            "ARCH-001",
+        ),
+        (
+            "allow_unsafe",
+            "#[allow(unsafe_code)]\npub fn f(p: *const u8) -> u8 { // SAFETY: ptr\n unsafe { *p } }\n",
+            "ARCH-001",
+        ),
+        (
+            "mod_expect",
+            "#[expect(unsafe_code, reason = \"mod\")]\nmod inner {\n    pub fn f(p: *const u8) -> u8 { // SAFETY: ptr\n        unsafe { *p }\n    }\n}\n",
+            "ARCH-001",
+        ),
+        (
+            "other_tier1_expect",
+            "#[expect(clippy::unwrap_used, reason = \"tier1\")]\npub fn f(x: Option<i32>) -> i32 { x.unwrap() }\n",
+            "ARCH-001",
+        ),
+    ] {
+        let res = run_src(tag, src);
+        assert_eq!(res.exit_code, 1, "expected block for {tag}");
+        assert!(
+            res.violations.iter().any(|v| v.rule_id == expected_rule),
+            "{tag}: {:?}",
+            res.violations
+        );
+    }
+}
+
+#[test]
+fn v65_standalone_undisciplined_unsafe_usage_blocks() {
+    let run_src = |name: &str, src: &str| {
+        let tmp = make_temp_crate(name, &[("src/lib.rs", src)]);
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        run_boundary(&paths, &full_boundary_opts()).unwrap()
+    };
+
+    for (tag, src) in [
+        (
+            "missing_comment",
+            "pub fn f(p: *const u8) -> u8 { unsafe { *p } }\n",
+        ),
+        (
+            "pub_fn_no_header",
+            "// SAFETY: valid\n#[expect(unsafe_code, reason = \"ffi\")]\npub unsafe fn f(p: *const u8) -> u8 {\n    // SAFETY: valid\n    unsafe { *p }\n}\n",
+        ),
+        (
+            "pub_trait_no_header",
+            "// SAFETY: valid\n#[expect(unsafe_code, reason = \"abi\")]\npub unsafe trait RawAbi {}\n",
+        ),
+        (
+            "direct_op_no_block",
+            "/// # Safety\n/// Valid.\npub unsafe fn f(p: *const u8) -> u8 { *p }\n",
+        ),
+        (
+            "multi_ops_block",
+            "pub fn f(p: *const u8, q: *const u8) -> u8 {\n    // SAFETY: two reads\n    unsafe { let a = *p; let b = *q; a.wrapping_add(b) }\n}\n",
+        ),
+    ] {
+        let res = run_src(tag, src);
+        assert_eq!(res.exit_code, 1, "expected block for {tag}");
+        assert!(
+            res.violations
+                .iter()
+                .any(|v| v.rule_id == "ARCH-UNSAFE-001"),
+            "{tag}: {:?}",
+            res.violations
+        );
+    }
+}
+
+#[test]
+fn v65_full_harness_allow_unsafe_false_still_blocks_disciplined_unsafe() {
+    let repo = make_temp_crate(
+        "v65_full_harness",
+        &[
+            (
+                "boundaries.toml",
+                "[[zones]]\nname = \"app\"\nprofile = \"application\"\ncrates = [\"v65_full_harness\"]\nallow_unsafe = false\n",
+            ),
+            (
+                "src/lib.rs",
+                concat!(
+                    "#![deny(unsafe_code)]\n",
+                    "// SAFETY: Called by JVM under C ABI.\n",
+                    "#[expect(unsafe_code, reason = \"JNI C ABI entrypoint\")]\n",
+                    "#[unsafe(no_mangle)]\n",
+                    "pub extern \"system\" fn jni_entry() -> i32 { 7 }\n",
+                ),
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    assert_eq!(res.exit_code, 1);
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.rule_id == "ARCH-UNSAFE-001")
+    );
+    assert!(res.violations.iter().any(|v| v.rule_id == "ARCH-001"));
+}
