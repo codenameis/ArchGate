@@ -27,6 +27,7 @@ ArchGate는 이 검증을 AST(`syn`), 그래프(`petgraph`), SCIP(`rust-analyzer
 3. **정직한 도구 저하 보고:** 선택적 외부 도구(`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`)가 미설치된 경우 추측으로 대체하지 않고 `skipped`에 명시함.
 4. **FFI/SIMD `allow_unsafe` 크레이트 격리 (`v6.2`):** 일반 크레이트는 `unsafe_code = "deny"` 불변식을 강제하고(`ARCH-UNSAFE-001`), 전용 Leaf FFI/SIMD 크레이트(`crates = [...]`)만 필수 안전 린트와 비차단 `SIG-UNSAFE-SURFACE-001` 감사 좌표 추적 하에 `allow_unsafe = true`를 허용함.
 5. **스탠드얼론 무흔적 실행 모드 (`archgate scan`):** `boundaries.toml`이나 `.archgate/`, 훅 설정 없이도 대상 저장소 내부에 어떤 파일도 쓰지 않고 Clippy처럼 단독 실행할 수 있음. `boundaries.toml`이 없는 멀티 크레이트 워크스페이스도 Zero-Config로 형제 크레이트 의존성을 자동 합성함.
+6. **아키텍처 자동 추론·명세 드리프트 감사·설계 계약 (`v0.2.0`):** `infer` / `init --infer`로 초기 `boundaries.toml` DAG를 추론하고, `vet`으로 명세-코드 드리프트를 점검하며, `SessionStart`에 `map`을 주입하고 `contract <FILE>` 및 `pre-edit` 인메모리 검사(`ARCH-FROZEN-001`)에 `[[decisions]]`·`rationale`·`frozen = true`·기한 제한 `[[waivers]]` 근거(`[why: ...]`)를 자동 연결함.
 
 ---
 
@@ -92,6 +93,13 @@ ArchGate는 [boundaries.toml](boundaries.toml)에 선언된 **5-Zone 단방향 D
 - **L2_engines:** 훅 방화벽, 아키텍처/순환/DDD 검사, 1-Shot 진단 압축기, 순수 Rust SCIP 디코더, Git 이력 분석, 17종 템플릿 배포.
 - **L3a_analysis:** `COH-001..004` 응집도 엔진, 산탄총 수술 공변경 및 핫스팟 함수 상관 분석, 코드 위생, 단방향 베이스라인 래칫.
 - **L3b_shell:** CLI 파싱(`clap`), `BufWriter` 출력, 고속 훅 라우팅, 복합 검증 파이프라인 조합.
+
+### 아키텍처 거버넌스 (`boundaries.toml`, `v0.2.0`)
+
+`boundaries.toml`은 기존 설정과 하위 호환되는 설계 근거 및 동결 거버넌스를 지원합니다:
+- **`frozen = true`:** 안정화된 Zone의 수정을 차단합니다(`pre-edit` 및 `boundary`에서 `ARCH-FROZEN-001` 발동).
+- **`rationale`, `forbid_reasons`, `[[decisions]]`:** 경계가 존재하는 이유를 선언해 `ARCH-001`, `ARCH-UNSAFE-001`, `ARCH-FROZEN-001` 진단에 `[why: ...]` 근거를 자동 부착하고 `contract`/`map`에 노출합니다.
+- **`[[waivers]]`:** 범위 글롭(`scope`), 사유(`reason`), 선택적 UTC 만료일(`expires = "YYYY-MM-DD"`, 만료 시 `WAIVER-EXPIRED`)을 가진 임시 예외를 선언하고 `vet`으로 미사용·만료 여부를 점검합니다.
 
 ---
 
@@ -189,19 +197,27 @@ archgate scan . --diff --format json --baseline ~/archgate-baseline.json
 ### 기본 워크플로
 
 ```bash
-# 1. 토큰-슬림 하네스 설정 17종 배포 (기존 파일 보존)
+# 0. 초기 boundaries.toml DAG 자동 추론 (또는 `archgate init --infer`로 함께 배포)
+archgate infer
+
+# 1. 워크스페이스 Zone 지도 및 특정 파일의 수정 전 계약 확인
+archgate map --format text
+archgate contract src/lib.rs
+
+# 2. 토큰-슬림 하네스 설정 17종 배포 (기존 파일 보존)
 archgate init
 
-# 2. 아키텍처, 순환, DDD, Ironclad AST, diff 잠금 검증
+# 3. 아키텍처, 순환, DDD, Ironclad AST, diff 잠금 및 frozen Zone 검증
 archgate boundary --full
 
-# 3. boundary + fmt + clippy JSON + ast-grep 실행 (통과 시 3바이트 OK\n)
+# 4. boundary + fmt + clippy JSON + ast-grep 실행 (통과 시 3바이트 OK\n)
 archgate fast --workspace
 
-# 4. fast + nextest/test + doctest + cargo doc 실행 및 검증 영수증 발급
+# 5. fast + nextest/test + doctest + cargo doc 실행 및 검증 영수증 발급
 archgate verify --workspace
 
-# 5. 응집도, 산탄총 수술, 가시성 및 위생 감사 실행
+# 6. 명세 드리프트(`vet`) 및 응집도, 산탄총 수술, 가시성 및 위생 감사 실행
+archgate vet --format text
 archgate audit --full-repo --scip auto --format agent
 ```
 
@@ -224,27 +240,35 @@ archgate audit --full-repo --scip auto --format agent
 | 명령어 | 핵심 역할 | 통과 시 출력 |
 | :--- | :--- | :--- |
 | `scan` | `[PATH]` 대상 스탠드얼론 무흔적 `boundary` + `audit` 검사 실행 (기본 `full`, `--diff` 선택) | 요약 + 좌표 / JSON |
-| `init` | 내장 하네스 템플릿 17종 배포 및 드리프트 검사 | JSON 요약 |
-| `boundary` | 크레이트/Zone DAG, `tarjan_scc` 순환, `DDD-001`, `ARCH-UNSAFE-001`, Ironclad AST, 잠금 검증 | `OK\n` (3 B) |
+| `infer` | Cargo/`use` 그래프로부터 계층형 Zone DAG(`L0_core`..`L{k}`, `unsafe` 크레이트 격리) 추론 | `boundaries.toml` (또는 기록 요약) |
+| `vet` | `boundaries.toml`과 코드/이력 간 드리프트 검사 (`VET-UNOWNED`, `VET-STALE-*`, `VET-ONE-WAY`, 공변경, 면제) | 드리프트 요약 / JSON |
+| `contract` | 파일별 소속 Zone 규칙, 결정사항, Dual-LOC 상한, `pub` 심볼, 역의존 Zone, 공변경 파트너 조회 | 요약 계약서 / JSON |
+| `map` | 워크스페이스 Zone 토폴로지, 잠금/`unsafe` 플래그, 근거 및 미소속 단위 렌더링 | 텍스트 / Mermaid / JSON |
+| `init` | 내장 하네스 템플릿 17종 배포 및 드리프트 검사 (`--infer`로 `boundaries.toml` 자동 생성) | JSON 요약 |
+| `boundary` | 크레이트/Zone DAG, `tarjan_scc` 순환, `DDD-001`, `ARCH-UNSAFE-001`, `ARCH-FROZEN-001`, Ironclad AST, 잠금 검증 | `OK\n` (3 B) |
 | `fast` | `boundary`, `cargo fmt --check`, `clippy` JSON, `ast-grep` 실행 | `OK\n` (3 B) |
 | `verify` | `fast`, `nextest`/`test`, `--doc`, `cargo doc` 실행 및 영수증 기록 | `OK\n` (3 B) |
 | `mutants` | `cargo mutants --in-diff` 실행 및 `MUT-001..003` 판정 | `OK\n` (3 B) |
 | `audit` | `COH-001..004`, `SHOTGUN-*`, 위생, `SIG-*` (`SIG-UNSAFE-SURFACE-001`), 베이스라인 래칫 실행 | 1줄 JSON |
 | `deny` | `cargo deny check` 실행 및 실패 시 원본 로그 분리 저장 | `OK\n` (3 B) |
-| `hook` | 고속 `pre-edit`, `pre-cmd`, `post-audit`, `stop` 게이트 | 0 B (무출력) |
+| `hook` | 고속 `session-start`, 인메모리 아키텍처 `pre-edit`, `pre-cmd`, `post-audit`, `stop` 게이트 | `injectSteps` 또는 0 B |
 
 <details>
 <summary>서브커맨드별 상세 플래그</summary>
 
 - `scan`: `[PATH]`, `--diff`, `--no-cache`, `--format <text|json>`, `--checks <all|boundary|audit>`, `--scip <auto|on|off>`, `--git <auto|on|off>`
-- `init`: `--check`, `--dry-run`, `--force`, `--toolchain <VER>`
+- `infer`: `--write`, `--force`, `--by <auto|crate|module>`, `--git <auto|on|off>`
+- `vet`: `--format <text|json>`, `--window-days <DAYS>`, `--git <auto|on|off>`
+- `contract`: `<FILE>`, `--format <text|json>`, `--window-days <DAYS>`, `--git <auto|on|off>`
+- `map`: `--format <text|mermaid|json>`, `--git <auto|on|off>`
+- `init`: `--check`, `--dry-run`, `--force`, `--infer`, `--toolchain <VER>`
 - `boundary`: `--diff` | `--full`, `--max-issues <N>`, `--scope <FILE>`, `--lock-tests`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git <auto|on|off>`
 - `fast`: `--workspace`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
 - `verify`: `--workspace`, `--max-fail-lines <N>`, `--max-assert-chars <N>`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
 - `mutants`: `--mutants-jobs <N>`, `--mutants-timeout <S>`, `--max-mutants <N>`, `--strict-verify`, `--strict-tools`, `--git <auto|on|off>`
 - `audit`: `--touched-only` | `--full-repo`, `--top <N>`, `--max-hygiene <N>`, `--window-days <D>`, `--scip <auto|on|off>`, `--write-baseline` | `--diff-baseline`, `--unlock-config`, `--strict-tools`, `--git <auto|on|off>`, `--format <agent|human>`
 - `deny`: `--strict-tools`
-- `hook`: `<pre-edit|pre-cmd|post-audit|stop>`, `--block-exit-code <N>`, `--input <FILE>`
+- `hook`: `<pre-edit|pre-cmd|post-audit|session-start|stop>`, `--block-exit-code <N>`, `--input <FILE>`
 
 </details>
 

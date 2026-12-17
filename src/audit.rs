@@ -1,14 +1,17 @@
 mod baseline;
+pub mod contract;
 mod expr_signals;
 mod graph_signals;
 mod hygiene;
 mod hygiene_rules;
+pub mod infer;
 mod mod_index;
 mod report;
 mod shotgun;
 mod signals;
 mod truncate_flow;
 mod truncate_signal;
+pub mod vet;
 
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};

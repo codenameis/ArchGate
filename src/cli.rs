@@ -3,6 +3,8 @@ mod args;
 mod dispatch;
 mod hook_antigravity;
 mod hook_cmd;
+mod hook_session;
+mod intel_cmd;
 mod scan_cmd;
 
 use std::ffi::OsString;
@@ -73,7 +75,11 @@ where
 
     let (code, out_str, err_str) = match cli.command() {
         Command::Hook(hook_args) => {
-            let outcome = if stdin_is_tty && hook_args.event() == args::HookCommand::Stop {
+            let outcome = if stdin_is_tty
+                && matches!(
+                    hook_args.event(),
+                    args::HookCommand::Stop | args::HookCommand::SessionStart
+                ) {
                 hook_cmd::run_hook(
                     cli.root(),
                     cli.config(),

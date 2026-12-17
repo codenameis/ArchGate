@@ -1,6 +1,13 @@
 {
   "rust-ste-ironclad": {
     "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "archgate --root .. hook session-start",
+        "timeout": 10
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|mcp_agy-fast_fast_apply_edits",

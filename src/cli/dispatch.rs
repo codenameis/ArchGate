@@ -13,6 +13,7 @@ use crate::workspace::{
 
 use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
 use super::args::{BoundaryArgs, Command, InitArgs};
+use super::intel_cmd;
 use super::scan_cmd;
 
 pub(super) struct GlobalCliOpts<'a> {
@@ -84,7 +85,25 @@ pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> Com
     let agent_env = AgentEnv::from_process_env();
     match command {
         Command::Scan(_) => err_output("error: unreachable scan dispatch"),
-        Command::Init(args) => run_init(&paths, args, agent_env),
+        Command::Infer(args) => {
+            match intel_cmd::run_infer_cmd(&paths, args, agent_env, opts.offline) {
+                Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+                Err(msg) => err_output(&msg),
+            }
+        }
+        Command::Vet(args) => match intel_cmd::run_vet_cmd(&paths, args, opts.offline) {
+            Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+            Err(msg) => err_output(&msg),
+        },
+        Command::Contract(args) => match intel_cmd::run_contract_cmd(&paths, args, opts.offline) {
+            Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+            Err(msg) => err_output(&msg),
+        },
+        Command::Map(args) => match intel_cmd::run_map_cmd(&paths, args, opts.offline) {
+            Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+            Err(msg) => err_output(&msg),
+        },
+        Command::Init(args) => run_init(&paths, args, agent_env, opts.offline),
         Command::Boundary(args) => run_boundary_cmd(&mut paths, args, agent_env, opts.offline),
         Command::Fast(args) => run_fast_cmd(&paths, args, agent_env, opts.offline),
         Command::Verify(args) => run_verify_cmd(&paths, args, agent_env, opts.offline),
@@ -165,12 +184,45 @@ fn resolve_cli_optional_path(root: &Path, raw: Option<PathBuf>) -> Option<PathBu
     })
 }
 
-fn run_init(paths: &WorkspacePaths, args: &InitArgs, agent_env: AgentEnv) -> CommandOutput {
+fn run_init(
+    paths: &WorkspacePaths,
+    args: &InitArgs,
+    agent_env: AgentEnv,
+    offline: bool,
+) -> CommandOutput {
     let opts = args.to_scaffold_options(agent_env);
-    let res = match scaffold::run_init(paths, &opts) {
+    let mut res = match scaffold::run_init(paths, &opts) {
         Ok(r) => r,
         Err(err) => return err_output(&format!("error: {err}")),
     };
+
+    if args.infer_boundaries()
+        && opts.mode == ScaffoldMode::Write
+        && (res.created.iter().any(|p| p == "boundaries.toml")
+            || opts.overwrite == crate::scaffold::OverwritePolicy::Force)
+    {
+        let infer_opts = crate::audit::infer::InferOptions {
+            network: super::analysis_args::network_mode(offline),
+            ..crate::audit::infer::InferOptions::default()
+        };
+        match crate::audit::infer::run_infer(paths, &infer_opts) {
+            Ok(rep) => {
+                if let Err(err) = crate::workspace::write_bytes_atomic(
+                    &paths.boundaries_toml,
+                    rep.toml.as_bytes(),
+                ) {
+                    return err_output(&format!("error: {err}"));
+                }
+                if !res.created.iter().any(|p| p == "boundaries.toml")
+                    && !res.updated.iter().any(|p| p == "boundaries.toml")
+                {
+                    res.updated.push("boundaries.toml".to_owned());
+                }
+                res.skipped.retain(|p| p != "boundaries.toml");
+            }
+            Err(err) => return err_output(&format!("error: {err}")),
+        }
+    }
 
     if opts.mode == ScaffoldMode::Check {
         let stdout = if res.drifted.is_empty() {

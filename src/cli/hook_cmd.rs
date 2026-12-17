@@ -2,8 +2,6 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
-
 use crate::boundary::{
     self, BoundaryMode, BoundaryOptions, ConfigLockRequest, NetworkMode, ScopeEnforce,
     SnapshotAction, ToolStrictness,
@@ -14,6 +12,7 @@ use crate::workspace::{AgentEnv, WorkspacePaths};
 
 use super::args::{HookArgs, HookCommand};
 use super::hook_antigravity::{self, AntigravityEnvelope};
+use super::hook_session;
 
 pub(super) fn run_hook<R: Read>(
     root: &Path,
@@ -24,7 +23,7 @@ pub(super) fn run_hook<R: Read>(
 ) -> HookOutcome {
     let code = args.block_exit_code();
     let opts = args.to_guard_options(AgentEnv::from_process_env());
-    let raw = match read_hook_input(args.input_path(), stdin, code) {
+    let raw = match hook_session::read_hook_input(args.input_path(), stdin, code) {
         Ok(text) => text,
         Err(outcome) => return outcome,
     };
@@ -36,19 +35,33 @@ pub(super) fn run_hook<R: Read>(
     }
 
     match args.event() {
-        HookCommand::PreCmd => match extract_pre_cmd(&raw, code) {
+        HookCommand::PreCmd => match hook_session::extract_pre_cmd(&raw, code) {
             Ok(cmd) => guard::run_pre_cmd(&cmd, &opts),
             Err(outcome) => outcome,
         },
         HookCommand::PreEdit => {
-            let paths = match WorkspacePaths::new(root, None) {
+            let paths = match WorkspacePaths::new(root, config.cloned()) {
                 Ok(p) => p,
-                Err(err) => return block_root_err(code, root, &err),
+                Err(err) => return hook_session::block_root_err(code, root, &err),
             };
-            let payload = unwrap_tool_input_json_if_wrapped(&raw);
-            guard::run_pre_edit(&paths, &payload, &opts)
+            let payload = hook_session::unwrap_tool_input_json_if_wrapped(&raw);
+            let guard_out = guard::run_pre_edit(&paths, &payload, &opts);
+            if guard_out.exit_code != 0 {
+                return guard_out;
+            }
+            hook_session::run_pre_edit_arch_check(&paths, &payload, code)
         }
         HookCommand::PostAudit => run_post_audit_raw(root, &raw, code),
+        HookCommand::SessionStart => hook_session::run_session_start(
+            root,
+            config,
+            if offline {
+                NetworkMode::Offline
+            } else {
+                NetworkMode::Online
+            },
+            hook_session::HookWireFormat::Raw,
+        ),
         HookCommand::Stop => {
             let stop_boundary_mode = if opts.agent_env.is_full_scan() {
                 BoundaryMode::Full
@@ -92,8 +105,18 @@ fn run_antigravity_hook(
             }
             HookOutcome::allow()
         }
-        HookCommand::PreEdit => run_antigravity_pre_edit(eff_root, env, opts, code),
+        HookCommand::PreEdit => run_antigravity_pre_edit(eff_root, config, env, opts, code),
         HookCommand::PostAudit => run_antigravity_post_audit(eff_root, env, code),
+        HookCommand::SessionStart => hook_session::run_session_start(
+            eff_root,
+            config,
+            if offline {
+                NetworkMode::Offline
+            } else {
+                NetworkMode::Online
+            },
+            hook_session::HookWireFormat::Antigravity,
+        ),
         HookCommand::Stop => {
             let mode = if opts.agent_env.is_full_scan() {
                 BoundaryMode::Full
@@ -107,13 +130,14 @@ fn run_antigravity_hook(
 
 fn run_antigravity_pre_edit(
     eff_root: &Path,
+    config: Option<&PathBuf>,
     env: &AntigravityEnvelope,
     opts: guard::GuardOptions,
     code: u8,
 ) -> HookOutcome {
-    let paths = match WorkspacePaths::new(eff_root, None) {
+    let paths = match WorkspacePaths::new(eff_root, config.cloned()) {
         Ok(p) => p,
-        Err(err) => return block_root_err(code, eff_root, &err),
+        Err(err) => return hook_session::block_root_err(code, eff_root, &err),
     };
     let edits = match hook_antigravity::normalize_edits(env, &paths.root) {
         Ok(list) => list,
@@ -129,17 +153,27 @@ fn run_antigravity_pre_edit(
         }
     };
     let payloads: Vec<String> = edits.into_iter().filter_map(|e| e.payload_json).collect();
-    match payloads.as_slice() {
+    let guard_out = match payloads.as_slice() {
         [] => HookOutcome::allow(),
         [single] => guard::run_pre_edit(&paths, single, &opts),
         batch => guard::run_pre_edit_batch(&paths, batch, &opts),
+    };
+    if guard_out.exit_code != 0 {
+        return guard_out;
     }
+    for payload in &payloads {
+        let arch_out = hook_session::run_pre_edit_arch_check(&paths, payload, code);
+        if arch_out.exit_code != 0 {
+            return arch_out;
+        }
+    }
+    HookOutcome::allow()
 }
 
 fn run_antigravity_post_audit(eff_root: &Path, env: &AntigravityEnvelope, code: u8) -> HookOutcome {
     let paths = match WorkspacePaths::new(eff_root, None) {
         Ok(p) => p,
-        Err(err) => return block_root_err(code, eff_root, &err),
+        Err(err) => return hook_session::block_root_err(code, eff_root, &err),
     };
     let post_paths = match hook_antigravity::extract_post_paths(env, &paths.root) {
         Ok(list) => list,
@@ -172,7 +206,7 @@ fn run_antigravity_post_audit(eff_root: &Path, env: &AntigravityEnvelope, code: 
 fn run_post_audit_raw(root: &Path, raw: &str, code: u8) -> HookOutcome {
     let paths = match WorkspacePaths::new(root, None) {
         Ok(p) => p,
-        Err(err) => return block_root_err(code, root, &err),
+        Err(err) => return hook_session::block_root_err(code, root, &err),
     };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -187,7 +221,7 @@ fn run_post_audit_raw(root: &Path, raw: &str, code: u8) -> HookOutcome {
     }
 
     let raw_path = if trimmed.starts_with('{') {
-        let unwrapped = unwrap_tool_input_json_if_wrapped(trimmed);
+        let unwrapped = hook_session::unwrap_tool_input_json_if_wrapped(trimmed);
         match guard::extract_payload_path(&unwrapped) {
             Ok(p) => p,
             Err(err) => {
@@ -227,7 +261,7 @@ fn run_stop_hook(
 ) -> HookOutcome {
     let paths = match WorkspacePaths::new(root, config.cloned()) {
         Ok(p) => p,
-        Err(err) => return block_root_err(code, root, &err),
+        Err(err) => return hook_session::block_root_err(code, root, &err),
     };
     if let Some(cfg) = &paths.explicit_config
         && !cfg.is_file()
@@ -330,121 +364,4 @@ fn collect_stop_boundary_findings(
             vec!["templates/**".to_owned()],
         ),
     }
-}
-
-fn read_hook_input<R: Read>(
-    input_path: Option<&PathBuf>,
-    mut stdin: R,
-    code: u8,
-) -> Result<String, HookOutcome> {
-    if let Some(path) = input_path {
-        return std::fs::read_to_string(path).map_err(|err| {
-            HookOutcome::block(
-                code,
-                "HOOK_PAYLOAD_INVALID",
-                &path.display().to_string(),
-                "failed to read --input hook payload file",
-                &err.to_string(),
-                "verify the --input file path exists and contains UTF-8",
-            )
-        });
-    }
-    let mut buf = String::new();
-    stdin.read_to_string(&mut buf).map_err(|err| {
-        HookOutcome::block(
-            code,
-            "HOOK_PAYLOAD_INVALID",
-            "<stdin>",
-            "failed to read hook payload from stdin",
-            &err.to_string(),
-            "pass UTF-8 hook payload on stdin or via --input <FILE>",
-        )
-    })?;
-    Ok(buf)
-}
-
-fn extract_pre_cmd(raw: &str, code: u8) -> Result<String, HookOutcome> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(HookOutcome::block(
-            code,
-            "HOOK_PAYLOAD_INVALID",
-            "<payload>",
-            "empty pre-cmd hook input",
-            "expected command string or JSON object",
-            "provide command string or JSON with `command` field",
-        ));
-    }
-    if !trimmed.starts_with('{') {
-        return Ok(trimmed.to_owned());
-    }
-
-    let val: Value = serde_json::from_str(trimmed).map_err(|err| {
-        HookOutcome::block(
-            code,
-            "HOOK_PAYLOAD_INVALID",
-            "<payload>",
-            "malformed pre-cmd JSON payload",
-            &err.to_string(),
-            "provide valid JSON with a string `command` field",
-        )
-    })?;
-    let target_obj = val
-        .as_object()
-        .and_then(|root_obj| {
-            root_obj
-                .get("tool_input")
-                .and_then(Value::as_object)
-                .or(Some(root_obj))
-        })
-        .ok_or_else(|| {
-            HookOutcome::block(
-                code,
-                "HOOK_PAYLOAD_INVALID",
-                "<payload>",
-                "pre-cmd JSON root must be an object",
-                "unexpected JSON root type",
-                "provide a JSON object with `command`",
-            )
-        })?;
-
-    for key in ["command", "cmd", "CommandLine"] {
-        if let Some(cmd) = target_obj.get(key).and_then(Value::as_str)
-            && !cmd.trim().is_empty()
-        {
-            return Ok(cmd.to_owned());
-        }
-    }
-
-    Err(HookOutcome::block(
-        code,
-        "HOOK_PAYLOAD_INVALID",
-        "<payload>",
-        "pre-cmd JSON payload is missing string `command` field",
-        "expected command, cmd, or CommandLine string",
-        "provide `{\"command\": \"...\"}`",
-    ))
-}
-
-fn unwrap_tool_input_json_if_wrapped(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-        && !map.contains_key("file_path")
-        && !map.contains_key("path")
-        && let Some(inner @ Value::Object(_)) = map.get("tool_input")
-    {
-        return inner.to_string();
-    }
-    raw.to_owned()
-}
-
-fn block_root_err(code: u8, root: &Path, err: &dyn std::fmt::Display) -> HookOutcome {
-    HookOutcome::block(
-        code,
-        "HOOK_ROOT_INVALID",
-        &root.display().to_string(),
-        "failed to resolve workspace root",
-        &err.to_string(),
-        "pass an existing Rust workspace directory via --root <DIR>",
-    )
 }

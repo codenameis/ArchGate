@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use super::BoundaryError;
 use crate::graph::{WorkspaceGraph, rules};
 use crate::policy::{self, Diagnostic, FileRole, Severity};
 use crate::vcs::{VcsBackend, VcsError};
@@ -174,5 +175,79 @@ fn read_optional_file(path: &Path) -> Result<Option<String>, VcsError> {
             path: path.to_path_buf(),
             source,
         }),
+    }
+}
+
+pub(super) fn enforce_scope_contract_or_cap(
+    paths: &WorkspacePaths,
+    dirty_files: &BTreeSet<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(), BoundaryError> {
+    if paths.scope_contract.is_file() {
+        let current_head = paths.read_head_oid()?;
+        let Ok(raw) = std::fs::read_to_string(&paths.scope_contract) else {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                "failed to read scope_contract.json (fail-closed)".to_owned(),
+            ));
+            return Ok(());
+        };
+        let Ok(contract) = serde_json::from_str::<policy::ScopeContract>(&raw) else {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                "scope_contract.json is corrupt (fail-closed)".to_owned(),
+            ));
+            return Ok(());
+        };
+        if contract.head_oid.trim().is_empty() || contract.head_oid != current_head {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                format!(
+                    "scope_contract head_oid `{}` does not match current HEAD `{current_head}`",
+                    contract.head_oid
+                ),
+            ));
+            return Ok(());
+        }
+        if contract.allowed_files.iter().any(|p| p.contains('*')) {
+            diagnostics.push(scope001_diag(
+                ".agents/.state/scope_contract.json",
+                "wildcard globs are forbidden in scope_contract allowed_files".to_owned(),
+            ));
+            return Ok(());
+        }
+        let allowed: BTreeSet<String> = contract
+            .allowed_files
+            .iter()
+            .map(|p| policy::normalize_contract_entry(p))
+            .collect();
+        for dirty in dirty_files {
+            if !allowed.contains(dirty) {
+                diagnostics.push(scope001_diag(
+                    dirty,
+                    format!("dirty file `{dirty}` is outside scope_contract allowed_files"),
+                ));
+            }
+        }
+    } else if dirty_files.len() > 5 {
+        diagnostics.push(scope001_diag(
+            ".agents/.state/scope_contract.json",
+            format!(
+                "uncontracted dirty file count {} exceeds 5-file cap",
+                dirty_files.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn scope001_diag(file: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        rule_id: "SCOPE-001".to_owned(),
+        severity: Severity::Error,
+        file: file.to_owned(),
+        line: 1,
+        message,
+        baseline_key: None,
     }
 }

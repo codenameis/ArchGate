@@ -1,7 +1,9 @@
 mod arch;
 mod cycles;
+mod governance_gate;
 mod layout;
 mod scope;
+mod single_file;
 mod unsafe_gate;
 
 use std::collections::BTreeSet;
@@ -11,7 +13,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::graph::{self, GraphError};
-use crate::policy::{self, Diagnostic, PolicyError, Severity};
+use crate::policy::{self, BoundariesPolicy, Diagnostic, PolicyError};
 use crate::vcs::{self, GitMode, VcsError, WorkspaceContext};
 use crate::workspace::{
     self, AgentEnv, LockPolicyFlags, PrivilegedAction, WorkspaceError, WorkspacePaths,
@@ -19,6 +21,7 @@ use crate::workspace::{
 
 pub use crate::policy::{NetworkMode, ToolStrictness};
 use arch::ArchCheckInput;
+pub use single_file::{SingleFilePreCheck, check_single_file_edit};
 
 #[derive(Debug, Error)]
 pub enum BoundaryError {
@@ -227,42 +230,31 @@ fn execute_boundary_with_ctx(
     let dirty_files = ctx.vcs.dirty_files(paths)?;
     let ast_graph = graph::analyze_workspace_with_metadata(paths, metadata)?;
     let full = baseline_action == BoundaryBaselineAction::Write || opts.mode == BoundaryMode::Full;
-    let mut violations = arch::check_arch_and_ddd(&ArchCheckInput {
-        root: &paths.root,
-        metadata,
-        policy: &policy,
-        graph: &ast_graph,
-        scope_files: (!full).then_some(&dirty_files),
-    });
     let mut skipped_tools = Vec::new();
-    violations.extend(cycles::run_cargo_modules_acyclic(
+    let raw_violations = collect_boundary_diagnostics(
         paths,
-        metadata,
-        opts.strict_tools,
-        opts.network,
-        &mut skipped_tools,
-    ));
-    let effective_locks = match locks {
-        LockEnforcement::Harness => opts.agent_env.effective_locks(LockPolicyFlags {
-            lock_tests: opts.lock_tests,
-            lock_config: opts.config_lock != ConfigLockRequest::Unlock,
-        }),
-        LockEnforcement::Standalone => LockPolicyFlags {
-            lock_tests: false,
-            lock_config: false,
+        &CollectDiagnosticsInput {
+            opts,
+            ctx,
+            policy: &policy,
+            graph: &ast_graph,
+            dirty_files: &dirty_files,
+            locks,
+            full,
         },
-    };
-    violations.extend(scope::check_scope_and_integrity(
-        paths,
-        &ctx.vcs,
-        &ast_graph,
-        &dirty_files,
-        effective_locks,
-        full,
-    )?);
-    if matches!(locks, LockEnforcement::Harness) && opts.scope == ScopeEnforce::On {
-        enforce_scope_contract_or_cap(paths, &dirty_files, &mut violations)?;
-    }
+        &mut skipped_tools,
+    )?;
+    let mut violations = governance_gate::apply_governance_checks(
+        &governance_gate::GovernanceGateInput {
+            policy: &policy,
+            root: &paths.root,
+            metadata,
+            graph: &ast_graph,
+            dirty_files: &dirty_files,
+            today: policy::today_ymd_utc(),
+        },
+        raw_violations,
+    );
     violations = apply_boundary_baseline(paths, violations, baseline_action)?;
     let (exit_code, output) = if violations.is_empty() {
         if paths.should_write_repo_logs() {
@@ -311,78 +303,89 @@ fn write_and_format_failure(
     Ok(output)
 }
 
-fn enforce_scope_contract_or_cap(
-    paths: &WorkspacePaths,
-    dirty_files: &BTreeSet<String>,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Result<(), BoundaryError> {
-    if paths.scope_contract.is_file() {
-        let current_head = paths.read_head_oid()?;
-        let Ok(raw) = std::fs::read_to_string(&paths.scope_contract) else {
-            diagnostics.push(scope001_diag(
-                ".agents/.state/scope_contract.json",
-                "failed to read scope_contract.json (fail-closed)".to_owned(),
-            ));
-            return Ok(());
-        };
-        let Ok(contract) = serde_json::from_str::<policy::ScopeContract>(&raw) else {
-            diagnostics.push(scope001_diag(
-                ".agents/.state/scope_contract.json",
-                "scope_contract.json is corrupt (fail-closed)".to_owned(),
-            ));
-            return Ok(());
-        };
-        if contract.head_oid.trim().is_empty() || contract.head_oid != current_head {
-            diagnostics.push(scope001_diag(
-                ".agents/.state/scope_contract.json",
-                format!(
-                    "scope_contract head_oid `{}` does not match current HEAD `{current_head}`",
-                    contract.head_oid
-                ),
-            ));
-            return Ok(());
-        }
-        if contract.allowed_files.iter().any(|p| p.contains('*')) {
-            diagnostics.push(scope001_diag(
-                ".agents/.state/scope_contract.json",
-                "wildcard globs are forbidden in scope_contract allowed_files".to_owned(),
-            ));
-            return Ok(());
-        }
-        let allowed: BTreeSet<String> = contract
-            .allowed_files
-            .iter()
-            .map(|p| policy::normalize_contract_entry(p))
-            .collect();
-        for dirty in dirty_files {
-            if !allowed.contains(dirty) {
-                diagnostics.push(scope001_diag(
-                    dirty,
-                    format!("dirty file `{dirty}` is outside scope_contract allowed_files"),
-                ));
-            }
-        }
-    } else if dirty_files.len() > 5 {
-        diagnostics.push(scope001_diag(
-            ".agents/.state/scope_contract.json",
-            format!(
-                "uncontracted dirty file count {} exceeds 5-file cap",
-                dirty_files.len()
-            ),
-        ));
-    }
-    Ok(())
+struct CollectDiagnosticsInput<'a> {
+    opts: &'a BoundaryOptions,
+    ctx: &'a WorkspaceContext,
+    policy: &'a BoundariesPolicy,
+    graph: &'a graph::WorkspaceGraph,
+    dirty_files: &'a BTreeSet<String>,
+    locks: LockEnforcement,
+    full: bool,
 }
 
-fn scope001_diag(file: &str, message: String) -> Diagnostic {
-    Diagnostic {
-        rule_id: "SCOPE-001".to_owned(),
-        severity: Severity::Error,
-        file: file.to_owned(),
-        line: 1,
-        message,
-        baseline_key: None,
+fn collect_boundary_diagnostics(
+    paths: &WorkspacePaths,
+    input: &CollectDiagnosticsInput<'_>,
+    skipped_tools: &mut Vec<String>,
+) -> Result<Vec<Diagnostic>, BoundaryError> {
+    let mut violations = arch::check_arch_and_ddd(&ArchCheckInput {
+        root: &paths.root,
+        metadata: &input.ctx.metadata,
+        policy: input.policy,
+        graph: input.graph,
+        scope_files: (!input.full).then_some(input.dirty_files),
+    });
+    violations.extend(cycles::run_cargo_modules_acyclic(
+        paths,
+        &input.ctx.metadata,
+        input.opts.strict_tools,
+        input.opts.network,
+        skipped_tools,
+    ));
+    let effective_locks = match input.locks {
+        LockEnforcement::Harness => input.opts.agent_env.effective_locks(LockPolicyFlags {
+            lock_tests: input.opts.lock_tests,
+            lock_config: input.opts.config_lock != ConfigLockRequest::Unlock,
+        }),
+        LockEnforcement::Standalone => LockPolicyFlags {
+            lock_tests: false,
+            lock_config: false,
+        },
+    };
+    violations.extend(scope::check_scope_and_integrity(
+        paths,
+        &input.ctx.vcs,
+        input.graph,
+        input.dirty_files,
+        effective_locks,
+        input.full,
+    )?);
+    if matches!(input.locks, LockEnforcement::Harness) && input.opts.scope == ScopeEnforce::On {
+        scope::enforce_scope_contract_or_cap(paths, input.dirty_files, &mut violations)?;
     }
+    Ok(violations)
+}
+
+pub(crate) fn collect_unwaived_full_diagnostics(
+    paths: &WorkspacePaths,
+    ctx: &WorkspaceContext,
+    policy: &BoundariesPolicy,
+    ast_graph: &graph::WorkspaceGraph,
+) -> Result<Vec<Diagnostic>, BoundaryError> {
+    let dirty_files = ctx.vcs.dirty_files(paths)?;
+    let mut skipped_tools = Vec::new();
+    let opts = BoundaryOptions::default();
+    let mut diags = collect_boundary_diagnostics(
+        paths,
+        &CollectDiagnosticsInput {
+            opts: &opts,
+            ctx,
+            policy,
+            graph: ast_graph,
+            dirty_files: &dirty_files,
+            locks: LockEnforcement::Standalone,
+            full: true,
+        },
+        &mut skipped_tools,
+    )?;
+    diags.extend(governance_gate::collect_frozen_diagnostics(
+        policy,
+        &paths.root,
+        &ctx.metadata,
+        ast_graph,
+        &dirty_files,
+    ));
+    Ok(diags)
 }
 
 fn validate_boundary_privileges(

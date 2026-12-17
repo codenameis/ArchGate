@@ -27,6 +27,7 @@ ArchGate compiles those checks into deterministic AST (`syn`), graph (`petgraph`
 3. **Honest degradation:** Missing optional binaries (`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`) are explicitly recorded in `skipped` instead of guessed with heuristics.
 4. **Targeted FFI/SIMD `unsafe` isolation (`v6.2`):** Normal crates keep `unsafe_code = "deny"` (`ARCH-UNSAFE-001`), while dedicated Leaf FFI/SIMD crates can opt into `allow_unsafe = true` under mandatory safety-lint enforcement and non-blocking `SIG-UNSAFE-SURFACE-001` audit coordinates.
 5. **Standalone zero-footprint mode (`archgate scan`):** Run `archgate scan [PATH]` like Clippy on any Rust workspace without writing `.archgate/`, `boundaries.toml`, `justfile`, or hooks into the target repository. Multi-crate workspaces without `boundaries.toml` automatically synthesize sibling workspace crate dependencies.
+6. **Architecture Inference, Drift Vetting & Decision Contracts (`v0.2.0`):** Infer starter `boundaries.toml` DAGs (`infer` / `init --infer`), audit spec-to-code drift (`vet`), inject `map` / `contract <FILE>` context at `SessionStart`, bind `[[decisions]]` / `rationale` / `frozen = true` / time-bounded `[[waivers]]` directly into `[why: ...]` errors and `pre-edit` in-memory checks (`ARCH-FROZEN-001`).
 
 ---
 
@@ -92,6 +93,13 @@ ArchGate enforces its own **5-Zone unidirectional DAG** declared in [boundaries.
 - **L2_engines:** Hook gates, architecture/cycle/DDD checks, 1-shot diagnostic compressor, pure-Rust SCIP decoder, Git history, template bundler.
 - **L3a_analysis:** `COH-001..004` cohesion engines, shotgun-surgery churn/hot-function correlation, hygiene, and unidirectional baseline ratcheting.
 - **L3b_shell:** CLI parsing (`clap`), `BufWriter` I/O, fast-path hook routing, and composite command pipelines.
+
+### Architectural Governance (`boundaries.toml`, `v0.2.0`)
+
+`boundaries.toml` supports backward-compatible architectural rationale and lock governance:
+- **`frozen = true`:** Freezes stable zones (`ARCH-FROZEN-001` blocks edits in `pre-edit` and `boundary`).
+- **`rationale`, `forbid_reasons`, `[[decisions]]`:** Explains *why* a boundary exists, appended as `[why: ...]` on `ARCH-001`, `ARCH-UNSAFE-001`, and `ARCH-FROZEN-001` diagnostics and surfaced by `contract`/`map`.
+- **`[[waivers]]`:** Scoped temporary exceptions (`rule`, `scope` glob, `reason`, optional `expires = "YYYY-MM-DD"` UTC enforced via `WAIVER-EXPIRED` and tracked by `vet`).
 
 ---
 
@@ -189,19 +197,27 @@ archgate scan . --diff --format json --baseline ~/archgate-baseline.json
 ### Typical Workflow
 
 ```bash
-# 1. Scaffold 17 token-slim harness configs (preserves existing files)
+# 0. Infer a starter boundaries.toml DAG (or scaffold with `archgate init --infer`)
+archgate infer
+
+# 1. Inspect workspace zone map or per-file architectural contract
+archgate map --format text
+archgate contract src/lib.rs
+
+# 2. Scaffold 17 token-slim harness configs (preserves existing files)
 archgate init
 
-# 2. Enforce architecture, cycle, DDD, Ironclad AST, and diff locks
+# 3. Enforce architecture, cycle, DDD, Ironclad AST, diff locks, and frozen zones
 archgate boundary --full
 
-# 3. Run boundary + fmt + clippy JSON + ast-grep (3-byte OK\n on pass)
+# 4. Run boundary + fmt + clippy JSON + ast-grep (3-byte OK\n on pass)
 archgate fast --workspace
 
-# 4. Run fast + nextest/test + doctests + cargo doc + write verified receipt
+# 5. Run fast + nextest/test + doctests + cargo doc + write verified receipt
 archgate verify --workspace
 
-# 5. Run cohesion, shotgun-surgery, and visibility/hygiene audit
+# 6. Audit spec drift (`vet`) and cohesion, shotgun-surgery, and visibility/hygiene
+archgate vet --format text
 archgate audit --full-repo --scip auto --format agent
 ```
 
@@ -224,27 +240,35 @@ Zero-config fallback works automatically on Rust crates without `boundaries.toml
 | Command | Primary Role | Pass Output |
 | :--- | :--- | :--- |
 | `scan` | Run standalone zero-footprint `boundary` + `audit` scan on `[PATH]` (`full` by default, `--diff` optional) | Summary + coordinates / JSON |
-| `init` | Deploy or drift-check 17 embedded harness templates | JSON summary |
-| `boundary` | Enforce crate/zone DAGs, `tarjan_scc` cycles, `DDD-001`, `ARCH-UNSAFE-001`, Ironclad AST, diff locks | `OK\n` (3 B) |
+| `infer` | Infer layered zone DAG (`L0_core`..`L{k}`, `unsafe` crate isolation) from Cargo/`use` graph | `boundaries.toml` (or write summary) |
+| `vet` | Audit `boundaries.toml` vs code/history drift (`VET-UNOWNED`, `VET-STALE-*`, `VET-ONE-WAY`, co-change, waivers) | Drift summary / JSON |
+| `contract` | Show per-file zone rules, decisions, Dual-LOC caps, `pub` symbols, downstream zones, and co-change partners | Compact contract / JSON |
+| `map` | Render workspace zone topology, lock/unsafe flags, rationale, and unowned units | Text / Mermaid / JSON |
+| `init` | Deploy or drift-check 17 embedded harness templates (`--infer` auto-generates `boundaries.toml`) | JSON summary |
+| `boundary` | Enforce crate/zone DAGs, `tarjan_scc` cycles, `DDD-001`, `ARCH-UNSAFE-001`, `ARCH-FROZEN-001`, Ironclad AST, diff locks | `OK\n` (3 B) |
 | `fast` | Run `boundary`, `cargo fmt --check`, `clippy` JSON, and `ast-grep` | `OK\n` (3 B) |
 | `verify` | Run `fast`, `nextest`/`test`, `--doc`, `cargo doc`, and issue receipt | `OK\n` (3 B) |
 | `mutants` | Run `cargo mutants --in-diff` with `MUT-001..003` checks | `OK\n` (3 B) |
 | `audit` | Run `COH-001..004`, `SHOTGUN-*`, hygiene, `SIG-*` (`SIG-UNSAFE-SURFACE-001`), and baseline ratcheting | 1-line JSON |
 | `deny` | Run `cargo deny check` and spill raw logs on failure | `OK\n` (3 B) |
-| `hook` | Fast-path `pre-edit`, `pre-cmd`, `post-audit`, and `stop` gates | 0 B (silent) |
+| `hook` | Fast-path `session-start`, in-memory arch `pre-edit`, `pre-cmd`, `post-audit`, and `stop` gates | `injectSteps` or 0 B |
 
 <details>
 <summary>Detailed Subcommand Flags</summary>
 
 - `scan`: `[PATH]`, `--diff`, `--no-cache`, `--format <text|json>`, `--checks <all|boundary|audit>`, `--scip <auto|on|off>`, `--git <auto|on|off>`
-- `init`: `--check`, `--dry-run`, `--force`, `--toolchain <VER>`
+- `infer`: `--write`, `--force`, `--by <auto|crate|module>`, `--git <auto|on|off>`
+- `vet`: `--format <text|json>`, `--window-days <DAYS>`, `--git <auto|on|off>`
+- `contract`: `<FILE>`, `--format <text|json>`, `--window-days <DAYS>`, `--git <auto|on|off>`
+- `map`: `--format <text|mermaid|json>`, `--git <auto|on|off>`
+- `init`: `--check`, `--dry-run`, `--force`, `--infer`, `--toolchain <VER>`
 - `boundary`: `--diff` | `--full`, `--max-issues <N>`, `--scope <FILE>`, `--lock-tests`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git <auto|on|off>`
 - `fast`: `--workspace`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
 - `verify`: `--workspace`, `--max-fail-lines <N>`, `--max-assert-chars <N>`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
 - `mutants`: `--mutants-jobs <N>`, `--mutants-timeout <S>`, `--max-mutants <N>`, `--strict-verify`, `--strict-tools`, `--git <auto|on|off>`
 - `audit`: `--touched-only` | `--full-repo`, `--top <N>`, `--max-hygiene <N>`, `--window-days <D>`, `--scip <auto|on|off>`, `--write-baseline` | `--diff-baseline`, `--unlock-config`, `--strict-tools`, `--git <auto|on|off>`, `--format <agent|human>`
 - `deny`: `--strict-tools`
-- `hook`: `<pre-edit|pre-cmd|post-audit|stop>`, `--block-exit-code <N>`, `--input <FILE>`
+- `hook`: `<pre-edit|pre-cmd|post-audit|session-start|stop>`, `--block-exit-code <N>`, `--input <FILE>`
 
 </details>
 

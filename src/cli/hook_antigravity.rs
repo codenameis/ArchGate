@@ -10,6 +10,7 @@ use super::args::HookCommand;
 #[derive(Debug, Clone)]
 pub(super) struct AntigravityEnvelope {
     cwd: Option<PathBuf>,
+    workspace_paths: Vec<PathBuf>,
     artifact_dir: Option<PathBuf>,
     error: Option<String>,
     tool_name: Option<String>,
@@ -32,7 +33,8 @@ pub(super) fn parse_envelope(raw: &str) -> Option<AntigravityEnvelope> {
     };
     let is_agy = obj.contains_key("hookEventName")
         || obj.contains_key("toolCall")
-        || obj.contains_key("terminationReason");
+        || obj.contains_key("terminationReason")
+        || obj.contains_key("workspacePaths");
     if !is_agy {
         return None;
     }
@@ -45,8 +47,18 @@ pub(super) fn parse_envelope(raw: &str) -> Option<AntigravityEnvelope> {
         .and_then(|tc| tc.get("args"))
         .and_then(Value::as_object)
         .cloned();
+    let workspace_paths = obj
+        .get("workspacePaths")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        });
     Some(AntigravityEnvelope {
         cwd: obj.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+        workspace_paths,
         artifact_dir: obj
             .get("artifactDirectoryPath")
             .and_then(Value::as_str)
@@ -75,6 +87,9 @@ pub(super) fn resolve_effective_root(cli_root: &Path, env: &AntigravityEnvelope)
         && cwd.is_dir()
     {
         return cwd.clone();
+    }
+    if let Some(ws) = env.workspace_paths.iter().find(|p| p.is_dir()) {
+        return ws.clone();
     }
     cli_root.to_path_buf()
 }
@@ -212,6 +227,7 @@ pub(super) fn format_outcome(event: HookCommand, outcome: &HookOutcome) -> HookO
             }
         }
         HookCommand::PostAudit => "{}\n".to_owned(),
+        HookCommand::SessionStart => outcome.stdout.clone(),
         HookCommand::Stop => {
             if outcome.exit_code == 0 {
                 "{}\n".to_owned()

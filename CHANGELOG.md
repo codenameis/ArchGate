@@ -7,9 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-17
+
 ### Added
-- **Always Full-Scan Mode (`ARCHGATE_FULL_SCAN=1`):** Upgrades default scopes for `boundary` (`--full`), `fast` (`--workspace`), `verify` (`--workspace`), `audit` (`--full-repo`), and `hook stop` (`--full`) globally across projects while respecting explicit `--diff` / `--touched-only` overrides.
-- Global environment configuration support (`-FullScan` in `scripts/install.ps1`, `--full-scan` in `scripts/install.sh`).
+- **Architecture Inference (`infer`, `init --infer`):**
+  - Automatically infers a layered zone DAG (`L0_core`, `L{k}_layer`, `L{k}_shell`, `L{k}_unsafe`) from Cargo workspace dependencies or intra-crate `use` edges via `tarjan_scc` SCC condensation.
+  - Isolates crates containing production `unsafe` into dedicated `allow_unsafe = true` crate zones and reports detected cycles.
+  - Added `--write` / `--force` / `--by <auto|crate|module>` on `archgate infer` and `--infer` on `archgate init` to generate starter `boundaries.toml` (respecting agent lock guards).
+- **Spec-Code Drift Auditing (`vet`):**
+  - Detects architectural drift across `boundaries.toml` and live code/VCS history: `VET-UNOWNED`, `VET-STALE-REF`, `VET-STALE-ALLOW`, `VET-ONE-WAY`, `VET-COCHANGE-CROSS-ZONE`, `VET-WAIVER-EXPIRED`, and `VET-WAIVER-UNUSED`.
+- **Policy Governance & Rationale (`policy`, `boundary`):**
+  - Added backward-compatible `boundaries.toml` governance fields: top-level `[[decisions]]` and `[[waivers]]` (with `expires = "YYYY-MM-DD"` UTC enforcement via `WAIVER-EXPIRED`), plus per-zone `rationale`, `decisions`, `forbid_reasons`, and `frozen = true`.
+  - Enforces `ARCH-FROZEN-001` on edits touching frozen zones and enriches `ARCH-001` / `ARCH-UNSAFE-001` / `ARCH-FROZEN-001` diagnostics with `[why: ...]` decision/rationale provenance.
+- **Agent Orientation Contracts & Maps (`contract`, `map`):**
+  - Added `archgate contract <FILE>` returning zone lock status, allowed/forbidden zones and crates, decision statements, Dual-LOC status, exported `pub` symbols, downstream consumer zones, and top Git co-change partners.
+  - Added `archgate map [--format text|mermaid|json]` rendering the workspace zone topology, flags (`frozen`, `unsafe`, `intra=off`), rationale, and unowned units.
+- **Hook Architecture Enforcement (`hook session-start`, `hook pre-edit`, `templates/hooks.json`):**
+  - Added `archgate hook session-start` to inject the workspace `archgate map` at session startup (supporting both Antigravity `injectSteps` envelopes with `workspacePaths` resolution and raw text output).
+  - Upgraded `hook pre-edit` to run fast single-file in-memory AST + policy checks (`ARCH-FROZEN-001`, `ARCH-001`, `ARCH-UNSAFE-001`, `ARCH-LOC-001`) before edits land on disk.
+- **Always Full-Scan Mode, Crate `allow_unsafe` & Standalone `scan` (since `0.1.0`):**
+  - Upgrades default scopes for `boundary`, `fast`, `verify`, `audit`, and `hook stop` globally when `ARCHGATE_FULL_SCAN=1`, with `-FullScan` / `--full-scan` installer support.
+  - Added `archgate scan [PATH]` standalone zero-footprint mode and crate-level `allow_unsafe = true` isolation (`SIG-UNSAFE-SURFACE-001`).
 
 ## [0.1.0] - 2026-12-14
 

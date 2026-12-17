@@ -1,5 +1,6 @@
 mod baseline;
 mod cargo_lock;
+mod governance;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,10 @@ pub use baseline::{
 pub use cargo_lock::{
     BANNED_FILENAMES, CargoLockError, ProtectedPathKind, RUNTIME_ARTIFACTS, check_cargo_toml_lock,
     classify_protected_path, is_banned_filename, is_protected_path, is_runtime_artifact,
+};
+pub use governance::{
+    DecisionConfig, WaiverConfig, ZoneGovernance, ZoneLockMode, apply_policy_waivers,
+    format_zone_why, is_waiver_expired, today_ymd_utc, waiver_matches,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +121,12 @@ pub struct BoundariesPolicy {
     pub receipt_extra_globs: Vec<String>,
     #[serde(default)]
     pub zones: Vec<ZoneConfig>,
+    #[serde(default)]
+    pub decisions: Vec<DecisionConfig>,
+    #[serde(default)]
+    pub waivers: Vec<WaiverConfig>,
+    #[serde(default)]
+    pub zone_governance: BTreeMap<String, ZoneGovernance>,
 }
 
 impl BoundariesPolicy {
@@ -142,6 +153,18 @@ impl BoundariesPolicy {
             .iter()
             .any(|z| z.allow_unsafe && z.crates.iter().any(|c| crate_name_matches(c, pkg_name)))
     }
+
+    #[must_use]
+    pub fn zone_governance(&self, zone_name: &str) -> Option<&ZoneGovernance> {
+        self.zone_governance.get(zone_name)
+    }
+
+    #[must_use]
+    pub fn is_zone_frozen(&self, zone_name: &str) -> bool {
+        self.zone_governance
+            .get(zone_name)
+            .is_some_and(|g| g.lock_mode.is_frozen())
+    }
 }
 
 fn crate_name_matches(declared: &str, pkg_name: &str) -> bool {
@@ -155,17 +178,7 @@ pub struct PackageTargetSummary {
 }
 
 pub fn parse_boundaries_toml(raw: &str) -> Result<BoundariesPolicy, PolicyError> {
-    let mut policy: BoundariesPolicy = toml::from_str(raw)?;
-    for zone in &policy.zones {
-        if zone.allow_unsafe && (!zone.modules.is_empty() || zone.crates.is_empty()) {
-            return Err(PolicyError::InvalidPolicy(format!(
-                "zone `{}` sets `allow_unsafe = true`, which is only allowed on crate-level `crates = [...]` zones (module-level `modules = [...]` is forbidden)",
-                zone.name
-            )));
-        }
-    }
-    policy.policy_mode = PolicyMode::Explicit;
-    Ok(policy)
+    governance::parse_raw_boundaries_toml(raw)
 }
 
 #[must_use]
@@ -200,6 +213,9 @@ pub fn synthesize_zero_config(packages: &[PackageTargetSummary]) -> BoundariesPo
         allow_prelude_glob: true,
         receipt_extra_globs: default_receipt_extra_globs(),
         zones,
+        decisions: Vec::new(),
+        waivers: Vec::new(),
+        zone_governance: BTreeMap::new(),
     }
 }
 

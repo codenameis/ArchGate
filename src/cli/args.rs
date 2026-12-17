@@ -65,6 +65,10 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
     Scan(super::scan_cmd::ScanArgs),
+    Infer(super::intel_cmd::InferArgs),
+    Vet(super::intel_cmd::VetArgs),
+    Contract(super::intel_cmd::ContractArgs),
+    Map(super::intel_cmd::MapArgs),
     Hook(HookArgs),
     Init(InitArgs),
     Boundary(BoundaryArgs),
@@ -90,6 +94,7 @@ pub(super) enum HookCommand {
     PreEdit,
     PreCmd,
     PostAudit,
+    SessionStart,
     Stop,
 }
 
@@ -130,11 +135,17 @@ pub(super) struct InitArgs {
     mode: InitModeFlags,
     #[arg(long)]
     force: bool,
+    #[arg(long)]
+    infer: bool,
     #[arg(long, value_name = "VER", default_value = "stable")]
     toolchain: String,
 }
 
 impl InitArgs {
+    pub(super) const fn infer_boundaries(&self) -> bool {
+        self.infer
+    }
+
     pub(super) fn to_scaffold_options(&self, agent_env: AgentEnv) -> ScaffoldOptions {
         let mode = if self.mode.check {
             ScaffoldMode::Check
