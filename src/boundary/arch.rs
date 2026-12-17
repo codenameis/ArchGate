@@ -5,11 +5,10 @@ use cargo_metadata::{DependencyKind, Metadata};
 use crate::graph::{AnalyzedFile, UseGlobKind, WorkspaceGraph};
 use crate::policy::{
     self, BoundariesPolicy, Diagnostic, FileRole, Severity, ZoneConfig, ZoneProfile,
-    is_banned_filename,
 };
 use crate::workspace::WorkspaceDepIndex;
 
-use super::cycles::{check_crate_cycles, find_scoped_graph_sccs};
+use super::cycles::{check_crate_cycles, find_scoped_module_sccs_by_pkg};
 use super::layout::{
     FileNodeInfo, ModuleGraphEdge, PkgInfo, build_pkg_infos, collect_mod_edges, is_ancestor_mod,
     map_files_to_packages, resolve_same_crate_mod, resolve_zone,
@@ -83,9 +82,8 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
         }
     }
 
-    diagnostics.extend(find_scoped_graph_sccs(
+    diagnostics.extend(find_scoped_module_sccs_by_pkg(
         &module_edges,
-        "module",
         input.scope_files,
     ));
     super::unsafe_gate::check_unsafe_isolation(
@@ -152,7 +150,7 @@ fn check_file_hygiene(
     policy: &BoundariesPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if is_banned_filename(rel_path) {
+    if policy::is_banned_filename_for_policy(rel_path, policy.allow_mod_rs) {
         push_arch_diag(
             rel_path,
             1,
@@ -263,6 +261,7 @@ fn inspect_file_use_edges(ctx: &mut UseCheckCtx<'_>) {
                 && !is_ancestor_mod(&target_mod, &ctx.finfo.mod_path)
             {
                 ctx.module_edges.push(ModuleGraphEdge {
+                    pkg_idx: ctx.finfo.pkg_idx,
                     from_mod: ctx.finfo.mod_path.clone(),
                     to_mod: target_mod.clone(),
                     weight: 1,

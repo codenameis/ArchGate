@@ -343,6 +343,7 @@ fn collect_waiver_findings(
             )))
         })?;
 
+    let mut audit_targets: Option<Vec<(String, Option<String>, String)>> = None;
     let mut out = Vec::new();
     for waiver in &policy.waivers {
         if policy::is_waiver_expired(waiver, today) {
@@ -361,10 +362,24 @@ fn collect_waiver_findings(
                     waiver.rule, waiver.id
                 ),
             });
-        } else if !raw_diags
+            continue;
+        }
+        let matched_boundary = raw_diags
             .iter()
-            .any(|d| policy::waiver_matches(waiver, &d.rule_id, &d.file))
-        {
+            .any(|d| policy::waiver_matches_diagnostic(waiver, d));
+        if matched_boundary {
+            continue;
+        }
+        let targets = if let Some(cached) = &audit_targets {
+            cached
+        } else {
+            let loaded = super::report::collect_unwaived_audit_targets(paths, ctx, policy, graph)?;
+            audit_targets.insert(loaded)
+        };
+        let matched_audit = targets.iter().any(|(rule, sub, file)| {
+            policy::waiver_matches_target(waiver, rule, sub.as_deref(), file)
+        });
+        if !matched_audit {
             out.push(VetFinding {
                 rule_id: "VET-WAIVER-UNUSED".to_owned(),
                 severity: "warning".to_owned(),

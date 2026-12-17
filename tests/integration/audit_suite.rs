@@ -335,3 +335,68 @@ fn archgate_self_audit_full_repo_is_clean() {
     assert_eq!(parsed["hygiene"].as_array().unwrap().len(), 0);
     assert_eq!(res.exit_code, 0);
 }
+
+#[test]
+fn v64_scan_reports_capped_hygiene_total() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from("pub fn live() -> i32 { 1 }\n");
+    for i in 0..55 {
+        writeln!(body, "#[allow(dead_code)]\nfn dead_{i}() {{}}").unwrap();
+    }
+    let tmp = make_temp_crate("capped_hygiene", &[("src/lib.rs", &body)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+
+    let capped = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            max_hygiene: 10,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(capped.report.hygiene.len(), 10);
+    assert_eq!(capped.report.hygiene_total, Some(55));
+
+    let uncapped = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            max_hygiene: 100,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(uncapped.report.hygiene.len(), 55);
+    assert_eq!(uncapped.report.hygiene_total, None);
+
+    let repo_arg = tmp.path().to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = archgate::cli::run_with_io(
+        [
+            "archgate",
+            "scan",
+            &repo_arg,
+            "--no-cache",
+            "--format",
+            "text",
+        ],
+        std::io::Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, std::process::ExitCode::from(1));
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("hygiene=50/55"),
+        "expected hygiene=50/55 in scan text output, got:\n{text}"
+    );
+}

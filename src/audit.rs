@@ -9,6 +9,7 @@ mod mod_index;
 mod report;
 mod shotgun;
 mod signals;
+mod triangle_filter;
 mod truncate_flow;
 mod truncate_signal;
 pub mod vet;
@@ -21,7 +22,7 @@ use thiserror::Error;
 use crate::cohesion::{self, CohesionFinding};
 use crate::git_history::{self, GitHistoryError, GitHistoryOptions};
 use crate::graph::{self, GraphError, WorkspaceGraph};
-use crate::policy::{FileRole, PolicyError, PolicyMode};
+use crate::policy::{self, FileRole, PolicyError, PolicyMode};
 use crate::scip::{self, ScipError, ScipIndex, ScipMode, ScipRunOptions, ScipStatus};
 use crate::vcs::{self, GitMode, VcsError, WorkspaceContext};
 use crate::workspace::{AgentEnv, PrivilegedAction, WorkspaceError, WorkspacePaths};
@@ -124,6 +125,8 @@ pub struct AuditReport {
     pub cohesion: Vec<CohesionFinding>,
     pub shotgun: Vec<ShotgunFinding>,
     pub hygiene: Vec<HygieneFinding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hygiene_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signals: Option<Vec<SignalFinding>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -254,25 +257,21 @@ type StreamedProd = (
     BTreeSet<String>,
 );
 
-#[derive(Clone, Copy)]
-struct StreamScipCtx<'a> {
-    index: Option<&'a ScipIndex>,
-    lookup: Option<&'a scip::ScipSymbolLookup<'a>>,
-}
-
-fn stream_prod_files(
+pub(in crate::audit) fn stream_prod_files(
     paths: &WorkspacePaths,
     graph: &WorkspaceGraph,
     mod_idx: &mod_index::WorkspaceModIndex<'_>,
     scope_files: Option<&BTreeSet<String>>,
-    scip_ctx: StreamScipCtx<'_>,
+    scip_ctx: Option<(&ScipIndex, &scip::ScipSymbolLookup<'_>)>,
 ) -> StreamedProd {
-    let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip_ctx.index, scope_files);
+    let scip_index = scip_ctx.map(|(idx, _)| idx);
+    let scip_lookup = scip_ctx.map(|(_, lk)| lk);
+    let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip_index, scope_files);
     let mut restricted_mods = std::collections::BTreeMap::new();
     let mut signals = Vec::new();
     let mut extra_skipped = BTreeSet::new();
     let ret_table = mod_index::WorkspaceReturnTable::new(graph, mod_idx);
-    let need_all_prod = scip_ctx.index.is_some();
+    let need_all_prod = scip_index.is_some();
 
     for (rel_path, analyzed) in &graph.files {
         if analyzed.role != FileRole::Prod {
@@ -301,7 +300,7 @@ fn stream_prod_files(
                 rel_path,
                 &ast,
                 &ret_table,
-                scip_ctx.lookup,
+                scip_lookup,
                 &mut signals,
                 &mut extra_skipped,
             );
@@ -328,12 +327,13 @@ fn execute_audit_core(
     let policy_mode = policy.policy_mode;
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
     let scip_lookup = scip_exec.index.map(scip::ScipSymbolLookup::new);
-    let stream_ctx = StreamScipCtx {
-        index: scip_exec.index,
-        lookup: scip_lookup.as_ref(),
-    };
-    let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
-        stream_prod_files(paths, graph, &mod_idx, scope_files, stream_ctx);
+    let (cohesion_rep, restricted_mods, mut signals, extra_skipped) = stream_prod_files(
+        paths,
+        graph,
+        &mod_idx,
+        scope_files,
+        scip_exec.index.zip(scip_lookup.as_ref()),
+    );
     graph_signals::append_graph_signals(graph, &mod_idx, &policy, scope_files, &mut signals);
     signals::sort_signals(&mut signals);
     let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
@@ -394,6 +394,8 @@ fn execute_audit_core(
         vcs: &ctx.vcs,
         hist_opts: &hist_opts,
         scip_label: scip_exec.label,
+        policy: &policy,
+        today: policy::today_ymd_utc(),
     };
     report::finalize_audit_report(&fin_ctx, collected)
 }

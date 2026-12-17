@@ -110,14 +110,22 @@ pub fn is_protected_path(rel_path: &str) -> bool {
 }
 
 #[must_use]
-pub fn is_banned_filename(rel_path: &str) -> bool {
+pub fn is_banned_filename_for_policy(rel_path: &str, allow_mod_rs: bool) -> bool {
     let norm = super::normalize_rel_path(rel_path);
     let Some(file_name) = norm.rsplit('/').next() else {
         return false;
     };
+    if allow_mod_rs && file_name.eq_ignore_ascii_case("mod.rs") {
+        return false;
+    }
     BANNED_FILENAMES
         .iter()
         .any(|banned| file_name.eq_ignore_ascii_case(banned))
+}
+
+#[must_use]
+pub fn is_banned_filename(rel_path: &str) -> bool {
+    is_banned_filename_for_policy(rel_path, false)
 }
 
 pub fn check_cargo_toml_lock(

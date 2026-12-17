@@ -9,7 +9,8 @@ use crate::scip::{ScipSymbolLookup, ScipTruncateType};
 use super::mod_index::WorkspaceReturnTable;
 use super::signals::SignalFinding;
 use super::truncate_flow::{
-    collect_non_mut_read_vars, receiver_key, unwrap_expr, var_in_later_branch_cond,
+    CheckpointTracker, collect_non_mut_read_vars, receiver_key, unwrap_expr,
+    var_in_later_branch_cond,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,9 +48,11 @@ pub(super) fn analyze_fn_truncate(
         }
     }
     let fn_returns_vec = matches!(&sig.output, ReturnType::Type(_, ty) if classify_syn_type(ty, 0) == LocalType::Vec);
+    let checkpoints = CheckpointTracker::collect_from_block(block);
     let mut visitor = PostTruncateVisitor {
         owner,
         fn_returns_vec,
+        checkpoints,
         ctx,
         vars,
         read_before: BTreeSet::new(),
@@ -63,6 +66,7 @@ pub(super) fn analyze_fn_truncate(
 struct PostTruncateVisitor<'a, 'ast> {
     owner: Option<&'a str>,
     fn_returns_vec: bool,
+    checkpoints: CheckpointTracker,
     ctx: &'a TruncateFileCtx<'a>,
     vars: BTreeMap<String, (LocalType, Option<String>)>,
     read_before: BTreeSet<String>,
@@ -271,7 +275,11 @@ fn record_truncate_call(vis: &mut PostTruncateVisitor<'_, '_>, node: &syn::ExprM
         && recv_key.as_deref().is_some_and(|k| {
             vis.read_before.contains(k) && !var_in_later_branch_cond(k, &vis.after_stack)
         });
-    if !is_display_cap {
+    let is_checkpoint_rollback = recv_key
+        .as_deref()
+        .zip(node.args.first())
+        .is_some_and(|(k, arg)| vis.checkpoints.is_checkpoint_arg(k, arg));
+    if !is_display_cap && !is_checkpoint_rollback {
         let sym = recv_key.unwrap_or_else(|| "<expr>".to_owned());
         vis.findings.push(SignalFinding {
             rule_id: "SIG-POST-TRUNCATE-001".to_owned(),

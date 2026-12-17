@@ -194,14 +194,17 @@ fn run_scan_audit(
 }
 
 fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error> {
-    let (coh_n, shot_n, hyg_n, sig_n) = report.audit.as_ref().map_or((0, 0, 0, 0), |a| {
-        (
-            a.cohesion.len(),
-            a.shotgun.len(),
-            a.hygiene.len(),
-            a.signals.as_ref().map_or(0, Vec::len),
-        )
-    });
+    let (coh_n, shot_n, hyg_n, hyg_total, sig_n) =
+        report.audit.as_ref().map_or((0, 0, 0, None, 0), |a| {
+            (
+                a.cohesion.len(),
+                a.shotgun.len(),
+                a.hygiene.len(),
+                a.hygiene_total,
+                a.signals.as_ref().map_or(0, Vec::len),
+            )
+        });
+    let hyg_label = hyg_total.map_or_else(|| hyg_n.to_string(), |tot| format!("{hyg_n}/{tot}"));
 
     let mut out = String::new();
     writeln!(
@@ -213,7 +216,7 @@ fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error
         report.boundary_errors,
         coh_n,
         shot_n,
-        hyg_n,
+        hyg_label,
         sig_n,
     )?;
 

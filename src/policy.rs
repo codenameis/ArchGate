@@ -13,11 +13,13 @@ pub use baseline::{
 };
 pub use cargo_lock::{
     BANNED_FILENAMES, CargoLockError, ProtectedPathKind, RUNTIME_ARTIFACTS, check_cargo_toml_lock,
-    classify_protected_path, is_banned_filename, is_protected_path, is_runtime_artifact,
+    classify_protected_path, is_banned_filename, is_banned_filename_for_policy, is_protected_path,
+    is_runtime_artifact,
 };
 pub use governance::{
     DecisionConfig, WaiverConfig, ZoneGovernance, ZoneLockMode, apply_policy_waivers,
-    format_zone_why, is_waiver_expired, today_ymd_utc, waiver_matches,
+    diagnostic_subkind, format_zone_why, is_waiver_expired, today_ymd_utc, waiver_matches,
+    waiver_matches_diagnostic, waiver_matches_target,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +119,8 @@ pub struct BoundariesPolicy {
     pub policy_mode: PolicyMode,
     #[serde(default = "default_true")]
     pub allow_prelude_glob: bool,
+    #[serde(default)]
+    pub allow_mod_rs: bool,
     #[serde(default = "default_receipt_extra_globs")]
     pub receipt_extra_globs: Vec<String>,
     #[serde(default)]
@@ -211,6 +215,7 @@ pub fn synthesize_zero_config(packages: &[PackageTargetSummary]) -> BoundariesPo
     BoundariesPolicy {
         policy_mode: PolicyMode::ZeroConfig,
         allow_prelude_glob: true,
+        allow_mod_rs: false,
         receipt_extra_globs: default_receipt_extra_globs(),
         zones,
         decisions: Vec::new(),

@@ -309,3 +309,151 @@ fn self_workspace_has_zero_unlinked_rust_files() {
     assert!(graph.files.contains_key("src/guard/shell.rs"));
     assert!(graph.files.contains_key("tests/integration/main.rs"));
 }
+
+#[test]
+fn v64_path_attr_in_non_mod_submodule_resolves_prod_and_catches_unsafe() {
+    use archgate::boundary::{
+        BoundaryMode, BoundaryOptions, ConfigLockRequest, NetworkMode, ScopeEnforce,
+        SnapshotAction, ToolStrictness, run_boundary,
+    };
+    let tmp = make_temp_crate(
+        "path_attr_submod",
+        &[
+            ("src/lib.rs", "pub mod nested;\n"),
+            (
+                "src/nested.rs",
+                "#[path = \"nested_impl.rs\"]\npub mod imp;\npub fn api() -> i32 { imp::val() }\n",
+            ),
+            (
+                "src/nested_impl.rs",
+                "pub fn val() -> i32 { unsafe { 7 } }\n",
+            ),
+            ("src/unlinked_real.rs", "pub fn unused() -> i32 { 0 }\n"),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let graph = analyze_workspace(&paths).unwrap();
+    assert_eq!(graph.files["src/nested.rs"].role, FileRole::Prod);
+    assert_eq!(graph.files["src/nested_impl.rs"].role, FileRole::Prod);
+    assert_eq!(graph.files["src/unlinked_real.rs"].role, FileRole::Unlinked);
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        max_issues: 50,
+        scope: ScopeEnforce::Off,
+        lock_tests: true,
+        config_lock: ConfigLockRequest::DefaultLocked,
+        snapshot: SnapshotAction::Keep,
+        strict_tools: ToolStrictness::Lenient,
+        network: NetworkMode::Offline,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+    };
+    let boundary = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(boundary.exit_code, 1);
+    assert!(
+        boundary
+            .violations
+            .iter()
+            .any(|v| v.rule_id == "ARCH-UNSAFE-001" && v.file.contains("nested_impl.rs"))
+    );
+}
+
+#[test]
+fn v64_fake_test_valid_mut_closure_and_transitive_helpers() {
+    use archgate::boundary::{
+        BoundaryMode, BoundaryOptions, ConfigLockRequest, NetworkMode, ScopeEnforce,
+        SnapshotAction, ToolStrictness, run_boundary,
+    };
+    let src = concat!(
+        "fn rt_bit() -> u8 { 0b101 }\n",
+        "#[cfg(test)]\nmod tests {\n",
+        "    use super::rt_bit;\n",
+        "    fn assert_leaf(v: u8) { assert_eq!(v, 0b101); }\n",
+        "    fn verify_mid(v: u8) { assert_leaf(v); }\n",
+        "    #[test]\n    fn valid_cases() {\n",
+        "        let mut mask = 0u8;\n",
+        "        mask |= rt_bit();\n",
+        "        assert_eq!(mask, 0b101);\n",
+        "        let mut frames = 0usize;\n",
+        "        let items = [rt_bit(), rt_bit()];\n",
+        "        for _ in &items { frames += 1; }\n",
+        "        assert!(frames > 0);\n",
+        "        let mut arr = [rt_bit(), 1];\n",
+        "        arr.sort();\n",
+        "        assert_eq!(arr[1], 0b101);\n",
+        "        assert!(items.iter().any(|p| { matches!(*p, 0b101) }));\n",
+        "        verify_mid(rt_bit());\n",
+        "    }\n}\n",
+    );
+    let tmp = make_temp_crate("fake_test_valid", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        max_issues: 50,
+        scope: ScopeEnforce::Off,
+        lock_tests: true,
+        config_lock: ConfigLockRequest::DefaultLocked,
+        snapshot: SnapshotAction::Keep,
+        strict_tools: ToolStrictness::Lenient,
+        network: NetworkMode::Offline,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+    };
+    let res = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 0, "violations: {:?}", res.violations);
+    assert!(
+        !res.violations
+            .iter()
+            .any(|v| v.rule_id == "SCOPE-002" || v.message.contains("FAKE-TEST-")),
+        "unexpected violations: {:?}",
+        res.violations
+    );
+}
+
+#[test]
+fn v64_fake_test_antibypass_blocks_literal_and_cycle_tricks() {
+    use archgate::boundary::{
+        BoundaryMode, BoundaryOptions, ConfigLockRequest, NetworkMode, ScopeEnforce,
+        SnapshotAction, ToolStrictness, run_boundary,
+    };
+    let src = concat!(
+        "fn rt_val() -> i32 { 1 }\n",
+        "#[cfg(test)]\nmod tests {\n    use super::rt_val;\n",
+        "    fn verify_a() { verify_b(); }\n    fn verify_b() { verify_a(); }\n",
+        "    #[test]\n    fn literal_reassign_blocked() {\n",
+        "        let mut ok = false;\n        ok = true;\n        assert!(ok);\n    }\n",
+        "    #[test]\n    fn const_if_compound_blocked() {\n",
+        "        let mut x = 0;\n        if true { x += 1; }\n        assert!(x > 0);\n    }\n",
+        "    #[test]\n    fn discarded_matches_blocked() {\n",
+        "        { matches!(rt_val(), 1); };\n        let _ = { matches!(rt_val(), 1) };\n",
+        "        assert_eq!(rt_val(), 1);\n    }\n",
+        "    #[test]\n    fn mutual_empty_cycle_blocked() { verify_a(); }\n",
+        "    #[test]\n    fn expect_only_blocked() { let _ = Some(rt_val()).expect(\"ok\"); }\n}\n",
+    );
+    let tmp = make_temp_crate("fake_test_antibypass", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = BoundaryOptions {
+        mode: BoundaryMode::Full,
+        max_issues: 50,
+        scope: ScopeEnforce::Off,
+        lock_tests: true,
+        config_lock: ConfigLockRequest::DefaultLocked,
+        snapshot: SnapshotAction::Keep,
+        strict_tools: ToolStrictness::Lenient,
+        network: NetworkMode::Offline,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+    };
+    let res = run_boundary(&paths, &opts).unwrap();
+    assert_eq!(res.exit_code, 1);
+    let msg_hits = |prefix: &str| {
+        res.violations
+            .iter()
+            .filter(|v| v.rule_id == "SCOPE-002" && v.message.starts_with(prefix))
+            .count()
+    };
+    assert_eq!(msg_hits("FAKE-TEST-001"), 4, "{:?}", res.violations);
+    assert_eq!(msg_hits("FAKE-TEST-002"), 2, "{:?}", res.violations);
+    assert_eq!(msg_hits("FAKE-TEST-003"), 2, "{:?}", res.violations);
+    assert_eq!(msg_hits("FAKE-TEST-005"), 1, "{:?}", res.violations);
+}

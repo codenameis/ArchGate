@@ -25,6 +25,7 @@ pub struct SingleFilePreCheck {
 }
 
 struct FilePkgInfo {
+    rel_path: String,
     pkg_name: String,
     crate_ident: String,
     mod_path: String,
@@ -47,10 +48,10 @@ pub fn check_single_file_edit(
         .iter()
         .filter(|w| !policy::is_waiver_expired(w, today))
         .collect();
-    let is_waived = |rule_id: &str| -> bool {
+    let is_waived = |rule_id: &str, subkind: Option<&str>| -> bool {
         active_waivers
             .iter()
-            .any(|w| policy::waiver_matches(w, rule_id, &rel))
+            .any(|w| policy::waiver_matches_target(w, rule_id, subkind, &rel))
     };
 
     let Some(info) = resolve_file_pkg_info(&paths.root, &rel) else {
@@ -60,7 +61,7 @@ pub fn check_single_file_edit(
 
     if let Some(zone) = src_zone
         && policy.is_zone_frozen(&zone.name)
-        && !is_waived("ARCH-FROZEN-001")
+        && !is_waived("ARCH-FROZEN-001", None)
     {
         return Ok(Some(build_frozen_block(&policy, zone, &rel)));
     }
@@ -72,14 +73,12 @@ pub fn check_single_file_edit(
         return Ok(None);
     };
 
-    if let Some(hit) = check_ast_uses(&policy, paths, &info, src_zone, &summary)
-        && !is_waived(hit.rule_id)
-    {
+    if let Some(hit) = check_ast_uses(&policy, paths, &info, src_zone, &summary, &active_waivers) {
         return Ok(Some(hit));
     }
     if let Some(first_unsafe) = summary.unsafe_usages.first()
         && !policy.crate_allows_unsafe(&info.pkg_name)
-        && !is_waived("ARCH-UNSAFE-001")
+        && !is_waived("ARCH-UNSAFE-001", None)
     {
         let why = src_zone
             .and_then(|z| policy::format_zone_why(&policy, z, None))
@@ -99,7 +98,7 @@ pub fn check_single_file_edit(
         }));
     }
     if (summary.total_lines > TOTAL_LOC_HARD_CAP || summary.prod_lines > PROD_LOC_HARD_CAP)
-        && !is_waived("ARCH-LOC-001")
+        && !is_waived("ARCH-LOC-001", None)
     {
         return Ok(Some(SingleFilePreCheck {
             rule_id: "ARCH-LOC-001",
@@ -145,6 +144,7 @@ fn check_ast_uses(
     info: &FilePkgInfo,
     src_zone: Option<&ZoneConfig>,
     summary: &LocalAstSummary,
+    active_waivers: &[&policy::WaiverConfig],
 ) -> Option<SingleFilePreCheck> {
     let sz = src_zone?;
     let sibling_crates = collect_sibling_crates(&paths.root);
@@ -159,8 +159,11 @@ fn check_ast_uses(
         if edge.in_test_context || edge.segments.is_empty() {
             continue;
         }
-        if let Some(hit) =
+        if let Some((hit, subkind)) =
             check_single_use_edge(policy, info, sz, &sibling_crates, &direct_mods, edge)
+            && !active_waivers.iter().any(|w| {
+                policy::waiver_matches_target(w, hit.rule_id, Some(&subkind), &info.rel_path)
+            })
         {
             return Some(hit);
         }
@@ -175,7 +178,7 @@ fn check_single_use_edge(
     sibling_crates: &BTreeMap<String, String>,
     direct_mods: &BTreeSet<&str>,
     edge: &UseEdge,
-) -> Option<SingleFilePreCheck> {
+) -> Option<(SingleFilePreCheck, String)> {
     let line = edge.line.max(1);
     let first = edge.segments.first().map(String::as_str)?;
     if let Some(dst_comp) = resolve_internal_target_comp(info, direct_mods, &edge.segments) {
@@ -194,13 +197,16 @@ fn check_single_use_edge(
     {
         let why = policy::format_zone_why(policy, sz, Some(first))
             .unwrap_or_else(|| format!("crate `{first}` is listed in forbid_crates"));
-        return Some(SingleFilePreCheck {
-            rule_id: "ARCH-001",
-            line,
-            cause: format!("zone `{}` forbids crate `{first}`", sz.name),
-            detail: format!("why: {why}"),
-            fix: format!("remove `use {first}::...` from zone `{}`", sz.name),
-        });
+        return Some((
+            SingleFilePreCheck {
+                rule_id: "ARCH-001",
+                line,
+                cause: format!("zone `{}` forbids crate `{first}`", sz.name),
+                detail: format!("why: {why}"),
+                fix: format!("remove `use {first}::...` from zone `{}`", sz.name),
+            },
+            format!("forbid_crate:{first}"),
+        ));
     }
 
     if let Some(other_pkg) = sibling_crates.get(first)
@@ -219,22 +225,27 @@ fn check_zone_pair(
     src_comp: &str,
     dst_comp: &str,
     line: usize,
-) -> Option<SingleFilePreCheck> {
+) -> Option<(SingleFilePreCheck, String)> {
     if sz.name == dz.name {
         if !sz.allow_intra_zone && src_comp != dst_comp {
             let why = policy::format_zone_why(policy, sz, None).unwrap_or_else(|| {
                 "allow_intra_zone = false forbids sibling dependencies".to_owned()
             });
-            return Some(SingleFilePreCheck {
-                rule_id: "ARCH-001",
-                line,
-                cause: format!(
-                    "intra-zone dependency `{src_comp} -> {dst_comp}` forbidden in `{}`",
-                    sz.name
-                ),
-                detail: format!("why: {why}"),
-                fix: format!("coordinate `{src_comp}` and `{dst_comp}` from a higher zone instead"),
-            });
+            return Some((
+                SingleFilePreCheck {
+                    rule_id: "ARCH-001",
+                    line,
+                    cause: format!(
+                        "intra-zone dependency `{src_comp} -> {dst_comp}` forbidden in `{}`",
+                        sz.name
+                    ),
+                    detail: format!("why: {why}"),
+                    fix: format!(
+                        "coordinate `{src_comp}` and `{dst_comp}` from a higher zone instead"
+                    ),
+                },
+                format!("intra_zone:{src_comp}->{dst_comp}"),
+            ));
         }
         return None;
     }
@@ -246,19 +257,22 @@ fn check_zone_pair(
                 sz.name, sz.allow_depends_on
             )
         });
-        return Some(SingleFilePreCheck {
-            rule_id: "ARCH-001",
-            line,
-            cause: format!(
-                "zone `{}` (`{src_comp}`) cannot depend on zone `{}` (`{dst_comp}`)",
-                sz.name, dz.name
-            ),
-            detail: format!("why: {why}"),
-            fix: format!(
-                "remove dependency on `{dst_comp}` or invert via a trait in zone `{}`",
-                sz.name
-            ),
-        });
+        return Some((
+            SingleFilePreCheck {
+                rule_id: "ARCH-001",
+                line,
+                cause: format!(
+                    "zone `{}` (`{src_comp}`) cannot depend on zone `{}` (`{dst_comp}`)",
+                    sz.name, dz.name
+                ),
+                detail: format!("why: {why}"),
+                fix: format!(
+                    "remove dependency on `{dst_comp}` or invert via a trait in zone `{}`",
+                    sz.name
+                ),
+            },
+            format!("zone_dep:{src_comp}->{dst_comp}"),
+        ));
     }
     None
 }
@@ -344,6 +358,7 @@ fn resolve_file_pkg_info(root: &Path, rel: &str) -> Option<FilePkgInfo> {
 
     let crate_ident = pkg_name.replace('-', "_");
     Some(FilePkgInfo {
+        rel_path: rel.to_owned(),
         pkg_name,
         crate_ident,
         mod_path,

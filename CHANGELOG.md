@@ -10,6 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - 2026-12-17
 
 ### Added
+- **Analyzer Hardening & Precision (KRui Dogfooding Feedback):**
+  - Fixed `#[path = "..."]` module discovery in `graph` to follow `rustc` directory resolution (`parent_dir` vs `parent_dir/<stem>`), closing `FileRole::Unlinked` blind spots, and bumped `AST_CACHE_SCHEMA_VERSION` to `7`.
+  - Isolated intra-crate `ARCH-002` module cycle detection per workspace package so shared module names across crates no longer create phantom cross-crate SCCs.
+  - Refined `FAKE-TEST-002`/`003`/`005` (`test_assertions`, `test_checks`) to track runtime-guarded mutable bindings across blocks, allow non-discarded closure tail `matches!(...)`, and resolve multi-hop helper chains via monotone least fixed point while keeping anti-bypass checks strict.
+  - Filtered `HYG-UNUSED-PRIV-PARAM-001` only when a `#[cfg]` sibling in the same file uses the parameter, refined `SIG-CALL-TRIANGLE-001` via mutation-flow awareness, and added structural `.len()` checkpoint rollback detection (direct and stack `push`/`pop`) for `SIG-POST-TRUNCATE-001`.
+  - Added opt-in `allow_mod_rs = true` to `boundaries.toml`, surgical `rule:subkind` `[[waivers]]` matching across `boundary`, `audit`, and `vet`, and `hygiene_total` / `hygiene=N/total` cap transparency in `archgate scan`.
 - **Architecture Inference (`infer`, `init --infer`):**
   - Automatically infers a layered zone DAG (`L0_core`, `L{k}_layer`, `L{k}_shell`, `L{k}_unsafe`) from Cargo workspace dependencies or intra-crate `use` edges via `tarjan_scc` SCC condensation.
   - Isolates crates containing production `unsafe` into dedicated `allow_unsafe = true` crate zones and reports detected cycles.

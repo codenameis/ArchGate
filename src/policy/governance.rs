@@ -106,6 +106,8 @@ struct RawZoneToml {
 struct RawBoundariesToml {
     #[serde(default = "default_true")]
     allow_prelude_glob: bool,
+    #[serde(default)]
+    allow_mod_rs: bool,
     #[serde(default = "default_receipt_extra_globs")]
     receipt_extra_globs: Vec<String>,
     #[serde(default)]
@@ -154,6 +156,7 @@ pub(super) fn parse_raw_boundaries_toml(raw: &str) -> Result<BoundariesPolicy, P
     let policy = BoundariesPolicy {
         policy_mode: PolicyMode::Explicit,
         allow_prelude_glob: raw_doc.allow_prelude_glob,
+        allow_mod_rs: raw_doc.allow_mod_rs,
         receipt_extra_globs: raw_doc.receipt_extra_globs,
         zones,
         decisions: raw_doc.decisions,
@@ -281,12 +284,46 @@ pub fn is_waiver_expired(waiver: &WaiverConfig, today: Option<(u32, u8, u8)>) ->
 }
 
 #[must_use]
-pub fn waiver_matches(waiver: &WaiverConfig, rule_id: &str, rel_file: &str) -> bool {
-    if waiver.rule != rule_id {
+pub fn diagnostic_subkind(diag: &Diagnostic) -> Option<&str> {
+    let key = diag.baseline_key.as_deref()?;
+    let rest = key
+        .strip_prefix(&diag.rule_id)
+        .and_then(|tail| tail.strip_prefix(':'))?;
+    let norm = normalize_rel_path(&diag.file);
+    let file_suffix = format!("::{norm}");
+    Some(rest.strip_suffix(&file_suffix).unwrap_or(rest))
+}
+
+#[must_use]
+pub fn waiver_matches_target(
+    waiver: &WaiverConfig,
+    rule_id: &str,
+    subkind: Option<&str>,
+    rel_file: &str,
+) -> bool {
+    let rule_matched = if let Some((w_rule, w_sub)) = waiver.rule.split_once(':') {
+        w_rule == rule_id
+            && subkind.is_some_and(|sk| {
+                sk == w_sub || sk.strip_prefix(w_sub).is_some_and(|t| t.starts_with(':'))
+            })
+    } else {
+        waiver.rule == rule_id
+    };
+    if !rule_matched {
         return false;
     }
     let norm = normalize_rel_path(rel_file);
     globset::Glob::new(&waiver.scope).is_ok_and(|g| g.compile_matcher().is_match(norm))
+}
+
+#[must_use]
+pub fn waiver_matches_diagnostic(waiver: &WaiverConfig, diag: &Diagnostic) -> bool {
+    waiver_matches_target(waiver, &diag.rule_id, diagnostic_subkind(diag), &diag.file)
+}
+
+#[must_use]
+pub fn waiver_matches(waiver: &WaiverConfig, rule_id: &str, rel_file: &str) -> bool {
+    waiver_matches_target(waiver, rule_id, None, rel_file)
 }
 
 #[must_use]
@@ -321,11 +358,7 @@ pub fn apply_policy_waivers(
 
     let mut out: Vec<Diagnostic> = diagnostics
         .into_iter()
-        .filter(|diag| {
-            !active
-                .iter()
-                .any(|w| waiver_matches(w, &diag.rule_id, &diag.file))
-        })
+        .filter(|diag| !active.iter().any(|w| waiver_matches_diagnostic(w, diag)))
         .collect();
     out.extend(expired_diags);
     out

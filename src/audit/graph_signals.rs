@@ -6,6 +6,7 @@ use crate::workspace;
 
 use super::mod_index::{ModKey, ResolvedTarget, WorkspaceModIndex};
 use super::signals::SignalFinding;
+use super::triangle_filter::{TriangleCheckCtx, is_mutated_state_transition};
 
 type FnLookupKey = (ModKey, Option<String>, String);
 
@@ -162,6 +163,19 @@ fn append_call_triangles(
                     if h_id_b == h_id_a
                         && c_bh.unconditional
                         && args_match_via_b(b_entry.fact, c_ab, c_ah, c_bh)
+                        && !is_mutated_state_transition(
+                            &TriangleCheckCtx {
+                                a_fact: a_entry.fact,
+                                b_fact: b_entry.fact,
+                                h_fact: h_entry.fact,
+                                a_calls,
+                                b_calls,
+                                c_ab,
+                                c_ah,
+                                c_bh,
+                            },
+                            |id| idx.entries.get(id).map(|e| e.fact),
+                        )
                         && seen_triples.insert((a_id, b_id, h_id_a))
                     {
                         findings.push(SignalFinding {

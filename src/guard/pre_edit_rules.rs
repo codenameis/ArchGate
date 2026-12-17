@@ -168,6 +168,7 @@ pub(super) fn validate_edit_policies(
         ));
     }
     if policy::is_banned_filename(rel_key)
+        && !is_allowed_mod_rs(paths, rel_key)
         && !is_grandfathered_banned_file(paths, rel_key, before_opt.is_some())
     {
         return Err(block(
@@ -200,6 +201,24 @@ pub(super) fn validate_edit_policies(
         check_rust_test_lock(rel_key, before_opt, after)?;
     }
     Ok(())
+}
+
+fn is_allowed_mod_rs(paths: &WorkspacePaths, rel_key: &str) -> bool {
+    let norm = policy::normalize_rel_path(rel_key);
+    let Some(file_name) = norm.rsplit('/').next() else {
+        return false;
+    };
+    if !file_name.eq_ignore_ascii_case("mod.rs") {
+        return false;
+    }
+    let target = paths
+        .explicit_config
+        .as_deref()
+        .unwrap_or(&paths.boundaries_toml);
+    let Ok(raw) = std::fs::read_to_string(target) else {
+        return false;
+    };
+    policy::parse_boundaries_toml(&raw).is_ok_and(|pol| pol.allow_mod_rs)
 }
 
 fn is_grandfathered_banned_file(

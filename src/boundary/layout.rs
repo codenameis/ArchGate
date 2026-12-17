@@ -24,7 +24,9 @@ pub(super) struct FileNodeInfo {
     pub(super) is_src_file: bool,
 }
 
+#[derive(Debug, Clone)]
 pub(super) struct ModuleGraphEdge {
+    pub(super) pkg_idx: usize,
     pub(super) from_mod: String,
     pub(super) to_mod: String,
     pub(super) weight: usize,
@@ -142,6 +144,7 @@ pub(super) fn collect_mod_edges(
         let child_mod = format!("{}::{}", finfo.mod_path, decl.name);
         if known_mods.contains(&child_mod) {
             edges.push(ModuleGraphEdge {
+                pkg_idx: finfo.pkg_idx,
                 from_mod: finfo.mod_path.clone(),
                 to_mod: child_mod,
                 weight: 10,

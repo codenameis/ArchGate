@@ -7,6 +7,10 @@ use syn::{
     ReturnType, Signature, Type, Visibility,
 };
 
+use super::fn_mutation::{
+    attrs_have_non_test_cfg, extract_fn_mut_profile, filter_cfg_sibling_unused_params, unwrap_expr,
+    unwrap_type_refs,
+};
 use super::module_facts::{collect_block_idents, item_is_test_boundary, walk_use_tree};
 use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
 use super::summary::{
@@ -38,7 +42,8 @@ pub(super) fn extract_fn_facts(ast: &syn::File, summary: &mut LocalAstSummary) {
     }
     let mut aliases = FsImportAliases::default();
     collect_fs_imports(&ast.items, &mut aliases);
-    collect_prod_fn_items(&ast.items, &aliases, &mut summary.prod_fns);
+    collect_prod_fn_items(&ast.items, false, &aliases, &mut summary.prod_fns);
+    filter_cfg_sibling_unused_params(&mut summary.prod_fns);
 }
 
 fn collect_fs_imports(items: &[Item], aliases: &mut FsImportAliases) {
@@ -81,33 +86,45 @@ fn collect_fs_imports(items: &[Item], aliases: &mut FsImportAliases) {
     }
 }
 
-fn collect_prod_fn_items(items: &[Item], aliases: &FsImportAliases, out: &mut Vec<ProdFnFact>) {
+fn collect_prod_fn_items(
+    items: &[Item],
+    in_cfg: bool,
+    aliases: &FsImportAliases,
+    out: &mut Vec<ProdFnFact>,
+) {
     for item in items {
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    collect_prod_fn_items(inner, aliases, out);
+                    let mod_cfg = in_cfg || attrs_have_non_test_cfg(&m.attrs);
+                    collect_prod_fn_items(inner, mod_cfg, aliases, out);
                 }
             }
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                out.push(analyze_prod_fn(None, &f.vis, &f.sig, &f.block, aliases));
+                let fn_cfg = in_cfg || attrs_have_non_test_cfg(&f.attrs);
+                out.push(analyze_prod_fn(
+                    None, &f.vis, &f.sig, &f.block, aliases, fn_cfg,
+                ));
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let owner = impl_owner_name(&imp.self_ty);
                 let is_trait_impl = imp.trait_.is_some();
+                let imp_cfg = in_cfg || attrs_have_non_test_cfg(&imp.attrs);
                 for ii in &imp.items {
                     if let ImplItem::Fn(f) = ii
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
+                        let fn_cfg = imp_cfg || attrs_have_non_test_cfg(&f.attrs);
                         out.push(analyze_prod_fn(
                             Some((owner.clone(), is_trait_impl)),
                             &f.vis,
                             &f.sig,
                             &f.block,
                             aliases,
+                            fn_cfg,
                         ));
                     }
                 }
@@ -123,6 +140,7 @@ fn analyze_prod_fn(
     sig: &Signature,
     block: &Block,
     aliases: &FsImportAliases,
+    has_cfg_attr: bool,
 ) -> ProdFnFact {
     let (owner_type, is_trait_impl) = impl_ctx.map_or((None, false), |(o, t)| (Some(o), t));
     let is_pub = matches!(vis, Visibility::Public(_));
@@ -169,6 +187,7 @@ fn analyze_prod_fn(
         ReturnType::Default => ReturnTypeKind::Other,
     };
 
+    let mut_profile = extract_fn_mut_profile(sig, block, has_cfg_attr);
     ProdFnFact {
         name: sig.ident.to_string(),
         owner_type,
@@ -180,6 +199,7 @@ fn analyze_prod_fn(
         direct_fs_writes: visitor.direct_fs_writes,
         return_kind,
         unused_underscore_params,
+        mut_profile,
     }
 }
 
@@ -358,18 +378,6 @@ fn expr_has_open_options_new(expr: &Expr, aliases: &FsImportAliases) -> bool {
     }
 }
 
-fn unwrap_expr(mut expr: &Expr) -> &Expr {
-    loop {
-        match expr {
-            Expr::Paren(p) => expr = &p.expr,
-            Expr::Group(g) => expr = &g.expr,
-            Expr::Reference(r) => expr = &r.expr,
-            Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => expr = &u.expr,
-            _ => return expr,
-        }
-    }
-}
-
 fn receiver_ident(expr: &Expr) -> Option<String> {
     let Expr::Path(ep) = unwrap_expr(expr) else {
         return None;
@@ -395,17 +403,6 @@ fn normalize_call_arg(expr: &Expr) -> String {
             _ => "#lit".to_owned(),
         },
         _ => "<complex>".to_owned(),
-    }
-}
-
-fn unwrap_type_refs(mut ty: &Type) -> &Type {
-    loop {
-        match ty {
-            Type::Paren(p) => ty = &p.elem,
-            Type::Group(g) => ty = &g.elem,
-            Type::Reference(r) => ty = &r.elem,
-            _ => return ty,
-        }
     }
 }
 

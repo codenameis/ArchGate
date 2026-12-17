@@ -1,6 +1,7 @@
 mod dual_loc;
 mod extract;
 mod fn_facts;
+mod fn_mutation;
 mod lexer_facts;
 mod module_facts;
 mod normalize;
@@ -31,10 +32,10 @@ use crate::workspace::{
 
 pub use extract::parse_local_ast_summary;
 pub use summary::{
-    DirectCallFact, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary, ModDecl,
-    ProdFnFact, ProdItemKindFact, PubStructField, ReexportEntry, RestrictedPubSymbol,
-    ReturnTypeKind, RuleViolation, TestOnlyImportFact, TypeMutSummary, UnderscoreUseFact,
-    UnsafeSurfaceFact, UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
+    DirectCallFact, FnMutProfile, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary,
+    ModDecl, MutationEventFact, ProdFnFact, ProdItemKindFact, PubStructField, ReexportEntry,
+    RestrictedPubSymbol, ReturnTypeKind, RuleViolation, TestOnlyImportFact, TypeMutSummary,
+    UnderscoreUseFact, UnsafeSurfaceFact, UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
 };
 
 #[derive(Debug, Error)]
@@ -63,7 +64,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 6;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {
@@ -285,14 +286,15 @@ fn traverse_module_file(
     };
 
     for decl in &summary.mod_decls {
-        traverse_mod_decl(paths, &search_dir, decl, ctx, state)?;
+        traverse_mod_decl(paths, &search_dir, parent_dir, decl, ctx, state)?;
     }
     Ok(())
 }
 
 fn traverse_mod_decl(
     paths: &WorkspacePaths,
-    search_dir: &Path,
+    default_search_dir: &Path,
+    path_attr_base_dir: &Path,
     decl: &ModDecl,
     parent_ctx: TraversalContext,
     state: &mut GraphWalkState,
@@ -303,17 +305,17 @@ fn traverse_mod_decl(
         TraversalContext::Prod
     };
     if decl.is_inline {
-        let child_dir = decl
-            .path_attr
-            .as_ref()
-            .map_or_else(|| search_dir.join(&decl.name), |p| search_dir.join(p));
+        let child_dir = decl.path_attr.as_ref().map_or_else(
+            || default_search_dir.join(&decl.name),
+            |p| path_attr_base_dir.join(p),
+        );
         for child in &decl.children {
-            traverse_mod_decl(paths, &child_dir, child, child_ctx, state)?;
+            traverse_mod_decl(paths, &child_dir, &child_dir, child, child_ctx, state)?;
         }
         return Ok(());
     }
 
-    let candidate = resolve_external_mod_file(search_dir, decl);
+    let candidate = resolve_external_mod_file(default_search_dir, path_attr_base_dir, decl);
     let Some(abs_child) = candidate else {
         return Ok(());
     };
@@ -323,16 +325,20 @@ fn traverse_mod_decl(
     traverse_module_file(paths, &child_rel, ModuleOrigin::Submodule, child_ctx, state)
 }
 
-fn resolve_external_mod_file(search_dir: &Path, decl: &ModDecl) -> Option<PathBuf> {
+fn resolve_external_mod_file(
+    default_search_dir: &Path,
+    path_attr_base_dir: &Path,
+    decl: &ModDecl,
+) -> Option<PathBuf> {
     if let Some(path_attr) = &decl.path_attr {
-        let explicit = search_dir.join(path_attr);
+        let explicit = path_attr_base_dir.join(path_attr);
         return explicit.is_file().then_some(explicit);
     }
-    let flat = search_dir.join(format!("{}.rs", decl.name));
+    let flat = default_search_dir.join(format!("{}.rs", decl.name));
     if flat.is_file() {
         return Some(flat);
     }
-    let mod_rs = search_dir.join(&decl.name).join("mod.rs");
+    let mod_rs = default_search_dir.join(&decl.name).join("mod.rs");
     mod_rs.is_file().then_some(mod_rs)
 }
 

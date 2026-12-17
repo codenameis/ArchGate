@@ -309,3 +309,183 @@ fn boundary_handles_readme_only_head_and_ignores_runtime_audit_log() {
     assert_eq!(tampered.exit_code, 1);
     assert!(tampered.violations.iter().any(|d| d.rule_id == "SCOPE-003"));
 }
+
+#[test]
+fn v64_multicrate_module_cycles_isolated_per_crate() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/a/src/lib.rs",
+        "pub mod dom;\npub mod style;\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/a/src/dom.rs",
+        "pub fn dom_fn() -> i32 { crate::style::style_val() }\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/a/src/style.rs",
+        "pub fn style_val() -> i32 { 1 }\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/b/Cargo.toml",
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/b/src/lib.rs",
+        "pub mod dom;\npub mod style;\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/b/src/style.rs",
+        "pub fn b_style() -> i32 { crate::dom::dom_val() }\n",
+    );
+    write_file(
+        tmp.path(),
+        "crates/b/src/dom.rs",
+        "pub fn dom_val() -> i32 { 2 }\n",
+    );
+
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = full_boundary_opts();
+    let res = run_boundary(&paths, &opts).unwrap();
+    assert!(
+        !res.violations.iter().any(|v| v.rule_id == "ARCH-002"),
+        "phantom cross-crate cycle reported: {:?}",
+        res.violations
+    );
+
+    write_file(
+        tmp.path(),
+        "crates/b/src/dom.rs",
+        "pub fn dom_val() -> i32 { crate::style::b_style() }\n",
+    );
+    let cycle_res = run_boundary(&paths, &opts).unwrap();
+    assert!(
+        cycle_res.violations.iter().any(|v| v.rule_id == "ARCH-002"),
+        "real intra-crate cycle not caught: {:?}",
+        cycle_res.violations
+    );
+}
+
+#[test]
+fn v64_allow_mod_rs_and_surgical_subkind_waivers() {
+    let repo = make_temp_crate(
+        "allow_mod_rs_repo",
+        &[
+            ("src/lib.rs", "pub mod feature;\n"),
+            (
+                "src/feature/mod.rs",
+                "pub mod utils;\npub mod helpers;\npub use utils::*;\n",
+            ),
+            ("src/feature/utils.rs", "pub fn u() -> i32 { 1 }\n"),
+            ("src/feature/helpers.rs", "pub fn h() -> i32 { 2 }\n"),
+            (
+                "boundaries.toml",
+                concat!(
+                    "allow_mod_rs = true\n",
+                    "[[zones]]\nname = \"app\"\nprofile = \"application\"\nmodules = [\"feature\"]\n",
+                    "[[waivers]]\nid = \"w_utils\"\nrule = \"ARCH-001:banned_filename\"\n",
+                    "scope = \"src/feature/utils.rs\"\n",
+                    "reason = \"legacy util\"\nexpires = \"2099-01-01\"\n",
+                ),
+            ),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "init"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    assert!(
+        !res.violations
+            .iter()
+            .any(|v| v.file == "src/feature/mod.rs" && v.message.contains("mod.rs")),
+        "mod.rs should be allowed: {:?}",
+        res.violations
+    );
+    assert!(
+        !res.violations
+            .iter()
+            .any(|v| v.file == "src/feature/utils.rs"),
+        "utils.rs banned_filename should be waived: {:?}",
+        res.violations
+    );
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.file == "src/feature/mod.rs" && v.message.contains("wildcard")),
+        "wildcard_glob on mod.rs must NOT be waived: {:?}",
+        res.violations
+    );
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.file == "src/feature/helpers.rs"),
+        "unwaived helpers.rs must still fail: {:?}",
+        res.violations
+    );
+}
+
+#[test]
+fn v64_pre_edit_respects_allow_mod_rs_policy() {
+    use archgate::guard::{GuardOptions, run_pre_edit};
+
+    let repo = make_temp_crate(
+        "pre_edit_mod_rs",
+        &[
+            ("src/lib.rs", "pub fn ok() -> i32 { 1 }\n"),
+            (
+                "boundaries.toml",
+                "allow_mod_rs = true\n[[zones]]\nname = \"c\"\nprofile = \"application\"\nmodules = [\"x\"]\n",
+            ),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "init"]);
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let opts = GuardOptions {
+        agent_env: AgentEnv::new(true),
+        ..GuardOptions::default()
+    };
+    let ok_mod = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/new_feat/mod.rs","content":"pub fn a() -> i32 { 1 }\n"}"#,
+        &opts,
+    );
+    assert_eq!(ok_mod.exit_code, 0, "stderr: {}", ok_mod.stderr);
+    let blocked_utils = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/new_feat/utils.rs","content":"pub fn a() -> i32 { 1 }\n"}"#,
+        &opts,
+    );
+    assert_eq!(blocked_utils.exit_code, 2);
+
+    write_file(
+        repo.path(),
+        "boundaries.toml",
+        "allow_mod_rs = false\n[[zones]]\nname = \"c\"\nprofile = \"application\"\nmodules = [\"x\"]\n",
+    );
+    let blocked_mod = run_pre_edit(
+        &paths,
+        r#"{"file_path":"src/new_feat/mod.rs","content":"pub fn a() -> i32 { 1 }\n"}"#,
+        &opts,
+    );
+    assert_eq!(blocked_mod.exit_code, 2);
+}

@@ -1150,3 +1150,238 @@ fn v63_hygiene_exempts_project_skills_and_non_harness_repos() {
             .any(|h| h.kind == "HYG-HARNESS-ORPHAN-001")
     );
 }
+
+#[test]
+fn v64_cfg_sibling_unused_param_precision() {
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    let src = concat!(
+        "#[cfg(target_arch = \"wasm32\")]\n",
+        "fn load_svg(_svg_bytes: &[u8], _svg_dpi: f32) -> usize { 0 }\n",
+        "#[cfg(not(target_arch = \"wasm32\"))]\n",
+        "fn load_svg(svg_bytes: &[u8], svg_dpi: f32) -> usize { svg_bytes.len() + svg_dpi as usize }\n",
+        "#[cfg(target_arch = \"wasm32\")]\n",
+        "fn load_media(_media_bytes: &[u8], _media_tag: u32) -> usize { 0 }\n",
+        "#[cfg(not(target_arch = \"wasm32\"))]\n",
+        "fn load_media(media_bytes: &[u8], media_tag: u32, scale: usize) -> usize { media_bytes.len() + media_tag as usize + scale }\n",
+        "#[cfg(target_arch = \"wasm32\")]\n",
+        "fn orphan_stub(_orphan_x: i32) -> i32 { 0 }\n",
+        "#[cfg(target_arch = \"wasm32\")]\n",
+        "fn both_dead(_both_dead_y: i32) -> i32 { 0 }\n",
+        "#[cfg(not(target_arch = \"wasm32\"))]\n",
+        "fn both_dead(_both_dead_y: i32) -> i32 { 1 }\n",
+    );
+    let tmp = make_temp_crate("cfg_sibling_unused", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        max_hygiene: 50,
+        scip_mode: ScipMode::Off,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit(&paths, &opts).unwrap();
+    let unused: Vec<String> = res
+        .report
+        .hygiene
+        .iter()
+        .filter(|h| h.kind == "HYG-UNUSED-PRIV-PARAM-001")
+        .map(|h| serde_json::to_string(h).unwrap())
+        .collect();
+    assert!(
+        !unused.iter().any(|s| s.contains("load_svg")
+            || s.contains("svg_")
+            || s.contains("load_media")
+            || s.contains("media_")),
+        "unexpected wasm32 sibling FPs: {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s.contains("orphan_stub") || s.contains("_orphan_x")),
+        "orphan_stub missing: {unused:?}"
+    );
+    assert!(
+        unused
+            .iter()
+            .any(|s| s.contains("both_dead") || s.contains("_both_dead_y")),
+        "both_dead missing: {unused:?}"
+    );
+}
+
+#[test]
+fn v64_call_triangle_mutation_flow_precision() {
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    let src = concat!(
+        "pub struct Parser { pos: usize }\nimpl Parser {\n",
+        "    pub fn rest(&self) -> usize { self.pos }\n",
+        "    pub fn skip_ws(&mut self) -> usize {\n        self.pos += 1;\n        self.rest()\n    }\n",
+        "    pub fn parse(&mut self) -> usize {\n        let a = self.rest();\n        let b = self.skip_ws();\n        a + b\n    }\n",
+        "    pub fn h_pure(&self) -> usize { self.pos + 1 }\n",
+        "    pub fn b_pure(&self) -> usize { self.h_pure() + 2 }\n",
+        "    pub fn a_pure_triangle(&self) -> usize {\n        let x = self.b_pure();\n        let y = self.h_pure();\n        x + y\n    }\n",
+        "    pub fn bad_mut_after(&mut self) -> usize {\n        let h = self.h_pure();\n        self.pos += 1;\n        h\n    }\n",
+        "    pub fn a_bad_mut_delegate(&mut self) -> usize {\n        let x = self.h_pure();\n        let y = self.bad_mut_after();\n        x + y\n    }\n}\n",
+        "pub fn count_rects(r: &[i32]) -> usize { r.len() }\n",
+        "pub fn merge_rects(r: &mut Vec<i32>) -> usize {\n    r.sort();\n    count_rects(r)\n}\n",
+        "pub fn process_damage(r: &mut Vec<i32>) -> usize {\n    let a = merge_rects(r);\n    let b = count_rects(r);\n    a + b\n}\n",
+    );
+    let tmp = make_temp_crate("triangle_mut_flow", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        max_hygiene: 50,
+        scip_mode: ScipMode::Off,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit(&paths, &opts).unwrap();
+    let json = serde_json::to_value(&res.report).unwrap();
+    let triangles: Vec<String> = json["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rule_id"].as_str() == Some("SIG-CALL-TRIANGLE-001"))
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        !triangles
+            .iter()
+            .any(|s| s.contains("parse") || s.contains("process_damage")),
+        "mutated transitions wrongly flagged: {triangles:?}"
+    );
+    assert!(
+        triangles.iter().any(|s| s.contains("a_pure_triangle")),
+        "{triangles:?}"
+    );
+    assert!(
+        triangles.iter().any(|s| s.contains("a_bad_mut_delegate")),
+        "{triangles:?}"
+    );
+}
+
+#[test]
+fn v64_post_truncate_structural_checkpoint_precision() {
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    let lib_src = concat!(
+        "pub mod bad;\npub mod pool;\npub enum Op { Push, Pop }\n",
+        "pub fn rollback_direct(mut out: Vec<i32>, x: i32) -> Vec<i32> {\n",
+        "    let start = out.len();\n    out.push(x);\n    if x < 0 { out.truncate(start); }\n    out\n}\n",
+        "pub fn filter_layers(ops: &[Op], out: &mut Vec<i32>) {\n",
+        "    let mut stack: Vec<(usize, bool)> = Vec::new();\n",
+        "    for op in ops {\n        match op {\n",
+        "            Op::Push => stack.push((out.len(), false)),\n",
+        "            Op::Pop => if let Some((start, keep)) = stack.pop() {\n                if !keep { out.truncate(start); }\n            },\n",
+        "        }\n    }\n}\n",
+    );
+    let bad_src = concat!(
+        "pub fn bad_sub(mut out: Vec<i32>, x: i32) -> Vec<i32> {\n",
+        "    let start = out.len();\n    out.push(x);\n    if start > 0 { out.truncate(start - 1); }\n    out\n}\n",
+    );
+    let pool_src = "pub fn cap_pool(layer_pool: &mut Vec<i32>) { layer_pool.truncate(4); }\n";
+    let tmp = make_temp_crate(
+        "post_truncate_1b",
+        &[
+            ("src/lib.rs", lib_src),
+            ("src/bad.rs", bad_src),
+            ("src/pool.rs", pool_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        max_hygiene: 50,
+        scip_mode: ScipMode::Off,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let res = run_audit(&paths, &opts).unwrap();
+    let truncs: Vec<String> = serde_json::to_value(&res.report).unwrap()["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rule_id"].as_str() == Some("SIG-POST-TRUNCATE-001"))
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        !truncs.iter().any(|s| s.contains("src/lib.rs")),
+        "{truncs:?}"
+    );
+    assert!(
+        truncs.iter().any(|s| s.contains("src/bad.rs")),
+        "{truncs:?}"
+    );
+    assert!(
+        truncs.iter().any(|s| s.contains("src/pool.rs")),
+        "{truncs:?}"
+    );
+}
+
+#[test]
+fn v64_post_truncate_audit_waiver_and_vet_alignment() {
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    let bad_src = concat!(
+        "pub fn bad_sub(mut out: Vec<i32>, x: i32) -> Vec<i32> {\n",
+        "    let start = out.len();\n    out.push(x);\n    if start > 0 { out.truncate(start - 1); }\n    out\n}\n",
+    );
+    let pool_src = "pub fn cap_pool(layer_pool: &mut Vec<i32>) { layer_pool.truncate(4); }\n";
+    let tmp = make_temp_crate(
+        "post_truncate_waiver",
+        &[
+            ("src/lib.rs", "pub mod bad;\npub mod pool;\n"),
+            ("src/bad.rs", bad_src),
+            ("src/pool.rs", pool_src),
+            (
+                "boundaries.toml",
+                concat!(
+                    "[[zones]]\nname = \"core\"\nprofile = \"application\"\nmodules = [\"bad\", \"pool\"]\n",
+                    "[[waivers]]\nid = \"w_pool_cap\"\nrule = \"SIG-POST-TRUNCATE-001\"\n",
+                    "scope = \"src/pool.rs\"\nreason = \"bounded layer pool cap\"\nexpires = \"2099-01-01\"\n",
+                ),
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let opts = AuditOptions {
+        scope_mode: AuditScopeMode::FullRepo,
+        max_hygiene: 50,
+        scip_mode: ScipMode::Off,
+        git_mode: archgate::vcs::GitMode::Off,
+        agent_env: archgate::workspace::AgentEnv::new(true),
+        ..AuditOptions::default()
+    };
+    let waived = run_audit(&paths, &opts).unwrap();
+    let truncs: Vec<String> = serde_json::to_value(&waived.report).unwrap()["signals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rule_id"].as_str() == Some("SIG-POST-TRUNCATE-001"))
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        !truncs.iter().any(|s| s.contains("src/pool.rs")),
+        "{truncs:?}"
+    );
+    assert!(
+        truncs.iter().any(|s| s.contains("src/bad.rs")),
+        "{truncs:?}"
+    );
+    let vet = archgate::audit::vet::run_vet(
+        &paths,
+        &archgate::audit::vet::VetOptions {
+            git_mode: archgate::vcs::GitMode::Off,
+            today_ymd: Some((2026, 1, 1)),
+            ..archgate::audit::vet::VetOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !vet.waiver_findings
+            .iter()
+            .any(|w| w.rule_id == "VET-WAIVER-UNUSED"),
+        "unexpected VET-WAIVER-UNUSED: {:?}",
+        vet.waiver_findings
+    );
+}

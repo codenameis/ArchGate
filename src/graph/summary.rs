@@ -108,6 +108,22 @@ pub struct UnusedParamFact {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationEventFact {
+    pub line: usize,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FnMutProfile {
+    pub has_cfg_attr: bool,
+    pub has_mut_self: bool,
+    #[serde(default)]
+    pub mut_param_indices: Vec<usize>,
+    #[serde(default)]
+    pub mut_events: Vec<MutationEventFact>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProdFnFact {
     pub name: String,
     pub owner_type: Option<String>,
@@ -119,6 +135,8 @@ pub struct ProdFnFact {
     pub direct_fs_writes: Vec<FsWriteCallFact>,
     pub return_kind: ReturnTypeKind,
     pub unused_underscore_params: Vec<UnusedParamFact>,
+    #[serde(default)]
+    pub mut_profile: FnMutProfile,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

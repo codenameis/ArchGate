@@ -4,9 +4,15 @@ use syn::{Attribute, Block, Expr, File, ImplItem, Item, Meta, ReturnType, Stmt, 
 
 use super::normalize::{attrs_have_cfg_test, for_each_effective_meta, is_test_fn_attr};
 use super::summary::RuleViolation;
-use super::test_assertions::inspect_block_assertions;
+use super::test_assertions::{HelperEvalMode, inspect_block_assertions};
 
 const HELPER_PREFIXES: [&str; 4] = ["assert_", "check_", "verify_", "expect_"];
+
+struct HelperCand<'a> {
+    name: String,
+    block: &'a Block,
+    is_unit: bool,
+}
 
 #[must_use]
 pub fn check_fake_tests(file: &File) -> Vec<RuleViolation> {
@@ -46,57 +52,102 @@ fn check_module_items(
 }
 
 fn collect_direct_helpers(items: &[Item], helpers: &mut BTreeMap<String, bool>) {
+    let mut cands = Vec::new();
     for item in items {
         match item {
             Item::Fn(f) if !f.attrs.iter().any(is_test_fn_attr) => {
-                register_helper(&f.sig, &f.block, helpers);
+                if let Some(cand) = make_helper_cand(&f.sig, &f.block) {
+                    cands.push(cand);
+                }
             }
             Item::Impl(imp) => {
                 for ii in &imp.items {
                     if let ImplItem::Fn(f) = ii
                         && !f.attrs.iter().any(is_test_fn_attr)
+                        && let Some(cand) = make_helper_cand(&f.sig, &f.block)
                     {
-                        register_helper(&f.sig, &f.block, helpers);
+                        cands.push(cand);
                     }
                 }
             }
             _ => {}
         }
     }
+    resolve_helper_candidates(&cands, helpers);
 }
 
 fn collect_helpers_in_block(block: &Block, helpers: &mut BTreeMap<String, bool>) {
+    let mut cands = Vec::new();
     for stmt in &block.stmts {
         if let Stmt::Item(Item::Fn(f)) = stmt
             && !f.attrs.iter().any(is_test_fn_attr)
+            && let Some(cand) = make_helper_cand(&f.sig, &f.block)
         {
-            register_helper(&f.sig, &f.block, helpers);
+            cands.push(cand);
         }
     }
+    resolve_helper_candidates(&cands, helpers);
 }
 
-fn register_helper(sig: &syn::Signature, block: &Block, helpers: &mut BTreeMap<String, bool>) {
+fn make_helper_cand<'a>(sig: &syn::Signature, block: &'a Block) -> Option<HelperCand<'a>> {
     let name = sig.ident.to_string();
     if !HELPER_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
     {
-        return;
-    }
-    let no_helpers = BTreeMap::new();
-    let mut dummy = Vec::new();
-    let mut bindings = BTreeSet::new();
-    let valid_count = inspect_block_assertions(block, &mut bindings, &no_helpers, &mut dummy);
-    if valid_count > 0 && dummy.is_empty() {
-        helpers.insert(name, true);
-        return;
+        return None;
     }
     let is_unit = match &sig.output {
         ReturnType::Default => true,
         ReturnType::Type(_, ty) => matches!(&**ty, Type::Tuple(t) if t.elems.is_empty()),
     };
-    if is_unit {
-        helpers.insert(name, false);
+    Some(HelperCand {
+        name,
+        block,
+        is_unit,
+    })
+}
+
+fn resolve_helper_candidates(cands: &[HelperCand<'_>], helpers: &mut BTreeMap<String, bool>) {
+    let mut resolved: BTreeMap<String, bool> = helpers
+        .iter()
+        .filter_map(|(k, &v)| v.then_some((k.clone(), true)))
+        .collect();
+
+    loop {
+        let mut changed = false;
+        for cand in cands {
+            if resolved.get(&cand.name).copied() == Some(true) {
+                continue;
+            }
+            let mut hard_violations = Vec::new();
+            let mut bindings = BTreeSet::new();
+            let valid_count = inspect_block_assertions(
+                cand.block,
+                &mut bindings,
+                &resolved,
+                HelperEvalMode::FixedPointPass,
+                &mut hard_violations,
+            );
+            if valid_count > 0 && hard_violations.is_empty() {
+                resolved.insert(cand.name.clone(), true);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (name, valid) in resolved {
+        if valid {
+            helpers.insert(name, true);
+        }
+    }
+    for cand in cands {
+        if helpers.get(&cand.name).copied() != Some(true) && cand.is_unit {
+            helpers.insert(cand.name.clone(), false);
+        }
     }
 }
 
@@ -151,8 +202,13 @@ fn inspect_test_fn(
 
     let has_valid_should_panic = validate_should_panic(attrs, violations);
     let mut literal_bindings = BTreeSet::new();
-    let valid_assertions =
-        inspect_block_assertions(block, &mut literal_bindings, &local_helpers, violations);
+    let valid_assertions = inspect_block_assertions(
+        block,
+        &mut literal_bindings,
+        &local_helpers,
+        HelperEvalMode::Strict,
+        violations,
+    );
 
     if valid_assertions == 0 && !has_valid_should_panic {
         violations.push(RuleViolation {

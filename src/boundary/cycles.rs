@@ -15,7 +15,22 @@ struct SccDiagnostic {
     member_files: BTreeSet<String>,
 }
 
-pub(super) fn find_scoped_graph_sccs(
+pub(super) fn find_scoped_module_sccs_by_pkg(
+    edges: &[ModuleGraphEdge],
+    scope_files: Option<&BTreeSet<String>>,
+) -> Vec<Diagnostic> {
+    let mut by_pkg: BTreeMap<usize, Vec<ModuleGraphEdge>> = BTreeMap::new();
+    for edge in edges {
+        by_pkg.entry(edge.pkg_idx).or_default().push(edge.clone());
+    }
+    let mut out = Vec::new();
+    for pkg_edges in by_pkg.into_values() {
+        out.extend(find_scoped_graph_sccs(&pkg_edges, "module", scope_files));
+    }
+    out
+}
+
+fn find_scoped_graph_sccs(
     edges: &[ModuleGraphEdge],
     kind_label: &str,
     scope_files: Option<&BTreeSet<String>>,
@@ -41,6 +56,7 @@ pub(super) fn check_crate_cycles(metadata: &Metadata) -> Vec<Diagnostic> {
             }
             if let Some(target_pkg) = dep_index.resolve(dep) {
                 edges.push(ModuleGraphEdge {
+                    pkg_idx: 0,
                     from_mod: from.clone(),
                     to_mod: target_pkg.name.as_str().to_owned(),
                     weight: 1,
