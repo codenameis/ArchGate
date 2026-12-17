@@ -12,6 +12,7 @@ mod signals;
 mod triangle_filter;
 mod truncate_flow;
 mod truncate_signal;
+mod unsafe_signals;
 pub mod vet;
 
 use std::collections::BTreeSet;
@@ -129,6 +130,8 @@ pub struct AuditReport {
     pub hygiene_total: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signals: Option<Vec<SignalFinding>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsafe_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ratchet: Option<RatchetSummary>,
 }
@@ -324,25 +327,23 @@ fn execute_audit_core(
     scip_exec: AuditScipExec<'_>,
 ) -> Result<AuditResult, AuditError> {
     let policy = baseline::load_policy_with_metadata(paths, &ctx.metadata)?;
-    let policy_mode = policy.policy_mode;
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
     let scip_lookup = scip_exec.index.map(scip::ScipSymbolLookup::new);
-    let (cohesion_rep, restricted_mods, mut signals, extra_skipped) = stream_prod_files(
-        paths,
-        graph,
-        &mod_idx,
-        scope_files,
-        scip_exec.index.zip(scip_lookup.as_ref()),
-    );
-    graph_signals::append_graph_signals(graph, &mod_idx, &policy, scope_files, &mut signals);
+    let scip_pair = scip_exec.index.zip(scip_lookup.as_ref());
+    let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
+        stream_prod_files(paths, graph, &mod_idx, scope_files, scip_pair);
+    graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
+    let sig_scope = (&mod_idx, &policy, scope_files);
+    let unsafe_count =
+        unsafe_signals::collect_unsafe_signals(paths, ctx, graph, sig_scope, &mut signals)?;
     signals::sort_signals(&mut signals);
-    let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
     let hist_opts = GitHistoryOptions {
         window_days: opts.window_days,
         git_mode: opts.git_mode,
         ..GitHistoryOptions::default()
     };
     let history = git_history::collect_git_history_with_vcs(paths, &ctx.vcs, &hist_opts)?;
+    let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
     let shotgun = shotgun::analyze_shotgun(
         paths,
         &ctx.metadata,
@@ -351,7 +352,6 @@ fn execute_audit_core(
         &coh003_pairs,
         scope_files,
     );
-    let now_secs = opts.now_unix_secs.unwrap_or_else(current_unix_seconds);
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
         paths,
         vcs: &ctx.vcs,
@@ -359,8 +359,9 @@ fn execute_audit_core(
         visibility_leaks: &cohesion_rep.visibility_leaks,
         restricted_mods: &restricted_mods,
         scope_files,
-        now_unix_secs: now_secs,
+        now_unix_secs: opts.now_unix_secs.unwrap_or_else(current_unix_seconds),
         git_mode: opts.git_mode,
+        policy_mode: policy.policy_mode,
     })?;
     let v61_ctx = hygiene_rules::V61HygieneCtx {
         graph,
@@ -373,31 +374,37 @@ fn execute_audit_core(
     hygiene.sort_by(|a, b| {
         (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
     });
-    let mut skipped = scip_exec.skipped;
-    for item in extra_skipped {
-        if !skipped.contains(&item) {
-            skipped.push(item);
+    let skipped = merge_skipped(scip_exec.skipped, extra_skipped);
+    report::finalize_audit_report(
+        &report::FinalizeCtx {
+            paths,
+            opts,
+            vcs: &ctx.vcs,
+            hist_opts: &hist_opts,
+            scip_label: scip_exec.label,
+            policy: &policy,
+            today: policy::today_ymd_utc(),
+        },
+        report::CollectedAuditFindings {
+            cohesion: cohesion_rep.findings,
+            shotgun,
+            hygiene,
+            signals,
+            unsafe_count,
+            skipped,
+            policy_mode: policy.policy_mode,
+            git_status: history.status,
+        },
+    )
+}
+
+fn merge_skipped(mut base: Vec<String>, extra: BTreeSet<String>) -> Vec<String> {
+    for item in extra {
+        if !base.contains(&item) {
+            base.push(item);
         }
     }
-    let collected = report::CollectedAuditFindings {
-        cohesion: cohesion_rep.findings,
-        shotgun,
-        hygiene,
-        signals,
-        skipped,
-        policy_mode,
-        git_status: history.status,
-    };
-    let fin_ctx = report::FinalizeCtx {
-        paths,
-        opts,
-        vcs: &ctx.vcs,
-        hist_opts: &hist_opts,
-        scip_label: scip_exec.label,
-        policy: &policy,
-        today: policy::today_ymd_utc(),
-    };
-    report::finalize_audit_report(&fin_ctx, collected)
+    base
 }
 
 fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeSet<String> {

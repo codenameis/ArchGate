@@ -164,11 +164,32 @@ pub struct TestOnlyImportFact {
     pub is_late_use: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnsafeDocStatus {
+    #[default]
+    Missing,
+    SafetyComment,
+    SafetyDocHeader,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnsafeUsageFact {
     pub kind: String,
     pub line: usize,
+    #[serde(default)]
+    pub span_start: usize,
+    #[serde(default)]
+    pub span_end: usize,
     pub symbol: String,
+    #[serde(default)]
+    pub doc_status: UnsafeDocStatus,
+    #[serde(default)]
+    pub is_pub: bool,
+    #[serde(default)]
+    pub unsafe_op_count: usize,
+    #[serde(default)]
+    pub direct_unsafe_ops: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,4 +237,22 @@ pub struct LocalAstSummary {
     pub unsafe_usages: Vec<UnsafeUsageFact>,
     #[serde(default)]
     pub unsafe_surfaces: Vec<UnsafeSurfaceFact>,
+    #[serde(default)]
+    pub documented_expect_unsafe_lines: BTreeSet<usize>,
+}
+
+impl LocalAstSummary {
+    #[must_use]
+    pub fn is_standalone_allowed_unsafe_expect(
+        &self,
+        policy_mode: crate::policy::PolicyMode,
+        violation: &RuleViolation,
+    ) -> bool {
+        policy_mode == crate::policy::PolicyMode::ZeroConfig
+            && violation.rule_id == "IRONCLAD-003"
+            && violation.subkind == "expect:unsafe_code"
+            && self
+                .documented_expect_unsafe_lines
+                .contains(&violation.line)
+    }
 }

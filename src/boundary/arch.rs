@@ -215,14 +215,19 @@ fn check_use_globs_and_ironclad(
         }
     }
     for v in &analyzed.summary.rule_violations {
-        if v.rule_id.starts_with("IRONCLAD-") {
-            let sub = if v.subkind.is_empty() {
-                &v.rule_id
-            } else {
-                &v.subkind
-            };
-            push_arch_diag(rel_path, v.line, sub, v.message.clone(), diagnostics);
+        if !v.rule_id.starts_with("IRONCLAD-")
+            || analyzed
+                .summary
+                .is_standalone_allowed_unsafe_expect(policy.policy_mode, v)
+        {
+            continue;
         }
+        let sub = if v.subkind.is_empty() {
+            &v.rule_id
+        } else {
+            &v.subkind
+        };
+        push_arch_diag(rel_path, v.line, sub, v.message.clone(), diagnostics);
     }
 }
 

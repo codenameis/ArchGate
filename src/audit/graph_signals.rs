@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::{DirectCallFact, ProdFnFact, WorkspaceGraph};
-use crate::policy::{BoundariesPolicy, FileRole};
+use crate::policy::FileRole;
 use crate::workspace;
 
 use super::mod_index::{ModKey, ResolvedTarget, WorkspaceModIndex};
@@ -13,7 +13,6 @@ type FnLookupKey = (ModKey, Option<String>, String);
 pub(super) fn append_graph_signals(
     graph: &WorkspaceGraph,
     mod_idx: &WorkspaceModIndex<'_>,
-    policy: &BoundariesPolicy,
     scope_files: Option<&BTreeSet<String>>,
     findings: &mut Vec<SignalFinding>,
 ) {
@@ -21,7 +20,6 @@ pub(super) fn append_graph_signals(
     append_call_triangles(&fn_idx, scope_files, findings);
     append_cqs_effects(&fn_idx, scope_files, findings);
     append_lexer_matrix_signals(graph, mod_idx, scope_files, findings);
-    append_unsafe_surface_signals(graph, mod_idx, policy, scope_files, findings);
 }
 
 struct FnEntry<'a> {
@@ -385,52 +383,6 @@ fn is_cqs_query_name(name: &str) -> bool {
         || name.starts_with("is_")
         || name.starts_with("has_")
         || name.starts_with("compute_")
-}
-
-fn append_unsafe_surface_signals(
-    graph: &WorkspaceGraph,
-    mod_idx: &WorkspaceModIndex<'_>,
-    policy: &BoundariesPolicy,
-    scope_files: Option<&BTreeSet<String>>,
-    findings: &mut Vec<SignalFinding>,
-) {
-    for (rel_path, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Prod || scope_files.is_some_and(|s| !s.contains(rel_path)) {
-            continue;
-        }
-        let Some((pkg, _)) = mod_idx.file_mod.get(rel_path) else {
-            continue;
-        };
-        if !policy.crate_allows_unsafe(pkg) {
-            continue;
-        }
-        for surf in &analyzed.summary.unsafe_surfaces {
-            findings.push(SignalFinding {
-                rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
-                file: rel_path.clone(),
-                line: surf.line.max(1),
-                detail: format!("{}:{}", surf.kind, surf.symbol),
-                message: format!(
-                    "unsafe boundary `{}` (`{}`) in `allow_unsafe` crate `{pkg}` (safety_doc={})",
-                    surf.kind, surf.symbol, surf.has_safety_doc
-                ),
-            });
-        }
-        for usage in &analyzed.summary.unsafe_usages {
-            if usage.kind == "unsafe_block" {
-                findings.push(SignalFinding {
-                    rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
-                    file: rel_path.clone(),
-                    line: usage.line.max(1),
-                    detail: format!("unsafe_block:{}", usage.symbol),
-                    message: format!(
-                        "`unsafe` block in `{}` inside `allow_unsafe` crate `{pkg}`",
-                        usage.symbol
-                    ),
-                });
-            }
-        }
-    }
 }
 
 fn is_write_named_fn(name: &str) -> bool {

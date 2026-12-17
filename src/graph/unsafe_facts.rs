@@ -1,253 +1,439 @@
+use std::collections::BTreeSet;
+
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 use syn::{
-    Attribute, Expr, ExprUnsafe, ForeignItem, ImplItem, ImplItemFn, Item, ItemForeignMod,
-    ItemTrait, TraitItem, TraitItemFn, Visibility,
+    Attribute, Block, Expr, ExprUnsafe, ForeignItem, ImplItem, Item, Signature, Stmt, TraitItem,
+    Visibility,
 };
 
-use super::summary::{UnsafeSurfaceFact, UnsafeUsageFact};
+use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
+use super::rules::valid_outer_expect_unsafe_lines;
+use super::summary::{LocalAstSummary, UnsafeDocStatus, UnsafeSurfaceFact, UnsafeUsageFact};
+use super::unsafe_ops::{
+    FileUnsafeSymbols, collect_file_unsafe_symbols, count_unsafe_ops_in_block,
+    raw_ptr_binding_from_local, raw_ptr_params_from_sig,
+};
+use super::walk::{
+    classify_item_doc, expr_attrs, expr_clears_stmt, first_attr_line, first_unsafe_item_attr_line,
+    foreign_item_attrs, foreign_mod_usage, has_safety_comment_above, impl_usage, item_attrs,
+    scan_range_for_safety, static_attr_usage, trait_usage, type_name_of,
+};
 
-#[derive(Default)]
-pub(super) struct UnsafeState {
-    pub(super) usages: Vec<UnsafeUsageFact>,
-    pub(super) surfaces: Vec<UnsafeSurfaceFact>,
+pub(super) fn extract_unsafe_facts(ast: &syn::File, src: &str, summary: &mut LocalAstSummary) {
+    let mut visitor = UnsafeFactVisitor {
+        lines: src.lines().collect(),
+        file_syms: collect_file_unsafe_symbols(ast),
+        usages: Vec::new(),
+        surfaces: Vec::new(),
+        documented_expect_unsafe_lines: BTreeSet::new(),
+        current_impl: None,
+        current_fn: None,
+        raw_ptrs: BTreeSet::new(),
+        current_stmt_start: None,
+        in_pub_trait: false,
+        in_test: attrs_have_cfg_test(&ast.attrs),
+    };
+    visitor.visit_file(ast);
+    summary.unsafe_usages = visitor.usages;
+    summary.unsafe_surfaces = visitor.surfaces;
+    summary.documented_expect_unsafe_lines = visitor.documented_expect_unsafe_lines;
+}
+
+struct UnsafeFactVisitor<'a> {
+    lines: Vec<&'a str>,
+    file_syms: FileUnsafeSymbols,
+    usages: Vec<UnsafeUsageFact>,
+    surfaces: Vec<UnsafeSurfaceFact>,
+    documented_expect_unsafe_lines: BTreeSet<usize>,
     current_impl: Option<String>,
     current_fn: Option<String>,
+    raw_ptrs: BTreeSet<String>,
+    current_stmt_start: Option<usize>,
     in_pub_trait: bool,
+    in_test: bool,
 }
 
-pub(super) struct SavedUnsafeScope {
-    owner_impl: Option<String>,
-    enclosing_fn: Option<String>,
-    in_pub_trait: bool,
-}
+impl UnsafeFactVisitor<'_> {
+    fn with_expect_scope<F>(&mut self, attrs: &[Attribute], span: (usize, usize), f: F)
+    where
+        F: FnOnce(&mut Self) -> bool,
+    {
+        let expect_lines = valid_outer_expect_unsafe_lines(attrs);
+        let before = self.usages.len();
+        let node_doc = f(self);
+        if expect_lines.is_empty() {
+            return;
+        }
+        let inner_doc = self
+            .usages
+            .get(before..)
+            .is_some_and(|s| s.iter().any(usage_is_documented));
+        let start = span.0.max(1);
+        let test_doc =
+            self.in_test && scan_range_for_safety(&self.lines, start, span.1.max(start) + 1);
+        if node_doc || inner_doc || test_doc {
+            self.documented_expect_unsafe_lines.extend(expect_lines);
+        }
+    }
 
-pub(super) fn enter_item(
-    state: &mut UnsafeState,
-    item: &Item,
-    type_name: fn(&syn::Type) -> String,
-) -> SavedUnsafeScope {
-    let saved = SavedUnsafeScope {
-        owner_impl: state.current_impl.clone(),
-        enclosing_fn: state.current_fn.clone(),
-        in_pub_trait: state.in_pub_trait,
-    };
-    match item {
-        Item::Fn(f) => {
-            let name = f.sig.ident.to_string();
-            record_sig_unsafe(
-                &f.sig,
-                matches!(f.vis, Visibility::Public(_)),
-                &f.attrs,
-                &name,
-                state,
+    fn doc_and_start(&self, attrs: &[Attribute], kw_line: usize) -> (usize, UnsafeDocStatus) {
+        let start = first_attr_line(attrs).unwrap_or(kw_line).min(kw_line);
+        (start, classify_item_doc(attrs, &self.lines, start, kw_line))
+    }
+
+    fn push_usage(
+        &mut self,
+        usage: UnsafeUsageFact,
+        surface_kind: Option<&str>,
+        surface_doc: bool,
+    ) {
+        if let Some(kind) = surface_kind {
+            self.surfaces.push(UnsafeSurfaceFact {
+                kind: kind.to_owned(),
+                line: usage.line,
+                symbol: usage.symbol.clone(),
+                has_safety_doc: surface_doc,
+            });
+        }
+        self.usages.push(usage);
+    }
+
+    fn visit_fn_like(
+        &mut self,
+        attrs: &[Attribute],
+        sig: &Signature,
+        body: Option<&Block>,
+        is_pub: bool,
+        symbol: String,
+    ) -> bool {
+        let before = self.usages.len();
+        if !self.in_test {
+            self.record_fn_unsafe(attrs, sig, body, is_pub, &symbol);
+        }
+        let sig_doc = self.usages.get(before).is_some_and(usage_is_documented);
+        let fn_line = sig.fn_token.span.start().line;
+        let non_unsafe_doc = self.usages.len() == before
+            && self.doc_and_start(attrs, fn_line).1 != UnsafeDocStatus::Missing;
+
+        let prev_fn = self.current_fn.replace(symbol);
+        let prev_ptrs = std::mem::replace(&mut self.raw_ptrs, raw_ptr_params_from_sig(sig));
+        let prev_stmt = self.current_stmt_start.take();
+        if let Some(block) = body {
+            self.visit_block(block);
+        }
+        self.current_stmt_start = prev_stmt;
+        self.raw_ptrs = prev_ptrs;
+        self.current_fn = prev_fn;
+        sig_doc || non_unsafe_doc
+    }
+
+    fn record_fn_unsafe(
+        &mut self,
+        attrs: &[Attribute],
+        sig: &Signature,
+        body: Option<&Block>,
+        is_pub: bool,
+        symbol: &str,
+    ) {
+        let ident_line = sig.ident.span().start().line;
+        let sig_start = sig.fn_token.span.start().line;
+        let (attr_start, doc_status) = self.doc_and_start(attrs, sig_start);
+        let sig_end = body.map_or_else(
+            || sig.span().end().line,
+            |b| b.brace_token.span.open().start().line,
+        );
+
+        if sig.unsafety.is_some() {
+            let direct_ops = body.map_or(0, |block| {
+                let ptrs = raw_ptr_params_from_sig(sig);
+                count_unsafe_ops_in_block(block, &self.file_syms, &ptrs)
+            });
+            let fact = UnsafeUsageFact {
+                kind: "unsafe_fn".to_owned(),
+                line: ident_line,
+                span_start: attr_start,
+                span_end: sig_end.max(attr_start),
+                symbol: symbol.to_owned(),
+                doc_status,
+                is_pub,
+                unsafe_op_count: 0,
+                direct_unsafe_ops: direct_ops,
+            };
+            self.push_usage(
+                fact,
+                is_pub.then_some("pub_unsafe_fn"),
+                doc_status == UnsafeDocStatus::SafetyDocHeader,
             );
-            state.current_fn = Some(name);
+        } else if first_unsafe_item_attr_line(attrs).is_some() {
+            let fact = UnsafeUsageFact {
+                kind: "unsafe_attr".to_owned(),
+                line: ident_line,
+                span_start: attr_start,
+                span_end: sig_end.max(attr_start),
+                symbol: symbol.to_owned(),
+                doc_status,
+                is_pub,
+                unsafe_op_count: 0,
+                direct_unsafe_ops: 0,
+            };
+            self.push_usage(
+                fact,
+                Some("unsafe_attr"),
+                doc_status != UnsafeDocStatus::Missing,
+            );
         }
-        Item::Trait(t) => {
-            record_trait_unsafe(t, state);
-            state.in_pub_trait = matches!(t.vis, Visibility::Public(_));
+    }
+
+    fn record_expr_unsafe(&mut self, expr: &ExprUnsafe) {
+        if self.in_test {
+            return;
         }
-        Item::Impl(imp) => {
-            let owner = type_name(&imp.self_ty);
-            if imp.unsafety.is_some() {
-                state.usages.push(UnsafeUsageFact {
-                    kind: "unsafe_impl".to_owned(),
-                    line: imp.impl_token.span.start().line,
-                    symbol: owner.clone(),
-                });
-            }
-            state.current_impl = Some(owner);
+        let unsafe_line = expr.unsafe_token.span.start().line;
+        let mut earliest = first_attr_line(&expr.attrs)
+            .unwrap_or(unsafe_line)
+            .min(unsafe_line);
+        if let Some(stmt_start) = self.current_stmt_start {
+            earliest = earliest.min(stmt_start);
         }
-        Item::ForeignMod(fm) => record_foreign_mod_unsafe(fm, state),
-        Item::Mod(_) => {
-            state.current_impl = None;
-            state.current_fn = None;
-            state.in_pub_trait = false;
-        }
-        _ => {}
-    }
-    saved
-}
-
-pub(super) fn leave_item(state: &mut UnsafeState, saved: SavedUnsafeScope) {
-    state.current_impl = saved.owner_impl;
-    state.current_fn = saved.enclosing_fn;
-    state.in_pub_trait = saved.in_pub_trait;
-}
-
-pub(super) fn enter_impl_item(state: &mut UnsafeState, item: &ImplItem) -> Option<String> {
-    let prev_fn = state.current_fn.clone();
-    if let ImplItem::Fn(f) = item {
-        let symbol = format_member_symbol(state.current_impl.as_deref(), &f.sig.ident.to_string());
-        record_impl_fn_unsafe(f, &symbol, state);
-        state.current_fn = Some(symbol);
-    }
-    prev_fn
-}
-
-pub(super) fn enter_trait_item(state: &mut UnsafeState, item: &TraitItem) -> Option<String> {
-    let prev_fn = state.current_fn.clone();
-    if let TraitItem::Fn(f) = item {
-        let name = f.sig.ident.to_string();
-        record_trait_fn_unsafe(f, &name, state);
-        state.current_fn = Some(name);
-    }
-    prev_fn
-}
-
-pub(super) fn leave_fn_scope(state: &mut UnsafeState, prev_fn: Option<String>) {
-    state.current_fn = prev_fn;
-}
-
-pub(super) fn record_expr_unsafe(expr: &ExprUnsafe, state: &mut UnsafeState) {
-    let symbol = state
-        .current_fn
-        .clone()
-        .or_else(|| state.current_impl.clone())
-        .unwrap_or_else(|| "<top>".to_owned());
-    state.usages.push(UnsafeUsageFact {
-        kind: "unsafe_block".to_owned(),
-        line: expr.unsafe_token.span.start().line,
-        symbol,
-    });
-}
-
-fn record_sig_unsafe(
-    sig: &syn::Signature,
-    is_pub: bool,
-    attrs: &[Attribute],
-    symbol: &str,
-    state: &mut UnsafeState,
-) {
-    if sig.unsafety.is_none() {
-        return;
-    }
-    let line = sig.ident.span().start().line;
-    state.usages.push(UnsafeUsageFact {
-        kind: "unsafe_fn".to_owned(),
-        line,
-        symbol: symbol.to_owned(),
-    });
-    if is_pub {
-        state.surfaces.push(UnsafeSurfaceFact {
-            kind: "pub_unsafe_fn".to_owned(),
-            line,
-            symbol: symbol.to_owned(),
-            has_safety_doc: has_safety_doc(attrs),
-        });
-    }
-}
-
-fn record_impl_fn_unsafe(f: &ImplItemFn, symbol: &str, state: &mut UnsafeState) {
-    record_sig_unsafe(
-        &f.sig,
-        matches!(f.vis, Visibility::Public(_)),
-        &f.attrs,
-        symbol,
-        state,
-    );
-}
-
-fn record_trait_fn_unsafe(f: &TraitItemFn, symbol: &str, state: &mut UnsafeState) {
-    record_sig_unsafe(&f.sig, state.in_pub_trait, &f.attrs, symbol, state);
-}
-
-fn record_trait_unsafe(t: &ItemTrait, state: &mut UnsafeState) {
-    if t.unsafety.is_none() {
-        return;
-    }
-    let symbol = t.ident.to_string();
-    let line = t.ident.span().start().line;
-    state.usages.push(UnsafeUsageFact {
-        kind: "unsafe_trait".to_owned(),
-        line,
-        symbol: symbol.clone(),
-    });
-    if matches!(t.vis, Visibility::Public(_)) {
-        state.surfaces.push(UnsafeSurfaceFact {
-            kind: "pub_unsafe_trait".to_owned(),
-            line,
+        let doc_status = if has_safety_comment_above(&self.lines, earliest, unsafe_line) {
+            UnsafeDocStatus::SafetyComment
+        } else {
+            UnsafeDocStatus::Missing
+        };
+        let symbol = self
+            .current_fn
+            .clone()
+            .or_else(|| self.current_impl.clone())
+            .unwrap_or_else(|| "<top>".to_owned());
+        let fact = UnsafeUsageFact {
+            kind: "unsafe_block".to_owned(),
+            line: unsafe_line,
+            span_start: earliest,
+            span_end: expr.block.brace_token.span.close().end().line.max(earliest),
             symbol,
-            has_safety_doc: has_safety_doc(&t.attrs),
+            doc_status,
+            is_pub: false,
+            unsafe_op_count: count_unsafe_ops_in_block(
+                &expr.block,
+                &self.file_syms,
+                &self.raw_ptrs,
+            ),
+            direct_unsafe_ops: 0,
+        };
+        self.push_usage(fact, None, false);
+    }
+}
+
+impl<'ast> Visit<'ast> for UnsafeFactVisitor<'_> {
+    fn visit_item(&mut self, node: &'ast Item) {
+        let attrs = item_attrs(node).unwrap_or(&[]);
+        let prev_test = self.in_test;
+        self.in_test |= attrs_have_cfg_test(attrs)
+            || matches!(node, Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
+
+        if let Item::Mod(m) = node {
+            let prev_impl = self.current_impl.take();
+            let prev_fn = self.current_fn.take();
+            let prev_trait = std::mem::replace(&mut self.in_pub_trait, false);
+            visit::visit_item_mod(self, m);
+            self.in_pub_trait = prev_trait;
+            self.current_fn = prev_fn;
+            self.current_impl = prev_impl;
+            self.in_test = prev_test;
+            return;
+        }
+
+        let span = (node.span().start().line, node.span().end().line);
+        self.with_expect_scope(attrs, span, |s| match node {
+            Item::Fn(f) => s.visit_fn_like(
+                &f.attrs,
+                &f.sig,
+                Some(&f.block),
+                matches!(f.vis, Visibility::Public(_)),
+                f.sig.ident.to_string(),
+            ),
+            Item::Trait(tr) => {
+                let mut td = false;
+                if !s.in_test
+                    && let Some(fact) = trait_usage(tr, &s.lines)
+                {
+                    td = usage_is_documented(&fact);
+                    let pub_kind = fact.is_pub.then_some("pub_unsafe_trait");
+                    let hdr = fact.doc_status == UnsafeDocStatus::SafetyDocHeader;
+                    s.push_usage(fact, pub_kind, hdr);
+                }
+                let prev =
+                    std::mem::replace(&mut s.in_pub_trait, matches!(tr.vis, Visibility::Public(_)));
+                visit::visit_item_trait(s, tr);
+                s.in_pub_trait = prev;
+                td
+            }
+            Item::Impl(imp) => visit_impl_item_with(s, imp),
+            Item::ForeignMod(fm) => {
+                let mut fd = false;
+                if !s.in_test {
+                    let fact = foreign_mod_usage(fm, &s.lines);
+                    fd = usage_is_documented(&fact);
+                    s.push_usage(fact, Some("extern_block"), fd);
+                }
+                visit::visit_item_foreign_mod(s, fm);
+                fd
+            }
+            Item::Static(st) => visit_static_item_with(s, st),
+            _ => {
+                visit::visit_item(s, node);
+                false
+            }
+        });
+        self.in_test = prev_test;
+    }
+
+    fn visit_impl_item(&mut self, node: &'ast ImplItem) {
+        let ImplItem::Fn(f) = node else {
+            visit::visit_impl_item(self, node);
+            return;
+        };
+        let prev_test = self.in_test;
+        self.in_test |= attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr);
+        let span = (node.span().start().line, node.span().end().line);
+        self.with_expect_scope(&f.attrs, span, |s| {
+            let name = f.sig.ident.to_string();
+            let sym = s
+                .current_impl
+                .as_deref()
+                .map_or_else(|| name.clone(), |o| format!("{o}::{name}"));
+            s.visit_fn_like(
+                &f.attrs,
+                &f.sig,
+                Some(&f.block),
+                matches!(f.vis, Visibility::Public(_)),
+                sym,
+            )
+        });
+        self.in_test = prev_test;
+    }
+
+    fn visit_trait_item(&mut self, node: &'ast TraitItem) {
+        let TraitItem::Fn(f) = node else {
+            visit::visit_trait_item(self, node);
+            return;
+        };
+        let prev_test = self.in_test;
+        self.in_test |= attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr);
+        let span = (node.span().start().line, node.span().end().line);
+        self.with_expect_scope(&f.attrs, span, |s| {
+            s.visit_fn_like(
+                &f.attrs,
+                &f.sig,
+                f.default.as_ref(),
+                s.in_pub_trait,
+                f.sig.ident.to_string(),
+            )
+        });
+        self.in_test = prev_test;
+    }
+
+    fn visit_foreign_item(&mut self, node: &'ast ForeignItem) {
+        let attrs = foreign_item_attrs(node);
+        let item_line = node.span().start().line;
+        self.with_expect_scope(attrs, (item_line, node.span().end().line), |s| {
+            let ok = s.doc_and_start(attrs, item_line).1 != UnsafeDocStatus::Missing;
+            visit::visit_foreign_item(s, node);
+            ok
         });
     }
+
+    fn visit_stmt(&mut self, node: &'ast Stmt) {
+        let prev_stmt = self.current_stmt_start;
+        let stmt_start = match node {
+            Stmt::Local(l) => first_attr_line(&l.attrs)
+                .unwrap_or_else(|| l.let_token.span.start().line)
+                .min(l.let_token.span.start().line),
+            _ => node.span().start().line,
+        };
+        self.current_stmt_start = Some(stmt_start);
+        if let Stmt::Local(local) = node {
+            let span = (local.span().start().line, local.span().end().line);
+            let let_line = local.let_token.span.start().line;
+            self.with_expect_scope(&local.attrs, span, |s| {
+                let doc = has_safety_comment_above(&s.lines, stmt_start, let_line);
+                visit::visit_local(s, local);
+                if let Some(name) = raw_ptr_binding_from_local(local, &s.raw_ptrs) {
+                    s.raw_ptrs.insert(name);
+                }
+                doc
+            });
+        } else {
+            visit::visit_stmt(self, node);
+        }
+        self.current_stmt_start = prev_stmt;
+    }
+
+    fn visit_expr(&mut self, node: &'ast Expr) {
+        let attrs = expr_attrs(node);
+        let prev_test = self.in_test;
+        self.in_test |= attrs_have_cfg_test(attrs);
+        let node_start = node.span().start().line;
+        let attr_start = first_attr_line(attrs).unwrap_or(node_start).min(node_start);
+        self.with_expect_scope(attrs, (node_start, node.span().end().line), |s| {
+            let mut doc =
+                !attrs.is_empty() && has_safety_comment_above(&s.lines, attr_start, node_start);
+            let clears_stmt = expr_clears_stmt(node);
+            let saves_ptrs = matches!(node, Expr::Unsafe(_) | Expr::Block(_));
+            if let Expr::Unsafe(eu) = node {
+                let before = s.usages.len();
+                s.record_expr_unsafe(eu);
+                doc |= s.usages.get(before).is_some_and(usage_is_documented);
+            }
+            let prev_stmt = if clears_stmt {
+                s.current_stmt_start.take()
+            } else {
+                s.current_stmt_start
+            };
+            let ptr_snapshot = saves_ptrs.then(|| s.raw_ptrs.clone());
+            visit::visit_expr(s, node);
+            if let Some(ptrs) = ptr_snapshot {
+                s.raw_ptrs = ptrs;
+            }
+            s.current_stmt_start = prev_stmt;
+            doc
+        });
+        self.in_test = prev_test;
+    }
 }
 
-fn record_foreign_mod_unsafe(fm: &ItemForeignMod, state: &mut UnsafeState) {
-    let abi = fm
-        .abi
-        .name
-        .as_ref()
-        .map_or_else(|| "C".to_owned(), syn::LitStr::value);
-    let mut item_names = Vec::new();
-    let mut any_item_doc = false;
-    for item in &fm.items {
-        if item_names.len() < 3
-            && let Some(name) = foreign_item_name(item)
-        {
-            item_names.push(name);
-        }
-        if has_safety_doc(foreign_item_attrs(item)) {
-            any_item_doc = true;
-        }
+fn visit_impl_item_with(vis: &mut UnsafeFactVisitor<'_>, imp: &syn::ItemImpl) -> bool {
+    let owner = type_name_of(&imp.self_ty);
+    let mut impl_doc = false;
+    if !vis.in_test
+        && let Some(fact) = impl_usage(imp, &vis.lines, &owner)
+    {
+        impl_doc = usage_is_documented(&fact);
+        vis.push_usage(fact, None, false);
     }
-    let symbol = if item_names.is_empty() {
-        abi
+    let prev_impl = vis.current_impl.replace(owner);
+    visit::visit_item_impl(vis, imp);
+    vis.current_impl = prev_impl;
+    impl_doc
+}
+
+fn visit_static_item_with(vis: &mut UnsafeFactVisitor<'_>, st: &syn::ItemStatic) -> bool {
+    let mut documented = false;
+    if !vis.in_test
+        && let Some(fact) = static_attr_usage(st, &vis.lines)
+    {
+        documented = usage_is_documented(&fact);
+        vis.push_usage(fact, Some("unsafe_attr"), documented);
+    }
+    visit::visit_item_static(vis, st);
+    documented
+}
+
+fn usage_is_documented(usage: &UnsafeUsageFact) -> bool {
+    if usage.is_pub && matches!(usage.kind.as_str(), "unsafe_fn" | "unsafe_trait") {
+        usage.doc_status == UnsafeDocStatus::SafetyDocHeader
     } else {
-        format!("{abi}:{}", item_names.join(","))
-    };
-    let line = fm.abi.extern_token.span.start().line;
-    state.usages.push(UnsafeUsageFact {
-        kind: "extern_block".to_owned(),
-        line,
-        symbol: symbol.clone(),
-    });
-    state.surfaces.push(UnsafeSurfaceFact {
-        kind: "extern_block".to_owned(),
-        line,
-        symbol,
-        has_safety_doc: has_safety_doc(&fm.attrs) || any_item_doc,
-    });
-}
-
-fn foreign_item_name(item: &ForeignItem) -> Option<String> {
-    match item {
-        ForeignItem::Fn(f) => Some(f.sig.ident.to_string()),
-        ForeignItem::Static(s) => Some(s.ident.to_string()),
-        ForeignItem::Type(t) => Some(t.ident.to_string()),
-        _ => None,
+        usage.doc_status != UnsafeDocStatus::Missing
     }
-}
-
-fn foreign_item_attrs(item: &ForeignItem) -> &[Attribute] {
-    match item {
-        ForeignItem::Fn(f) => &f.attrs,
-        ForeignItem::Static(s) => &s.attrs,
-        ForeignItem::Type(t) => &t.attrs,
-        ForeignItem::Macro(m) => &m.attrs,
-        _ => &[],
-    }
-}
-
-fn format_member_symbol(owner: Option<&str>, name: &str) -> String {
-    owner.map_or_else(|| name.to_owned(), |o| format!("{o}::{name}"))
-}
-
-fn has_safety_doc(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if !attr.path().is_ident("doc") {
-            return false;
-        }
-        let syn::Meta::NameValue(nv) = &attr.meta else {
-            return false;
-        };
-        let Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(s),
-            ..
-        }) = &nv.value
-        else {
-            return false;
-        };
-        let lower = s.value().to_ascii_lowercase();
-        lower.contains("# safety") || lower.contains("safety:")
-    })
 }

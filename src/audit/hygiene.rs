@@ -5,7 +5,7 @@ use syn::{Item, Visibility};
 use crate::cohesion::VisibilityLeakFinding;
 use crate::git_history::{self, GitHistoryError};
 use crate::graph::WorkspaceGraph;
-use crate::policy::FileRole;
+use crate::policy::{FileRole, PolicyMode};
 use crate::vcs::{GitMode, VcsBackend};
 use crate::workspace::{self, WorkspacePaths};
 
@@ -41,6 +41,7 @@ pub(super) struct HygieneInput<'a> {
     pub(super) scope_files: Option<&'a BTreeSet<String>>,
     pub(super) now_unix_secs: i64,
     pub(super) git_mode: GitMode,
+    pub(super) policy_mode: PolicyMode,
 }
 
 pub(super) fn analyze_hygiene(
@@ -148,7 +149,11 @@ fn collect_shattering_and_allow_debt(
 
         let mut file_blame_ages: Option<Option<BTreeMap<usize, u64>>> = None;
         for v in &analyzed.summary.rule_violations {
-            if v.rule_id != "IRONCLAD-001" && v.rule_id != "IRONCLAD-003" {
+            if (v.rule_id != "IRONCLAD-001" && v.rule_id != "IRONCLAD-003")
+                || analyzed
+                    .summary
+                    .is_standalone_allowed_unsafe_expect(input.policy_mode, v)
+            {
                 continue;
             }
             let ages = if let Some(cached) = &file_blame_ages {

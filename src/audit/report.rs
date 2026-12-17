@@ -12,6 +12,7 @@ use super::hygiene_rules;
 use super::mod_index;
 use super::shotgun::{self, ShotgunFinding};
 use super::signals::SignalFinding;
+use super::unsafe_signals;
 use super::{
     AuditBaselineMode, AuditError, AuditFormat, AuditOptions, AuditReport, AuditResult,
     stream_prod_files,
@@ -22,6 +23,7 @@ pub(super) struct CollectedAuditFindings {
     pub(super) shotgun: Vec<ShotgunFinding>,
     pub(super) hygiene: Vec<HygieneFinding>,
     pub(super) signals: Vec<SignalFinding>,
+    pub(super) unsafe_count: usize,
     pub(super) skipped: Vec<String>,
     pub(super) policy_mode: PolicyMode,
     pub(super) git_status: git_history::GitHistoryStatus,
@@ -87,6 +89,7 @@ pub(super) fn finalize_audit_report(
         hygiene: collected.hygiene,
         hygiene_total,
         signals: Some(collected.signals),
+        unsafe_count: Some(collected.unsafe_count),
         ratchet,
     };
     let output = format_audit_output(&report, ctx.opts.format)?;
@@ -138,7 +141,15 @@ pub(super) fn collect_unwaived_audit_targets(
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
     let (cohesion_rep, restricted_mods, mut signals, _) =
         stream_prod_files(paths, graph, &mod_idx, None, None);
-    graph_signals::append_graph_signals(graph, &mod_idx, policy, None, &mut signals);
+    graph_signals::append_graph_signals(graph, &mod_idx, None, &mut signals);
+    unsafe_signals::append_unsafe_surface_signals(
+        graph,
+        &mod_idx,
+        policy,
+        None,
+        None,
+        &mut signals,
+    );
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
         paths,
         vcs: &ctx.vcs,
@@ -148,6 +159,7 @@ pub(super) fn collect_unwaived_audit_targets(
         scope_files: None,
         now_unix_secs: 0,
         git_mode: GitMode::Off,
+        policy_mode: policy.policy_mode,
     })?;
     let v61_ctx = hygiene_rules::V61HygieneCtx {
         graph,
@@ -190,6 +202,7 @@ pub(super) fn build_zero_touched_result(format: AuditFormat) -> Result<AuditResu
         hygiene: Vec::new(),
         hygiene_total: None,
         signals: None,
+        unsafe_count: None,
         ratchet: None,
     };
     let output = format_audit_output(&report, format)?;
@@ -208,13 +221,14 @@ fn format_audit_output(report: &AuditReport, format: AuditFormat) -> Result<Stri
             Ok(line)
         }
         AuditFormat::Human => Ok(format!(
-            "status={} scip={} cohesion={} shotgun={} hygiene={} signals={}\n",
+            "status={} scip={} cohesion={} shotgun={} hygiene={} signals={} unsafe={}\n",
             report.status,
             report.scip,
             report.cohesion.len(),
             report.shotgun.len(),
             report.hygiene.len(),
             report.signals.as_ref().map_or(0, Vec::len),
+            report.unsafe_count.unwrap_or(0),
         )),
     }
 }

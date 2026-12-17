@@ -3,10 +3,18 @@ use std::path::Path;
 
 use toml::{Table, Value};
 
-use crate::graph::WorkspaceGraph;
-use crate::policy::{self, BoundariesPolicy, Diagnostic, FileRole, Severity};
+use crate::graph::{UnsafeDocStatus, UnsafeUsageFact, WorkspaceGraph};
+use crate::policy::{self, BoundariesPolicy, Diagnostic, FileRole, PolicyMode, Severity};
 
 use super::layout::{FileNodeInfo, PkgInfo};
+
+const STANDALONE_RUST_LINTS: [&str; 1] = ["unsafe_op_in_unsafe_fn"];
+
+const STANDALONE_CLIPPY_LINTS: [&str; 3] = [
+    "undocumented_unsafe_blocks",
+    "multiple_unsafe_ops_per_block",
+    "missing_safety_doc",
+];
 
 const REQUIRED_RUST_LINTS: [&str; 3] = [
     "unsafe_op_in_unsafe_fn",
@@ -100,7 +108,7 @@ fn check_pkg_unsafe_lints(
             &manifest_rel,
             &table,
             root_manifest,
-            input.policy.crate_allows_unsafe(&pkg.name),
+            input.policy,
             diagnostics,
         );
     }
@@ -111,9 +119,10 @@ fn validate_pkg_lints(
     manifest_rel: &str,
     pkg_toml: &Table,
     root_toml: Option<&Table>,
-    allow_unsafe: bool,
+    policy: &BoundariesPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    let allow_unsafe = policy.crate_allows_unsafe(pkg_name);
     let (rust_tbl, clippy_tbl) = resolve_lint_tables(pkg_toml, root_toml);
     if !allow_unsafe {
         if let Some(lvl) = rust_tbl.and_then(|t| lint_level(t, "unsafe_code"))
@@ -126,6 +135,14 @@ fn validate_pkg_lints(
                 format!(
                     "crate `{pkg_name}` is not in an `allow_unsafe = true` zone and cannot set `lints.rust.unsafe_code = \"{lvl}\"`"
                 ),
+                diagnostics,
+            );
+        }
+        if policy.policy_mode == PolicyMode::ZeroConfig {
+            check_standalone_relaxed_lints(
+                pkg_name,
+                manifest_rel,
+                (rust_tbl, clippy_tbl),
                 diagnostics,
             );
         }
@@ -171,6 +188,34 @@ fn check_required_deny(
     }
 }
 
+fn check_standalone_relaxed_lints(
+    pkg_name: &str,
+    manifest_rel: &str,
+    (rust_tbl, clippy_tbl): (Option<&Table>, Option<&Table>),
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (section, tbl, lints) in [
+        ("rust", rust_tbl, STANDALONE_RUST_LINTS.as_slice()),
+        ("clippy", clippy_tbl, STANDALONE_CLIPPY_LINTS.as_slice()),
+    ] {
+        for lint in lints {
+            if let Some(lvl) = tbl.and_then(|t| lint_level(t, lint))
+                && lvl == "allow"
+            {
+                push_unsafe_diag(
+                    manifest_rel,
+                    1,
+                    &format!("relaxed_unsafe_lint:{section}.{lint}"),
+                    format!(
+                        "standalone crate `{pkg_name}` cannot weaken `[lints.{section}] {lint} = \"allow\"`"
+                    ),
+                    diagnostics,
+                );
+            }
+        }
+    }
+}
+
 fn check_prod_unsafe_usages(input: &UnsafeGateInput<'_>, diagnostics: &mut Vec<Diagnostic>) {
     for (rel_path, analyzed) in &input.graph.files {
         if analyzed.role != FileRole::Prod
@@ -184,6 +229,12 @@ fn check_prod_unsafe_usages(input: &UnsafeGateInput<'_>, diagnostics: &mut Vec<D
             .get(rel_path)
             .and_then(|fi| input.pkgs.get(fi.pkg_idx))
             .map(|p| p.name.as_str());
+        if input.policy.policy_mode == PolicyMode::ZeroConfig {
+            for usage in &analyzed.summary.unsafe_usages {
+                check_standalone_unsafe_usage(rel_path, usage, diagnostics);
+            }
+            continue;
+        }
         if pkg_name.is_some_and(|p| input.policy.crate_allows_unsafe(p)) {
             continue;
         }
@@ -200,6 +251,64 @@ fn check_prod_unsafe_usages(input: &UnsafeGateInput<'_>, diagnostics: &mut Vec<D
                 diagnostics,
             );
         }
+    }
+}
+
+fn check_standalone_unsafe_usage(
+    rel_path: &str,
+    usage: &UnsafeUsageFact,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let line = usage.line.max(1);
+    if usage.is_pub && matches!(usage.kind.as_str(), "unsafe_fn" | "unsafe_trait") {
+        if usage.doc_status != UnsafeDocStatus::SafetyDocHeader {
+            push_unsafe_diag(
+                rel_path,
+                line,
+                &format!("missing_safety_doc:{}:{}", usage.kind, usage.symbol),
+                format!(
+                    "public `{}` `{}` requires a `# Safety` documentation section in standalone mode",
+                    usage.kind, usage.symbol
+                ),
+                diagnostics,
+            );
+        }
+    } else if usage.doc_status == UnsafeDocStatus::Missing {
+        push_unsafe_diag(
+            rel_path,
+            line,
+            &format!("unsafe_usage:{}:{}", usage.kind, usage.symbol),
+            format!(
+                "undocumented production `unsafe` ({} `{}`) requires a `// SAFETY:` comment in standalone mode",
+                usage.kind, usage.symbol
+            ),
+            diagnostics,
+        );
+    }
+
+    if usage.kind == "unsafe_block" && usage.unsafe_op_count > 1 {
+        push_unsafe_diag(
+            rel_path,
+            line,
+            &format!("multiple_unsafe_ops:{}", usage.symbol),
+            format!(
+                "`unsafe` block in `{}` contains {} unsafe operations (split into one op per documented block)",
+                usage.symbol, usage.unsafe_op_count
+            ),
+            diagnostics,
+        );
+    }
+    if usage.kind == "unsafe_fn" && usage.direct_unsafe_ops > 0 {
+        push_unsafe_diag(
+            rel_path,
+            line,
+            &format!("unsafe_op_in_unsafe_fn:{}", usage.symbol),
+            format!(
+                "`unsafe fn {}` performs {} unsafe operation(s) without an inner documented `unsafe {{ ... }}` block",
+                usage.symbol, usage.direct_unsafe_ops
+            ),
+            diagnostics,
+        );
     }
 }
 

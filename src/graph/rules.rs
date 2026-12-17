@@ -1,9 +1,10 @@
 use proc_macro2::TokenStream;
 use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 use syn::{AttrStyle, Attribute, Expr, File, Item, Meta};
 use thiserror::Error;
 
-use super::walk::{AstNode, item_attrs, walk_file};
+use super::walk::item_attrs;
 
 use super::normalize::{attr_path_string, for_each_effective_meta};
 pub use super::normalize::{
@@ -212,18 +213,71 @@ fn validate_added_test_item(item: &Item, violations: &mut Vec<RuleViolation>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExpectScope {
+    ItemOrExpr,
+    Module,
+}
+
+struct IroncladVisitor<'a> {
+    violations: &'a mut Vec<RuleViolation>,
+}
+
+impl<'ast> Visit<'ast> for IroncladVisitor<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        if let Item::Mod(m) = item {
+            inspect_ironclad_attrs(&m.attrs, ExpectScope::Module, self.violations);
+            if let Some((_, inner)) = &m.content {
+                for child in inner {
+                    self.visit_item(child);
+                }
+            }
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        inspect_ironclad_attrs(
+            std::slice::from_ref(attr),
+            ExpectScope::ItemOrExpr,
+            self.violations,
+        );
+    }
+}
+
 #[must_use]
 pub fn check_ironclad(file: &File) -> Vec<RuleViolation> {
     let mut violations = Vec::new();
-    walk_file(file, |node| {
-        if let AstNode::Attrs(attrs) = node {
-            inspect_ironclad_attrs(attrs, &mut violations);
-        }
-    });
+    IroncladVisitor {
+        violations: &mut violations,
+    }
+    .visit_file(file);
     violations
 }
 
-fn inspect_ironclad_attrs(attrs: &[Attribute], violations: &mut Vec<RuleViolation>) {
+pub(super) fn valid_outer_expect_unsafe_lines(attrs: &[Attribute]) -> Vec<usize> {
+    let mut lines = Vec::new();
+    for_each_effective_meta(attrs, |style, line, meta| {
+        if !matches!(style, AttrStyle::Outer) {
+            return;
+        }
+        let path_str = attr_path_string(meta.path());
+        if (path_str == "expect" || path_str.ends_with("::expect"))
+            && let Some((true, lint_paths)) = parse_expect_list(meta)
+            && lint_paths.iter().any(|lint| lint == "unsafe_code")
+        {
+            lines.push(line);
+        }
+    });
+    lines
+}
+
+fn inspect_ironclad_attrs(
+    attrs: &[Attribute],
+    scope: ExpectScope,
+    violations: &mut Vec<RuleViolation>,
+) {
     for_each_effective_meta(attrs, |style, line, meta| {
         let path_str = attr_path_string(meta.path());
         if path_str == "allow" || path_str.ends_with("::allow") {
@@ -253,7 +307,7 @@ fn inspect_ironclad_attrs(attrs: &[Attribute], violations: &mut Vec<RuleViolatio
                 subkind: "mutants_skip".to_owned(),
             });
         } else if path_str == "expect" || path_str.ends_with("::expect") {
-            validate_expect_meta(style, line, meta, violations);
+            validate_expect_meta(style, line, meta, scope, violations);
         }
     });
 }
@@ -283,31 +337,10 @@ fn extract_allow_lints(meta: &Meta) -> Vec<String> {
     if ok { lint_paths } else { Vec::new() }
 }
 
-fn validate_expect_meta(
-    style: AttrStyle,
-    line: usize,
-    meta: &Meta,
-    violations: &mut Vec<RuleViolation>,
-) {
-    if matches!(style, AttrStyle::Inner(_)) {
-        violations.push(RuleViolation {
-            rule_id: "IRONCLAD-003".to_owned(),
-            line,
-            message: "crate/module-wide inner `expect` attribute is forbidden".to_owned(),
-            subkind: "expect:inner".to_owned(),
-        });
-        return;
-    }
+fn parse_expect_list(meta: &Meta) -> Option<(bool, Vec<String>)> {
     let Meta::List(list) = meta else {
-        violations.push(RuleViolation {
-            rule_id: "IRONCLAD-003".to_owned(),
-            line,
-            message: "#[expect] must list lint name and non-empty reason".to_owned(),
-            subkind: "expect:missing_reason".to_owned(),
-        });
-        return;
+        return None;
     };
-
     let mut has_reason = false;
     let mut lint_paths = Vec::new();
     let parse_ok = list.parse_nested_meta(|nested| {
@@ -330,8 +363,36 @@ fn validate_expect_meta(
         }
         Ok(())
     });
+    parse_ok.is_ok().then_some((has_reason, lint_paths))
+}
 
-    if parse_ok.is_err() || !has_reason || lint_paths.is_empty() {
+fn validate_expect_meta(
+    style: AttrStyle,
+    line: usize,
+    meta: &Meta,
+    scope: ExpectScope,
+    violations: &mut Vec<RuleViolation>,
+) {
+    if matches!(style, AttrStyle::Inner(_)) {
+        violations.push(RuleViolation {
+            rule_id: "IRONCLAD-003".to_owned(),
+            line,
+            message: "crate/module-wide inner `expect` attribute is forbidden".to_owned(),
+            subkind: "expect:inner".to_owned(),
+        });
+        return;
+    }
+    let Some((has_reason, lint_paths)) = parse_expect_list(meta) else {
+        violations.push(RuleViolation {
+            rule_id: "IRONCLAD-003".to_owned(),
+            line,
+            message: "#[expect] must list lint name and non-empty reason".to_owned(),
+            subkind: "expect:missing_reason".to_owned(),
+        });
+        return;
+    };
+
+    if !has_reason || lint_paths.is_empty() {
         violations.push(RuleViolation {
             rule_id: "IRONCLAD-003".to_owned(),
             line,
@@ -343,11 +404,22 @@ fn validate_expect_meta(
 
     for lint in lint_paths {
         if BANNED_EXPECT_LINTS.contains(&lint.as_str()) {
+            let (message, subkind) = if lint == "unsafe_code" && scope == ExpectScope::Module {
+                (
+                    "module-wide `expect(unsafe_code)` is forbidden".to_owned(),
+                    "expect:unsafe_code_module".to_owned(),
+                )
+            } else {
+                (
+                    format!("`expect({lint})` targets a forbidden Tier-1 or broad lint"),
+                    format!("expect:{lint}"),
+                )
+            };
             violations.push(RuleViolation {
                 rule_id: "IRONCLAD-003".to_owned(),
                 line,
-                message: format!("`expect({lint})` targets a forbidden Tier-1 or broad lint"),
-                subkind: format!("expect:{lint}"),
+                message,
+                subkind,
             });
         }
     }

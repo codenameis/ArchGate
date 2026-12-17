@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use cargo_metadata::{Metadata, Package};
+use similar::{ChangeTag, TextDiff};
 use tempfile::TempDir;
 use thiserror::Error;
 
@@ -182,6 +183,31 @@ impl VcsBackend {
             Self::Git(env) => git_unified_diff(&paths.root, env),
             Self::NoGit => nogit::nogit_unified_diff(paths).map_err(VcsError::from),
         }
+    }
+
+    pub fn changed_lines_by_file(
+        &self,
+        paths: &WorkspacePaths,
+        target_files: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, BTreeSet<usize>>, VcsError> {
+        let mut out = BTreeMap::new();
+        for rel in target_files {
+            let norm = normalize_rel(rel);
+            let Some(after) = nogit::read_optional_utf8(&paths.root.join(&norm))? else {
+                continue;
+            };
+            let before = self.head_file_contents(paths, &norm)?.unwrap_or_default();
+            let before_norm = before.replace("\r\n", "\n");
+            let after_norm = after.replace("\r\n", "\n");
+            let diff = TextDiff::from_lines(&before_norm, &after_norm);
+            let lines = diff
+                .iter_all_changes()
+                .filter(|c| c.tag() == ChangeTag::Insert)
+                .filter_map(|c| c.new_index().map(|idx| idx + 1))
+                .collect();
+            out.insert(rel.clone(), lines);
+        }
+        Ok(out)
     }
 }
 
