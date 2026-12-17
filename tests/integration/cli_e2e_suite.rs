@@ -355,6 +355,7 @@ fn cli_e2e_full_scan_boundary_and_stop() {
         ".gitignore",
         "target/\n.archgate/\n.agents/.state/\n",
     );
+    write_file(tmp.path(), ".agents/hooks.json", "{}\n");
     run_git(tmp.path(), &["init"]);
     run_git(tmp.path(), &["add", "."]);
     run_git(tmp.path(), &["commit", "-m", "initial commit"]);
@@ -1249,4 +1250,224 @@ fn v65_standalone_scan_diff_emits_signal_only_on_unsafe_edit() {
         (Some(1), 1)
     );
     assert!(!repo.path().join(".archgate").exists());
+}
+
+#[test]
+fn v66_standalone_scan_no_cache_never_creates_archgate_artifacts() {
+    let outside = TempDir::new().unwrap();
+    let clean_repo = TempDir::new().unwrap();
+    write_file(
+        clean_repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"clean_standalone\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        clean_repo.path(),
+        "src/lib.rs",
+        "#[must_use]\npub const fn add_two(x: i32) -> i32 {\n    x + 2\n}\n",
+    );
+    let clean_arg = clean_repo.path().to_string_lossy().into_owned();
+    let clean_scan = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .args(["scan", &clean_arg, "--no-cache", "--format", "text"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        clean_scan.status.code(),
+        Some(0),
+        "{}",
+        stderr_str(&clean_scan)
+    );
+    assert!(stdout_str(&clean_scan).contains("status=ok"));
+    assert!(
+        !clean_repo.path().join(".archgate").exists()
+            && !clean_repo.path().join(".agents").exists()
+    );
+
+    let bad_repo = TempDir::new().unwrap();
+    write_file(
+        bad_repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"bad_standalone\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        bad_repo.path(),
+        "src/lib.rs",
+        "pub fn bad(v: &mut Vec<i32>) -> i32 {\n    for _ in 0..2 { let _ = v.remove(0); }\n    unsafe { 7 }\n}\n",
+    );
+    write_file(
+        bad_repo.path(),
+        "src/orphan.rs",
+        "pub fn unused_file() {}\n",
+    );
+    let bad_arg = bad_repo.path().to_string_lossy().into_owned();
+    let bad_scan = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .args(["scan", &bad_arg, "--no-cache", "--format", "text"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(bad_scan.status.code(), Some(1));
+    let bad_txt = stdout_str(&bad_scan);
+    assert!(
+        bad_txt.contains("ARCH-001") && bad_txt.contains("ARCH-UNSAFE-001"),
+        "{bad_txt}"
+    );
+    assert!(
+        !bad_repo.path().join(".archgate").exists() && !bad_repo.path().join(".agents").exists()
+    );
+}
+
+#[test]
+fn v66_standalone_raw_hooks_noop_without_creating_artifacts() {
+    let bad_repo = TempDir::new().unwrap();
+    write_file(
+        bad_repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"raw_hook_standalone\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        bad_repo.path(),
+        "src/lib.rs",
+        "pub fn bad() -> i32 {\n    unsafe { 7 }\n}\n",
+    );
+    write_file(
+        bad_repo.path(),
+        "src/orphan.rs",
+        "pub fn unused_file() {}\n",
+    );
+
+    for (args, stdin_payload) in [
+        (&["hook", "stop"][..], None),
+        (
+            &["hook", "post-audit"][..],
+            Some(r#"{"file_path":"src/lib.rs"}"#),
+        ),
+        (
+            &["hook", "pre-edit"][..],
+            Some(r#"{"file_path":"clippy.toml","content":"tamper"}"#),
+        ),
+        (&["hook", "pre-cmd"][..], Some("git commit -m wip")),
+        (&["hook", "session-start"][..], Some("")),
+    ] {
+        let out = run_bin(bad_repo.path(), args, stdin_payload, &[]);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "raw hook {args:?} stderr={}",
+            stderr_str(&out)
+        );
+        assert_eq!(stdout_str(&out), "");
+        assert_eq!(stderr_str(&out), "");
+    }
+    assert!(
+        !bad_repo.path().join(".archgate").exists() && !bad_repo.path().join(".agents").exists()
+    );
+}
+
+#[test]
+fn v66_standalone_antigravity_hooks_noop_across_cwd_without_creating_artifacts() {
+    let bad_repo = TempDir::new().unwrap();
+    write_file(
+        bad_repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"agy_hook_standalone\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        bad_repo.path(),
+        "src/lib.rs",
+        "pub fn bad() -> i32 { unsafe { 7 } }\n",
+    );
+    let bad_s = bad_repo.path().to_string_lossy().into_owned();
+    let initialized_other = TempDir::new().unwrap();
+    write_file(
+        initialized_other.path(),
+        ".agents/hooks.json",
+        "{\"hooks\":{}}\n",
+    );
+    let agy_cases = [
+        ("stop", serde_json::json!({"hookEventName": "Stop", "cwd": bad_s, "terminationReason": "DONE"}).to_string(), "{}"),
+        ("post-audit", serde_json::json!({"hookEventName": "PostToolUse", "cwd": bad_s, "toolCall": {"name": "edit_file", "args": {"Path": "src/lib.rs"}}}).to_string(), "{}"),
+        ("pre-edit", serde_json::json!({"hookEventName": "PreToolUse", "cwd": bad_s, "toolCall": {"name": "write_file", "args": {"Path": "clippy.toml", "Content": "x"}}}).to_string(), "{\"decision\":\"allow\"}"),
+        ("pre-cmd", serde_json::json!({"hookEventName": "PreToolUse", "cwd": bad_s, "toolCall": {"name": "run_command", "args": {"CommandLine": "git commit -m x"}}}).to_string(), "{\"decision\":\"allow\"}"),
+        ("session-start", serde_json::json!({"hookEventName": "SessionStart", "workspacePaths": [bad_s]}).to_string(), "{}"),
+    ];
+    for (subcmd, payload, expected_json) in agy_cases {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_archgate"))
+            .current_dir(initialized_other.path())
+            .args(["hook", subcmd])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(stdout_str(&out).trim(), expected_json);
+        assert_eq!(stderr_str(&out), "");
+    }
+    assert!(
+        !bad_repo.path().join(".archgate").exists() && !bad_repo.path().join(".agents").exists()
+    );
+    assert!(!initialized_other.path().join(".archgate").exists());
+}
+
+#[test]
+fn v66_duplicate_mod_between_lib_and_bin_detected_without_false_positives() {
+    let repo = TempDir::new().unwrap();
+    for (p, c) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"dup_mod_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("src/lib.rs", "pub mod shared;\n"),
+        (
+            "src/shared.rs",
+            "#[must_use]\npub const fn val() -> i32 {\n    42\n}\n",
+        ),
+        (
+            "src/main.rs",
+            "mod shared;\n\nfn main() {\n    let _ = shared::val();\n}\n",
+        ),
+        (
+            "src/bin/clean_tool.rs",
+            "fn main() {\n    let _ = dup_mod_demo::shared::val();\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn clean() {\n        assert_eq!(dup_mod_demo::shared::val(), 42);\n    }\n}\n",
+        ),
+    ] {
+        write_file(repo.path(), p, c);
+    }
+
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let scan_out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .args(["scan", &repo_arg, "--no-cache", "--format", "json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(scan_out.status.code(), Some(0), "{}", stderr_str(&scan_out));
+    let parsed: serde_json::Value = serde_json::from_str(stdout_str(&scan_out).trim()).unwrap();
+    let dup_hits: Vec<&serde_json::Value> = parsed["audit"]["hygiene"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["kind"].as_str() == Some("HYG-DUP-MOD-001"))
+        .collect();
+    assert_eq!(dup_hits.len(), 1, "{parsed}");
+    assert_eq!(dup_hits[0]["file"].as_str(), Some("src/main.rs"));
+    assert_eq!(dup_hits[0]["symbol"].as_str(), Some("shared"));
+    assert!(
+        dup_hits[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("src/shared.rs")
+    );
+    assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".agents").exists());
 }

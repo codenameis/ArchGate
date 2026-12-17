@@ -16,6 +16,12 @@ pub(super) enum HookWireFormat {
     Antigravity,
 }
 
+pub(super) fn is_harness_initialized(root: &Path, has_explicit_config: bool) -> bool {
+    has_explicit_config
+        || root.join("boundaries.toml").is_file()
+        || root.join(".agents").join("hooks.json").is_file()
+}
+
 pub(super) fn run_session_start(
     root: &Path,
     config: Option<&PathBuf>,
@@ -30,6 +36,9 @@ pub(super) fn run_session_start(
         },
         stderr: String::new(),
     };
+    if !is_harness_initialized(root, config.is_some()) {
+        return empty_allow();
+    }
     let Ok(paths) = WorkspacePaths::new(root, config.cloned()) else {
         return empty_allow();
     };

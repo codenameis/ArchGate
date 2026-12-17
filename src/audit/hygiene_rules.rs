@@ -1,12 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 
 use cargo_metadata::{Metadata, TargetKind};
 use walkdir::WalkDir;
 
-use crate::graph::{AnalyzedFile, WorkspaceGraph};
+use crate::graph::{AnalyzedFile, ModDecl, WorkspaceGraph};
 use crate::policy::FileRole;
 use crate::scip::ScipSymbolLookup;
-use crate::workspace::{WorkspaceError, WorkspacePaths, path_to_slash_string, workspace_packages};
+use crate::workspace::{
+    WorkspaceError, WorkspacePaths, path_to_slash_string, strip_windows_verbatim_prefix,
+    workspace_packages,
+};
 
 use super::hygiene::HygieneFinding;
 use super::mod_index::WorkspaceModIndex;
@@ -19,6 +23,7 @@ pub(super) fn is_non_blocking_hygiene_kind(kind: &str) -> bool {
             | "HYG-DEAD-UNDERSCORE-USE-001"
             | "HYG-UNUSED-PRIV-PARAM-001"
             | "HYG-HARNESS-ORPHAN-001"
+            | "HYG-DUP-MOD-001"
     )
 }
 
@@ -53,6 +58,7 @@ pub(super) fn append_v61_hygiene(
     if ctx.scope_files.is_none() {
         append_harness_orphans(paths, findings)?;
     }
+    append_duplicate_target_mods(paths, ctx, findings);
     Ok(())
 }
 
@@ -220,4 +226,184 @@ fn collect_known_crates(metadata: &Metadata) -> BTreeSet<String> {
         }
     }
     set
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetModOrigin {
+    CrateRoot,
+    Submodule,
+}
+
+fn append_duplicate_target_mods(
+    paths: &WorkspacePaths,
+    ctx: &V61HygieneCtx<'_>,
+    findings: &mut Vec<HygieneFinding>,
+) {
+    for pkg in workspace_packages(ctx.metadata) {
+        let Some(lib_target) = pkg.targets.iter().find(|t| {
+            t.kind.iter().any(|k| {
+                matches!(
+                    k,
+                    TargetKind::Lib
+                        | TargetKind::ProcMacro
+                        | TargetKind::CDyLib
+                        | TargetKind::DyLib
+                        | TargetKind::RLib
+                        | TargetKind::StaticLib
+                )
+            })
+        }) else {
+            continue;
+        };
+        let lib_abs =
+            strip_windows_verbatim_prefix(lib_target.src_path.as_std_path().to_path_buf());
+        let Ok(lib_root) = paths.resolve_jailed_path(&lib_abs) else {
+            continue;
+        };
+        let bin_roots: Vec<String> = pkg
+            .targets
+            .iter()
+            .filter(|t| t.kind.iter().any(|k| matches!(k, TargetKind::Bin)))
+            .filter_map(|t| {
+                let abs = strip_windows_verbatim_prefix(t.src_path.as_std_path().to_path_buf());
+                abs.is_file()
+                    .then(|| paths.resolve_jailed_path(&abs).ok())
+                    .flatten()
+            })
+            .collect();
+        if bin_roots.is_empty() || !lib_abs.is_file() {
+            continue;
+        }
+        let lib_owned = collect_owned_mod_files(paths, ctx.graph, &lib_root);
+        for bin_root in bin_roots {
+            scan_bin_duplicate_mods(paths, ctx, &lib_root, &lib_owned, &bin_root, findings);
+        }
+    }
+}
+
+fn collect_owned_mod_files(
+    paths: &WorkspacePaths,
+    graph: &WorkspaceGraph,
+    root_rel: &str,
+) -> BTreeSet<String> {
+    let mut owned = BTreeSet::new();
+    let mut queue = VecDeque::from([(root_rel.to_owned(), TargetModOrigin::CrateRoot)]);
+    while let Some((rel, origin)) = queue.pop_front() {
+        if !owned.insert(rel.clone()) {
+            continue;
+        }
+        for (_, child_rel) in collect_direct_external_mods(paths, graph, &rel, origin) {
+            queue.push_back((child_rel, TargetModOrigin::Submodule));
+        }
+    }
+    owned
+}
+
+fn scan_bin_duplicate_mods(
+    paths: &WorkspacePaths,
+    ctx: &V61HygieneCtx<'_>,
+    lib_root: &str,
+    lib_owned: &BTreeSet<String>,
+    bin_root: &str,
+    findings: &mut Vec<HygieneFinding>,
+) {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::from([(bin_root.to_owned(), TargetModOrigin::CrateRoot)]);
+    while let Some((rel, origin)) = queue.pop_front() {
+        if !visited.insert(rel.clone()) || rel == lib_root {
+            continue;
+        }
+        for (decl_name, child_rel) in collect_direct_external_mods(paths, ctx.graph, &rel, origin) {
+            if lib_owned.contains(&child_rel) {
+                if ctx.scope_files.is_none_or(|s| s.contains(&rel)) {
+                    findings.push(simple_hyg(
+                        "HYG-DUP-MOD-001",
+                        &rel,
+                        1,
+                        decl_name,
+                        None,
+                        format!(
+                            "binary target re-declares module file `{child_rel}` already owned by library target `{lib_root}`; import from the library crate instead"
+                        ),
+                    ));
+                }
+            } else {
+                queue.push_back((child_rel, TargetModOrigin::Submodule));
+            }
+        }
+    }
+}
+
+fn collect_direct_external_mods(
+    paths: &WorkspacePaths,
+    graph: &WorkspaceGraph,
+    rel_path: &str,
+    origin: TargetModOrigin,
+) -> Vec<(String, String)> {
+    let Some(analyzed) = graph.files.get(rel_path) else {
+        return Vec::new();
+    };
+    let abs_file = paths.root.join(rel_path);
+    let parent_dir = abs_file.parent().unwrap_or(&paths.root);
+    let file_name = abs_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let search_dir = if origin == TargetModOrigin::CrateRoot || file_name == "mod.rs" {
+        parent_dir.to_path_buf()
+    } else {
+        let stem = abs_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        parent_dir.join(stem)
+    };
+    let mut out = Vec::new();
+    collect_decl_children(
+        paths,
+        &search_dir,
+        parent_dir,
+        &analyzed.summary.mod_decls,
+        &mut out,
+    );
+    out
+}
+
+fn collect_decl_children(
+    paths: &WorkspacePaths,
+    default_search_dir: &Path,
+    path_attr_base_dir: &Path,
+    decls: &[ModDecl],
+    out: &mut Vec<(String, String)>,
+) {
+    for decl in decls {
+        if decl.is_cfg_test {
+            continue;
+        }
+        if decl.is_inline {
+            let child_dir = decl.path_attr.as_ref().map_or_else(
+                || default_search_dir.join(&decl.name),
+                |p| path_attr_base_dir.join(p),
+            );
+            collect_decl_children(paths, &child_dir, &child_dir, &decl.children, out);
+            continue;
+        }
+        let cand: Option<PathBuf> = if let Some(path_attr) = &decl.path_attr {
+            let explicit = path_attr_base_dir.join(path_attr);
+            explicit.is_file().then_some(explicit)
+        } else {
+            let flat = default_search_dir.join(format!("{}.rs", decl.name));
+            if flat.is_file() {
+                Some(flat)
+            } else {
+                let mod_rs = default_search_dir.join(&decl.name).join("mod.rs");
+                mod_rs.is_file().then_some(mod_rs)
+            }
+        };
+        if let Some(abs_child) = cand
+            && let Ok(child_rel) = paths.resolve_jailed_path(&abs_child)
+        {
+            out.push((decl.name.clone(), child_rel));
+        }
+    }
 }

@@ -34,6 +34,10 @@ pub(super) fn run_hook<R: Read>(
         return hook_antigravity::format_outcome(args.event(), &outcome);
     }
 
+    if !hook_session::is_harness_initialized(root, config.is_some()) {
+        return HookOutcome::allow();
+    }
+
     match args.event() {
         HookCommand::PreCmd => match hook_session::extract_pre_cmd(&raw, code) {
             Ok(cmd) => guard::run_pre_cmd(&cmd, &opts),
@@ -81,6 +85,17 @@ fn run_antigravity_hook(
     env: &AntigravityEnvelope,
     opts: guard::GuardOptions,
 ) -> HookOutcome {
+    if !hook_session::is_harness_initialized(eff_root, config.is_some()) {
+        return if args.event() == HookCommand::SessionStart {
+            HookOutcome {
+                exit_code: 0,
+                stdout: "{}\n".to_owned(),
+                stderr: String::new(),
+            }
+        } else {
+            HookOutcome::allow()
+        };
+    }
     let code = args.block_exit_code();
     match args.event() {
         HookCommand::PreCmd => {

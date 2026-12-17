@@ -274,6 +274,9 @@ pub fn run_pre_edit_batch(
 }
 
 pub fn record_post_audit(paths: &WorkspacePaths, raw_path: &Path) -> Result<(), GuardError> {
+    if !paths.should_write_repo_logs() {
+        return Ok(());
+    }
     let rel_key = paths.resolve_jailed_path(raw_path)?;
     let head_oid = paths.read_head_oid()?;
     if let Some(parent) = paths.audit_log.parent() {

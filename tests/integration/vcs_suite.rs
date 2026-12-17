@@ -253,6 +253,7 @@ fn w1_stop_hook_enforces_scope_contract_when_gt_5_dirty_files() {
         ".gitignore",
         "target/\n.archgate/\n.agents/.state/\n",
     );
+    write_file(tmp.path(), ".agents/hooks.json", "{}\n");
     assert!(
         Command::new("cargo")
             .args(["generate-lockfile", "--offline"])

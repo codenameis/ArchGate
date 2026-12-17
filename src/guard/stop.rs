@@ -119,14 +119,16 @@ pub(super) fn evaluate_stop_gate(
     }
 
     if failures.is_empty() {
-        let reset = StopState {
-            consecutive_failures: 0,
-            last_head_oid: current_head,
-            last_tree_sha256: current_tree,
-            last_failed_rule: String::new(),
-            escalated: false,
-        };
-        workspace::write_json_atomic(&paths.stop_state, &reset)?;
+        if paths.should_write_repo_logs() {
+            let reset = StopState {
+                consecutive_failures: 0,
+                last_head_oid: current_head,
+                last_tree_sha256: current_tree,
+                last_failed_rule: String::new(),
+                escalated: false,
+            };
+            workspace::write_json_atomic(&paths.stop_state, &reset)?;
+        }
         return Ok(StopDecision::Allow);
     }
 
@@ -144,7 +146,9 @@ pub(super) fn evaluate_stop_gate(
     stop_state.last_tree_sha256 = current_tree;
     stop_state.last_failed_rule.clone_from(&first.rule_id);
     stop_state.escalated = false;
-    workspace::write_json_atomic(&paths.stop_state, &stop_state)?;
+    if paths.should_write_repo_logs() {
+        workspace::write_json_atomic(&paths.stop_state, &stop_state)?;
+    }
 
     let detail = if first.detail.is_empty() {
         format!("retry {next_count}/3")
