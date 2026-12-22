@@ -5,8 +5,10 @@ mod graph_signals;
 mod hygiene;
 mod hygiene_rules;
 pub mod infer;
+mod match_cqs_signals;
 mod mod_index;
 mod report;
+mod rm_signals;
 mod shotgun;
 mod signals;
 mod triangle_filter;
@@ -204,22 +206,21 @@ pub(crate) fn run_audit_with_ctx(
             network: opts.network,
         },
     )?;
-    let (index, label, skipped) = match &scip_status {
-        ScipStatus::Loaded(idx) => (Some(idx), "loaded", Vec::new()),
-        ScipStatus::SkippedNoScip { .. } => (
-            None,
-            "skipped_no_scip",
-            if opts.scip_mode == ScipMode::Off {
+    let scip_exec = match &scip_status {
+        ScipStatus::Loaded(idx) => AuditScipExec {
+            index: Some(idx),
+            label: "loaded",
+            skipped: Vec::new(),
+        },
+        ScipStatus::SkippedNoScip { .. } => AuditScipExec {
+            index: None,
+            label: "skipped_no_scip",
+            skipped: if opts.scip_mode == ScipMode::Off {
                 Vec::new()
             } else {
                 vec!["rust-analyzer".to_owned()]
             },
-        ),
-    };
-    let scip_exec = AuditScipExec {
-        index,
-        label,
-        skipped,
+        },
     };
     execute_audit_core(paths, opts, ctx, &graph, dirty_prod.as_ref(), scip_exec)
 }
@@ -235,13 +236,14 @@ pub fn run_audit_with_scip(
     else {
         return report::build_zero_touched_result(opts.format);
     };
+    let label = if injected_scip.is_some() {
+        "loaded"
+    } else {
+        "skipped_no_scip"
+    };
     let scip_exec = AuditScipExec {
         index: injected_scip,
-        label: if injected_scip.is_some() {
-            "loaded"
-        } else {
-            "skipped_no_scip"
-        },
+        label,
         skipped: Vec::new(),
     };
     execute_audit_core(paths, opts, &ctx, &graph, dirty_prod.as_ref(), scip_exec)
@@ -274,6 +276,7 @@ pub(in crate::audit) fn stream_prod_files(
     let mut signals = Vec::new();
     let mut extra_skipped = BTreeSet::new();
     let ret_table = mod_index::WorkspaceReturnTable::new(graph, mod_idx);
+    let result_table = match_cqs_signals::WorkspaceResultTable::new(graph, mod_idx);
     let need_all_prod = scip_index.is_some();
 
     for (rel_path, analyzed) in &graph.files {
@@ -298,7 +301,23 @@ pub(in crate::audit) fn stream_prod_files(
             hygiene::collect_lib_restricted_mods(rel_path, &ast, graph, &mut restricted_mods);
         }
         if in_scope {
-            signals::inspect_file_signals(rel_path, &ast, &mut signals);
+            if analyzed.summary.short_duration_consts.is_empty() {
+                signals::inspect_file_signals(rel_path, &ast, &mut signals);
+            } else {
+                signals::inspect_file_signals_with_consts(
+                    rel_path,
+                    &ast,
+                    &analyzed.summary.short_duration_consts,
+                    &mut signals,
+                );
+            }
+            rm_signals::inspect_rm_signals(rel_path, &ast, &mut signals);
+            match_cqs_signals::inspect_file_match_and_err_signals(
+                rel_path,
+                &ast,
+                &result_table,
+                &mut signals,
+            );
             expr_signals::inspect_file_expr_signals(
                 rel_path,
                 &ast,
@@ -333,6 +352,7 @@ fn execute_audit_core(
     let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
         stream_prod_files(paths, graph, &mod_idx, scope_files, scip_pair);
     graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
+    report::append_graph_cqs_and_test_locks(graph, scope_files, &mut signals);
     let sig_scope = (&mod_idx, &policy, scope_files);
     let unsafe_count =
         unsafe_signals::collect_unsafe_signals(paths, ctx, graph, sig_scope, &mut signals)?;
@@ -371,6 +391,7 @@ fn execute_audit_core(
         scope_files,
     };
     hygiene_rules::append_v61_hygiene(paths, &v61_ctx, &mut hygiene)?;
+    report::append_v03_hygiene(paths, graph, scope_files, &mut hygiene);
     hygiene.sort_by(|a, b| {
         (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
     });
@@ -408,13 +429,13 @@ fn merge_skipped(mut base: Vec<String>, extra: BTreeSet<String>) -> Vec<String> 
 }
 
 fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeSet<String> {
-    let is_prod = |r: &&String| {
+    let keep = |r: &&String| {
         graph
             .files
             .get(*r)
             .is_some_and(|f| f.role == FileRole::Prod)
     };
-    dirty.iter().filter(is_prod).cloned().collect()
+    dirty.iter().filter(keep).cloned().collect()
 }
 
 fn current_unix_seconds() -> i64 {

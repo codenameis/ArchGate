@@ -15,18 +15,6 @@ use crate::workspace::{
 use super::hygiene::HygieneFinding;
 use super::mod_index::WorkspaceModIndex;
 
-pub(super) fn is_non_blocking_hygiene_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "file_bloat"
-            | "HYG-TEST-ONLY-IMPORT-001"
-            | "HYG-DEAD-UNDERSCORE-USE-001"
-            | "HYG-UNUSED-PRIV-PARAM-001"
-            | "HYG-HARNESS-ORPHAN-001"
-            | "HYG-DUP-MOD-001"
-    )
-}
-
 pub(super) struct V61HygieneCtx<'a> {
     pub(super) graph: &'a WorkspaceGraph,
     pub(super) metadata: &'a Metadata,
@@ -135,7 +123,7 @@ fn append_file_v61_hygiene(
     }
 }
 
-fn simple_hyg(
+pub(super) fn simple_hyg(
     kind: &str,
     file: &str,
     line: usize,
@@ -405,5 +393,45 @@ fn collect_decl_children(
         {
             out.push((decl.name.clone(), child_rel));
         }
+    }
+}
+
+pub(super) fn collect_string_fields(
+    items: &[syn::Item],
+) -> std::collections::BTreeMap<(String, String), bool> {
+    let mut map = std::collections::BTreeMap::new();
+    for item in items {
+        if let syn::Item::Mod(m) = item
+            && !crate::graph::rules::attrs_have_cfg_test(&m.attrs)
+            && let Some((_, inner)) = &m.content
+        {
+            map.extend(collect_string_fields(inner));
+        } else if let syn::Item::Struct(s) = item
+            && !crate::graph::rules::attrs_have_cfg_test(&s.attrs)
+            && let syn::Fields::Named(n) = &s.fields
+        {
+            for f in &n.named {
+                if let Some(id) = &f.ident
+                    && is_string_type(&f.ty)
+                {
+                    map.insert((s.ident.to_string(), id.to_string()), true);
+                }
+            }
+        }
+    }
+    map
+}
+
+pub(super) fn is_string_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Reference(r) => is_string_type(&r.elem),
+        syn::Type::Paren(p) => is_string_type(&p.elem),
+        syn::Type::Group(g) => is_string_type(&g.elem),
+        syn::Type::Path(tp) => tp.path.segments.last().is_some_and(|s| {
+            s.ident == "str"
+                || s.ident == "String"
+                || (s.ident == "Cow" && matches!(&s.arguments, syn::PathArguments::AngleBracketed(ab) if ab.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(t) if is_string_type(t)))))
+        }),
+        _ => false,
     }
 }

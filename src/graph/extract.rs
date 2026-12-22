@@ -17,21 +17,15 @@ use super::walk::{impl_item_attrs, item_attrs, trait_item_attrs};
 
 pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error> {
     let ast = syn::parse_file(src)?;
-    let (prod_lines, total_lines) = compute_dual_loc(&ast, src);
-    let mut summary = LocalAstSummary {
-        prod_lines,
-        total_lines,
-        ..LocalAstSummary::default()
-    };
+    let mut summary = LocalAstSummary::default();
+    (summary.prod_lines, summary.total_lines) = compute_dual_loc(&ast, src);
     let mut mut_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
     summary.mod_decls = extract_mod_decls(&ast.items, &mut summary);
-    let mut visitor = UseEdgeVisitor {
+    UseEdgeVisitor {
         out: &mut summary.use_edges,
-    };
-    visitor.visit_file(&ast);
+    }
+    .visit_file(&ast);
     extract_items_info(&ast.items, false, &mut summary, &mut mut_map);
-
     summary.type_mut_summaries = mut_map
         .into_iter()
         .map(|(type_name, mut_self_methods)| TypeMutSummary {
@@ -39,17 +33,19 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
             mut_self_methods,
         })
         .collect();
-
-    summary.rule_violations.extend(check_ironclad(&ast));
-    summary
-        .rule_violations
-        .extend(check_prod_test_cheating(&ast));
-    summary.rule_violations.extend(check_fake_tests(&ast));
+    let v = &mut summary.rule_violations;
+    v.extend(check_ironclad(&ast));
+    v.extend(check_prod_test_cheating(&ast));
+    v.extend(check_fake_tests(&ast));
     summary.helper_shattering = analyze_helper_shattering(&ast);
     super::fn_facts::extract_fn_facts(&ast, &mut summary);
     super::module_facts::extract_module_facts(&ast, &mut summary);
     super::lexer_facts::extract_lexer_facts(&ast, &mut summary);
     super::unsafe_facts::extract_unsafe_facts(&ast, src, &mut summary);
+    super::evasion_facts::extract_evasion_facts(&ast, &mut summary);
+    summary.test_ast_locks = super::test_checks::collect_test_ast_locks(&ast);
+    summary.structural_expects =
+        super::test_checks::collect_structural_expects(&ast, super::rules::parse_expect_list);
     Ok(summary)
 }
 
@@ -120,9 +116,30 @@ fn extract_items_info(
                     }
                 }
             }
+            Item::Const(c) if !item_in_test => {
+                record_short_const(&c.ident, &c.expr, &mut summary.short_duration_consts);
+            }
             Item::Impl(imp) => extract_impl_info(imp, item_in_test, summary, mut_map),
             _ => {}
         }
+    }
+}
+
+fn record_short_const(ident: &syn::Ident, expr: &Expr, out: &mut BTreeMap<String, String>) {
+    let Expr::Call(call) = super::fn_mutation::unwrap_expr(expr) else {
+        return;
+    };
+    if let (Expr::Path(ep), Some(Expr::Lit(lit))) = (
+        &*call.func,
+        call.args.first().map(super::fn_mutation::unwrap_expr),
+    ) && let (Some(seg), syn::Lit::Int(i)) = (ep.path.segments.last(), &lit.lit)
+    {
+        let kind = match (seg.ident.to_string().as_str(), i.base10_parse::<u64>().ok()) {
+            ("from_millis", Some(1..=50)) => "from_millis",
+            ("from_micros", Some(1..=50_000)) => "from_micros",
+            _ => return,
+        };
+        out.insert(ident.to_string(), kind.to_owned());
     }
 }
 
@@ -134,7 +151,12 @@ fn extract_impl_info(
 ) {
     let type_name = type_to_ident_name(&imp.self_ty);
     for ii in &imp.items {
-        if let ImplItem::Fn(f) = ii {
+        if let ImplItem::Const(c) = ii
+            && !in_test_ctx
+            && !attrs_have_cfg_test(&c.attrs)
+        {
+            record_short_const(&c.ident, &c.expr, &mut summary.short_duration_consts);
+        } else if let ImplItem::Fn(f) = ii {
             let full_name = format!("{type_name}::{}", f.sig.ident);
             let line = f.sig.ident.span().start().line;
             record_restricted_vis(&f.vis, &full_name, line, summary);

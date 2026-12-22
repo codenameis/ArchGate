@@ -31,9 +31,8 @@ pub use scope::{
 pub use test_slicer::{SlicedTestFailure, SlicedTestOutput, slice_test_output};
 
 use process::{
-    clear_fail_log, combined_output, ensure_trailing_newline, execute_mutants_cmd,
-    missing_tool_result, probe_tool_ok, resolve_context_with_ctx, retry_timed_out_mutants, run_cmd,
-    run_cmd_owned, run_optional_ast_grep_failed, write_fail_log,
+    combined_output, execute_mutants_cmd, resolve_context_with_ctx, retry_timed_out_mutants,
+    run_cmd, run_cmd_owned, run_optional_ast_grep_failed, write_fail_log,
 };
 use scope::scoped_lib_packages;
 
@@ -200,6 +199,21 @@ pub fn run_mutants_check(
     }
 
     let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
+    let dirty_files = ctx.vcs.dirty_files(paths)?;
+    let dirty_pkgs =
+        vcs::dirty_packages_and_rdeps_with_metadata(paths, &ctx.metadata, &dirty_files)?;
+    let mutants_pkgs = match resolve_cargo_scope(&ScopeInput {
+        kind: ScopeKind::Fast,
+        scope_mode: WorkspaceScopeMode::DiffDirty,
+        dirty_files: &dirty_files,
+        dirty_packages: &dirty_pkgs,
+        receipt_extra_globs: &[],
+    })
+    .unwrap_or(CargoScope::Workspace)
+    {
+        CargoScope::Packages(pkgs) => pkgs,
+        CargoScope::Workspace => Vec::new(),
+    };
     let diff = ctx.vcs.unified_diff(paths)?;
     let tmp = TempDir::new().map_err(|source| CompressorError::Io {
         path: paths.root.clone(),
@@ -212,8 +226,15 @@ pub fn run_mutants_check(
         source,
     })?;
 
-    let mut outcomes = execute_mutants_cmd(paths, &diff_path, &out_dir, opts, None)?;
-    retry_timed_out_mutants(paths, &diff_path, tmp.path(), opts, &mut outcomes)?;
+    let mut outcomes = execute_mutants_cmd(paths, &diff_path, &out_dir, opts, None, &mutants_pkgs)?;
+    retry_timed_out_mutants(
+        paths,
+        &diff_path,
+        tmp.path(),
+        opts,
+        &mut outcomes,
+        &mutants_pkgs,
+    )?;
 
     let exceptions_path = paths.root.join(".archgate").join("mutant_exceptions.toml");
     let exceptions = match std::fs::read_to_string(&exceptions_path) {
@@ -325,6 +346,48 @@ fn run_doc_checks(
         }));
     }
     Ok(None)
+}
+
+fn probe_tool_ok(root: &std::path::Path, program: &str, args: &[&str]) -> bool {
+    std::process::Command::new(program)
+        .args(args)
+        .current_dir(root)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn clear_fail_log(paths: &WorkspacePaths) -> Result<(), CompressorError> {
+    if !paths.should_write_repo_logs() {
+        return Ok(());
+    }
+    match std::fs::remove_file(&paths.last_fail_log) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(CompressorError::Io {
+            path: paths.last_fail_log.clone(),
+            source,
+        }),
+    }
+}
+
+fn ensure_trailing_newline(mut text: String) -> String {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+fn missing_tool_result(tool: &str, strict: crate::policy::ToolStrictness) -> CompressorResult {
+    let is_strict = strict == crate::policy::ToolStrictness::Strict;
+    CompressorResult {
+        exit_code: u8::from(is_strict),
+        output: if is_strict {
+            format!("missing required tool: {tool}\n")
+        } else {
+            "OK\n".to_owned()
+        },
+        skipped_tools: vec![tool.to_owned()],
+    }
 }
 
 #[cfg(test)]

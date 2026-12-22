@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use syn::parse::{ParseStream, Parser};
 use syn::visit::{self, Visit};
@@ -15,6 +17,16 @@ const CANCEL_UNSAFE_METHODS: [&str; 5] = [
     "read_line",
     "write_all",
 ];
+const POLL_WAIT_METHODS: [&str; 8] = [
+    "sleep",
+    "interval",
+    "interval_at",
+    "recv_timeout",
+    "wait_timeout",
+    "wait_timeout_while",
+    "wait_for_activity",
+    "wait_for_client_readable",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SignalFinding {
@@ -25,9 +37,14 @@ pub struct SignalFinding {
     pub message: String,
 }
 
-pub(super) fn inspect_file_signals(
+pub(super) fn inspect_file_signals(file: &str, ast: &syn::File, out: &mut Vec<SignalFinding>) {
+    inspect_file_signals_with_consts(file, ast, &BTreeMap::new(), out);
+}
+
+pub(super) fn inspect_file_signals_with_consts(
     rel_path: &str,
     ast: &syn::File,
+    short_consts: &BTreeMap<String, String>,
     findings: &mut Vec<SignalFinding>,
 ) {
     if attrs_have_cfg_test(&ast.attrs) {
@@ -36,6 +53,7 @@ pub(super) fn inspect_file_signals(
     SignalVisitor {
         file: rel_path,
         loop_depth: 0,
+        short_consts,
         findings,
     }
     .visit_file(ast);
@@ -50,11 +68,12 @@ pub(super) fn sort_signals(findings: &mut [SignalFinding]) {
 struct SignalVisitor<'a> {
     file: &'a str,
     loop_depth: usize,
+    short_consts: &'a BTreeMap<String, String>,
     findings: &'a mut Vec<SignalFinding>,
 }
 
 impl SignalVisitor<'_> {
-    fn push_signal(&mut self, rule_id: &str, line: usize, detail: String, message: String) {
+    fn emit(&mut self, rule_id: &str, line: usize, detail: String, message: String) {
         self.findings.push(SignalFinding {
             rule_id: rule_id.to_owned(),
             file: self.file.to_owned(),
@@ -65,19 +84,16 @@ impl SignalVisitor<'_> {
     }
 
     fn inspect_poll_call(&mut self, fn_name: &str, args: &[&Expr], line: usize) {
-        if self.loop_depth == 0 || !matches!(fn_name, "sleep" | "interval" | "interval_at") {
+        if self.loop_depth == 0 || !POLL_WAIT_METHODS.contains(&fn_name) {
             return;
         }
-        for arg in args {
-            if let Some(kind) = short_poll_duration_kind(arg) {
-                self.push_signal(
-                    "PERF-LOOP-001",
-                    line,
-                    format!("{fn_name}({kind})"),
-                    format!("fixed short-period polling `{fn_name}({kind})` inside loop"),
-                );
-                return;
-            }
+        if let Some(kind) = args
+            .iter()
+            .find_map(|a| short_poll_duration_kind(a, self.short_consts))
+        {
+            let msg = format!("fixed short-period polling `{fn_name}({kind})` inside loop");
+            let detail = format!("{fn_name}({kind})");
+            self.emit("PERF-LOOP-001", line, detail, msg);
         }
     }
 
@@ -96,13 +112,14 @@ impl SignalVisitor<'_> {
                         if CANCEL_UNSAFE_METHODS.contains(&method.as_str())
                             && is_call_like_next(tokens.get(i + 2))
                         {
-                            self.push_signal(
+                            let msg = format!(
+                                "non-cancel-safe `.{method}(...)` polled directly inside `select!` branch"
+                            );
+                            self.emit(
                                 "ASYNC-SELECT-001",
                                 ident.span().start().line,
                                 method.clone(),
-                                format!(
-                                    "non-cancel-safe `.{method}(...)` polled directly inside `select!` branch"
-                                ),
+                                msg,
                             );
                         }
                     }
@@ -123,12 +140,7 @@ impl SignalVisitor<'_> {
                     if let Some((brace_group, step)) = block_opt {
                         let inner: Vec<TokenTree> = brace_group.stream().into_iter().collect();
                         if count_awaits_in_tokens(&inner) >= 2 {
-                            self.push_signal(
-                                "ASYNC-SELECT-001",
-                                ident.span().start().line,
-                                "multi_await_async_block".to_owned(),
-                                "inline `async` block with >=2 `.await` points inside `select!` branch".to_owned(),
-                            );
+                            self.emit("ASYNC-SELECT-001", ident.span().start().line, "multi_await_async_block".to_owned(), "inline `async` block with >=2 `.await` points inside `select!` branch".to_owned());
                         }
                         self.scan_select_lhs(&inner);
                         i += step;
@@ -168,31 +180,29 @@ impl<'ast> Visit<'ast> for SignalVisitor<'_> {
     }
 
     fn visit_impl_item(&mut self, node: &'ast ImplItem) {
-        if let ImplItem::Fn(f) = node {
-            if attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr) {
-                return;
-            }
-            let prev = self.loop_depth;
-            self.loop_depth = 0;
-            visit::visit_impl_item_fn(self, f);
-            self.loop_depth = prev;
+        if matches!(node, ImplItem::Fn(f) if attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr))
+        {
             return;
         }
+        let prev = self.loop_depth;
+        if matches!(node, ImplItem::Fn(_)) {
+            self.loop_depth = 0;
+        }
         visit::visit_impl_item(self, node);
+        self.loop_depth = prev;
     }
 
     fn visit_trait_item(&mut self, node: &'ast TraitItem) {
-        if let TraitItem::Fn(f) = node {
-            if attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr) {
-                return;
-            }
-            let prev = self.loop_depth;
-            self.loop_depth = 0;
-            visit::visit_trait_item_fn(self, f);
-            self.loop_depth = prev;
+        if matches!(node, TraitItem::Fn(f) if attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr))
+        {
             return;
         }
+        let prev = self.loop_depth;
+        if matches!(node, TraitItem::Fn(_)) {
+            self.loop_depth = 0;
+        }
         visit::visit_trait_item(self, node);
+        self.loop_depth = prev;
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
@@ -240,7 +250,7 @@ impl<'ast> Visit<'ast> for SignalVisitor<'_> {
         if self.loop_depth > 0
             && let Some((detail, msg)) = front_shift
         {
-            self.push_signal("PERF-LOOP-001", line, detail.to_owned(), msg.to_owned());
+            self.emit("PERF-LOOP-001", line, detail.to_owned(), msg.to_owned());
         }
         let args: Vec<&Expr> = node.args.iter().collect();
         self.inspect_poll_call(&method, &args, line);
@@ -361,11 +371,8 @@ fn try_consume_block_rhs(tail: &[TokenTree]) -> Option<usize> {
 }
 
 fn is_call_like_next(next: Option<&TokenTree>) -> bool {
-    match next {
-        Some(TokenTree::Group(g)) => g.delimiter() == Delimiter::Parenthesis,
-        Some(TokenTree::Punct(p)) => p.as_char() == ':',
-        _ => false,
-    }
+    matches!(next, Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+        || matches!(next, Some(TokenTree::Punct(p)) if p.as_char() == ':')
 }
 
 fn count_awaits_in_tokens(tokens: &[TokenTree]) -> usize {
@@ -389,19 +396,23 @@ fn count_awaits_in_tokens(tokens: &[TokenTree]) -> usize {
 }
 
 fn is_zero_int_literal(expr: &Expr) -> bool {
-    let inner = unwrap_parens_and_groups(expr);
-    if let Expr::Lit(lit) = inner
-        && let Lit::Int(int_lit) = &lit.lit
-    {
-        return int_lit.base10_parse::<u64>().ok() == Some(0);
-    }
-    false
+    matches!(unwrap_parens_and_groups(expr), Expr::Lit(lit) if matches!(&lit.lit, Lit::Int(i) if i.base10_parse::<u64>().ok() == Some(0)))
 }
 
-fn short_poll_duration_kind(expr: &Expr) -> Option<&'static str> {
-    let Expr::Call(call) = unwrap_parens_and_groups(expr) else {
-        return None;
-    };
+fn short_poll_duration_kind(
+    expr: &Expr,
+    short_consts: &BTreeMap<String, String>,
+) -> Option<String> {
+    let inner = unwrap_parens_and_groups(expr);
+    if let Expr::Path(ep) = inner
+        && let Some(kind) = ep
+            .path
+            .get_ident()
+            .and_then(|id| short_consts.get(&id.to_string()))
+    {
+        return Some(kind.clone());
+    }
+    let Expr::Call(call) = inner else { return None };
     let Expr::Path(ep) = &*call.func else {
         return None;
     };
@@ -413,8 +424,8 @@ fn short_poll_duration_kind(expr: &Expr) -> Option<&'static str> {
         return None;
     };
     match (last.as_str(), int_lit.base10_parse::<u64>().ok()?) {
-        ("from_millis", 1..=MAX_MILLIS_POLL) => Some("from_millis"),
-        ("from_micros", 1..=MAX_MICROS_POLL) => Some("from_micros"),
+        ("from_millis", 1..=MAX_MILLIS_POLL) => Some("from_millis".to_owned()),
+        ("from_micros", 1..=MAX_MICROS_POLL) => Some("from_micros".to_owned()),
         _ => None,
     }
 }

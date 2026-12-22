@@ -14,19 +14,9 @@ use super::fn_mutation::{
 use super::module_facts::{collect_block_idents, item_is_test_boundary, walk_use_tree};
 use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
 use super::summary::{
-    DirectCallFact, FsWriteCallFact, LocalAstSummary, ProdFnFact, ReturnTypeKind, UnusedParamFact,
+    DIRECT_FS_WRITE_FNS, DirectCallFact, FnEffectsFact, FsWriteCallFact, LocalAstSummary,
+    ProdFnFact, ReturnTypeKind, SelfReceiverKind, UnusedParamFact,
 };
-
-const DIRECT_FS_WRITE_FNS: [&str; 8] = [
-    "write",
-    "rename",
-    "remove_file",
-    "remove_dir",
-    "remove_dir_all",
-    "copy",
-    "create_dir",
-    "create_dir_all",
-];
 
 #[derive(Default)]
 struct FsImportAliases {
@@ -146,28 +136,26 @@ fn analyze_prod_fn(
     let is_pub = matches!(vis, Visibility::Public(_));
     let mut params = Vec::new();
     let mut underscore_cands = Vec::new();
-
     for arg in &sig.inputs {
-        if let FnArg::Typed(pt) = arg {
-            if let Pat::Ident(pi) = &*pt.pat {
+        let FnArg::Typed(pt) = arg else { continue };
+        match &*pt.pat {
+            Pat::Ident(pi) => {
                 let name = pi.ident.to_string();
                 if !is_pub && !is_trait_impl && name.starts_with('_') && name.len() > 1 {
                     underscore_cands.push((name.clone(), pi.ident.span().start().line));
                 }
                 params.push(name);
-            } else {
-                params.push(String::new());
             }
+            _ => params.push(String::new()),
         }
     }
-
     let unused_underscore_params = if underscore_cands.is_empty() {
         Vec::new()
     } else {
         let used = collect_block_idents(block);
         underscore_cands
             .into_iter()
-            .filter(|(name, _)| !used.contains(name))
+            .filter(|(n, _)| !used.contains(n))
             .map(|(name, line)| UnusedParamFact { name, line })
             .collect()
     };
@@ -179,15 +167,26 @@ fn analyze_prod_fn(
         open_options_vars: BTreeSet::new(),
         direct_calls: Vec::new(),
         direct_fs_writes: Vec::new(),
+        calls_borrow_mut: false,
     };
     visitor.visit_block(block);
 
-    let return_kind = match &sig.output {
-        ReturnType::Type(_, ty) => classify_inner_type(ty, 0),
-        ReturnType::Default => ReturnTypeKind::Other,
+    let (return_kind, returns_result) = match &sig.output {
+        ReturnType::Type(_, ty) => (classify_inner_type(ty, 0), is_result_return_type(ty)),
+        ReturnType::Default => (ReturnTypeKind::Other, false),
+    };
+    let self_receiver = match sig.receiver() {
+        Some(r) if r.reference.is_some() && r.mutability.is_none() => SelfReceiverKind::Ref,
+        Some(_) => SelfReceiverKind::Other,
+        None => SelfReceiverKind::None,
     };
 
     let mut_profile = extract_fn_mut_profile(sig, block, has_cfg_attr);
+    let effects = FnEffectsFact {
+        returns_result,
+        calls_borrow_mut: visitor.calls_borrow_mut,
+        self_receiver,
+    };
     ProdFnFact {
         name: sig.ident.to_string(),
         owner_type,
@@ -200,6 +199,7 @@ fn analyze_prod_fn(
         return_kind,
         unused_underscore_params,
         mut_profile,
+        effects,
     }
 }
 
@@ -210,6 +210,7 @@ struct FnBodyVisitor<'a> {
     open_options_vars: BTreeSet<String>,
     direct_calls: Vec<DirectCallFact>,
     direct_fs_writes: Vec<FsWriteCallFact>,
+    calls_borrow_mut: bool,
 }
 
 fn with_cond<F: FnOnce(&mut FnBodyVisitor<'_>)>(vis: &mut FnBodyVisitor<'_>, f: F) {
@@ -226,12 +227,13 @@ fn record_call(vis: &mut FnBodyVisitor<'_>, node: &syn::ExprCall) {
             vis.direct_fs_writes.push(FsWriteCallFact { target, line });
         }
         if !segments.is_empty() {
+            let args = node.args.iter().map(normalize_call_arg).collect();
             vis.direct_calls.push(DirectCallFact {
                 segments,
                 is_self_method: false,
                 unconditional: vis.cond_depth == 0,
                 line,
-                args: node.args.iter().map(normalize_call_arg).collect(),
+                args,
             });
         }
     }
@@ -240,15 +242,19 @@ fn record_call(vis: &mut FnBodyVisitor<'_>, node: &syn::ExprCall) {
 fn record_method_call(vis: &mut FnBodyVisitor<'_>, node: &syn::ExprMethodCall) {
     let method = node.method.to_string();
     let line = node.method.span().start().line;
+    if matches!(method.as_str(), "borrow_mut" | "try_borrow_mut") {
+        vis.calls_borrow_mut = true;
+    }
     if vis.has_owner
         && matches!(unwrap_expr(&node.receiver), Expr::Path(p) if p.path.is_ident("self"))
     {
+        let args = node.args.iter().map(normalize_call_arg).collect();
         vis.direct_calls.push(DirectCallFact {
             segments: vec![method.clone()],
             is_self_method: true,
             unconditional: vis.cond_depth == 0,
             line,
-            args: node.args.iter().map(normalize_call_arg).collect(),
+            args,
         });
     }
     let is_open_opt = matches!(
@@ -302,7 +308,7 @@ impl<'ast> Visit<'ast> for FnBodyVisitor<'_> {
             }
             Expr::Match(m) => {
                 self.visit_expr(&m.expr);
-                with_cond(self, |s| m.arms.iter().for_each(|arm| s.visit_arm(arm)));
+                with_cond(self, |s| m.arms.iter().for_each(|a| s.visit_arm(a)));
             }
             Expr::ForLoop(fl) => {
                 self.visit_pat(&fl.pat);
@@ -365,37 +371,30 @@ fn detect_fs_path_call(segs: &[String], aliases: &FsImportAliases) -> Option<Str
 fn expr_has_open_options_new(expr: &Expr, aliases: &FsImportAliases) -> bool {
     match unwrap_expr(expr) {
         Expr::MethodCall(mc) => expr_has_open_options_new(&mc.receiver, aliases),
-        Expr::Call(call) => {
-            let Expr::Path(ep) = &*call.func else {
-                return false;
-            };
+        Expr::Call(call) => matches!(&*call.func, Expr::Path(ep) if {
             let segs = path_segments(&ep.path);
             let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
             strip_fs_prefix(&refs, aliases) == Some(&["OpenOptions", "new"])
                 || (refs.as_slice() == ["OpenOptions", "new"] && aliases.open_options_imported)
-        }
+        }),
         _ => false,
     }
 }
 
 fn receiver_ident(expr: &Expr) -> Option<String> {
-    let Expr::Path(ep) = unwrap_expr(expr) else {
-        return None;
-    };
-    (ep.path.segments.len() == 1)
-        .then(|| ep.path.segments.first().map(|s| s.ident.to_string()))
-        .flatten()
+    match unwrap_expr(expr) {
+        Expr::Path(ep) => ep.path.get_ident().map(ToString::to_string),
+        _ => None,
+    }
 }
 
 fn normalize_call_arg(expr: &Expr) -> String {
     match unwrap_expr(expr) {
         Expr::Path(ep) => path_segments(&ep.path).join("::"),
-        Expr::Field(ef) => receiver_ident(&ef.base)
-            .zip(match &ef.member {
-                syn::Member::Named(m) => Some(m),
-                syn::Member::Unnamed(_) => None,
-            })
-            .map_or_else(|| "<complex>".to_owned(), |(b, m)| format!("{b}.{m}")),
+        Expr::Field(ef) => match (receiver_ident(&ef.base), &ef.member) {
+            (Some(b), syn::Member::Named(m)) => format!("{b}.{m}"),
+            _ => "<complex>".to_owned(),
+        },
         Expr::Lit(lit) => match &lit.lit {
             Lit::Str(s) => format!("#str:{}", s.value()),
             Lit::Int(i) => format!("#int:{i}"),
@@ -430,15 +429,19 @@ fn classify_inner_type(ty: &Type, depth: usize) -> ReturnTypeKind {
     match last.ident.to_string().as_str() {
         "Vec" => ReturnTypeKind::Vec,
         "String" => ReturnTypeKind::String,
-        "Result" | "Option" | "Box" | "Arc" | "Rc" => {
-            if let PathArguments::AngleBracketed(ab) = &last.arguments
-                && let Some(GenericArgument::Type(inner)) = ab.args.first()
-            {
-                classify_inner_type(inner, depth + 1)
-            } else {
-                ReturnTypeKind::Other
+        "Result" | "Option" | "Box" | "Arc" | "Rc" => match &last.arguments {
+            PathArguments::AngleBracketed(ab) => {
+                ab.args.first().map_or(ReturnTypeKind::Other, |a| match a {
+                    GenericArgument::Type(inner) => classify_inner_type(inner, depth + 1),
+                    _ => ReturnTypeKind::Other,
+                })
             }
-        }
+            _ => ReturnTypeKind::Other,
+        },
         _ => ReturnTypeKind::Other,
     }
+}
+
+fn is_result_return_type(ty: &Type) -> bool {
+    matches!(unwrap_type_refs(ty), Type::Path(tp) if tp.path.segments.last().is_some_and(|s| matches!(s.ident.to_string().as_str(), "Result" | "IoResult")))
 }

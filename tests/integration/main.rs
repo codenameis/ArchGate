@@ -436,3 +436,364 @@ fn contract_and_map_render_compact_obligations_and_mermaid() {
     let mj: serde_json::Value = serde_json::from_slice(&m_json.stdout).unwrap();
     assert_eq!(mj["zones"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn v03_anti_evasion_tuple_smuggle_hollow_mod_and_router_exemption() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::boundary::{BoundaryMode, BoundaryOptions, run_boundary};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let prod = concat!(
+        "pub struct PaintFrame { pub scroll: ((f32, f32), (f32, f32), f32), pub flags: (bool, bool, bool), pub pair: (usize, usize) }\n",
+        "fn smuggle_fn(a: (i32, i32, i32, i32), b: (i32, i32), c: (i32, i32), d: i32) -> i32 { a.0 + b.0 + c.0 + d }\n",
+        "#[expect(clippy::struct_excessive_bools, reason = \"blocked\")] pub struct TooManyBools { pub a: bool, pub b: bool, pub c: bool }\n",
+        "#[expect(clippy::too_many_lines, reason = \"exhaustive router\")]\n",
+        "pub fn dispatch_enum(x: Option<Result<i32, i32>>) -> i32 { match x { Some(Ok(v)) if v > 0 => v, Some(Ok(v)) => -v, Some(Err(e)) => e, None => 0 } }\n",
+    );
+    let tmp = make_temp_crate(
+        "v03_evasion_a",
+        &[
+            ("src/lib.rs", "pub mod hollow;\npub mod logic;\n"),
+            ("src/hollow.rs", "//! Empty module.\n"),
+            ("src/logic.rs", prod),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let b_res = run_boundary(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Full,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(false),
+            ..BoundaryOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        b_res
+            .violations
+            .iter()
+            .any(|d| d.file == "src/hollow.rs" && d.message.contains("hollow"))
+    );
+    assert!(
+        b_res
+            .violations
+            .iter()
+            .any(|d| d.message.contains("struct_excessive_bools"))
+    );
+    assert!(
+        !b_res
+            .violations
+            .iter()
+            .any(|d| d.message.contains("too_many_lines"))
+    );
+    let h: Vec<String> = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 50,
+            agent_env: AgentEnv::new(false),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap()
+    .report
+    .hygiene
+    .iter()
+    .map(|x| format!("{}:{}", x.kind, x.symbol))
+    .collect();
+    assert!(
+        h.iter()
+            .any(|s| s.starts_with("HYG-TUPLE-SMUGGLE-001:PaintFrame.scroll"))
+    );
+    assert!(
+        h.iter()
+            .any(|s| s.starts_with("HYG-TUPLE-SMUGGLE-001:PaintFrame.flags"))
+    );
+    assert!(
+        h.iter()
+            .any(|s| s.starts_with("HYG-TUPLE-SMUGGLE-001:smuggle_fn"))
+    );
+    assert!(!h.iter().any(|s| s.contains("PaintFrame.pair")));
+}
+
+#[test]
+fn v03_anti_evasion_dead_silencers_and_discard_param_closure() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::graph::parse_local_ast_summary;
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let prod = concat!(
+        "struct BoundaryPermit;\n",
+        "fn bad_private(pack: i32, mode: i32, keep: i32, ptr: &BoundaryPermit) -> i32 { let _ = pack; drop(mode); let _ = ptr; keep + 1 }\n",
+        "fn _sync_edges_guard(x: i32) -> i32 { let _ = std::mem::size_of::<i32>(); x }\n",
+        "#[cfg(not(feature = \"tray\"))] fn platform_stub(proxy: i32) -> i32 { #[cfg(not(feature = \"tray\"))] let _ = proxy; 0 }\n",
+        "pub fn call_all(v: &mut Vec<i32>) -> i32 { let _ = v.pop(); bad_private(1, 2, 3, &BoundaryPermit) + _sync_edges_guard(1) }\n",
+    );
+    let tmp = make_temp_crate("v03_evasion_b", &[("src/lib.rs", prod)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let h: Vec<String> = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 50,
+            agent_env: AgentEnv::new(false),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap()
+    .report
+    .hygiene
+    .iter()
+    .map(|x| format!("{}:{}", x.kind, x.symbol))
+    .collect();
+    assert!(
+        h.iter()
+            .any(|s| s.contains("HYG-DEAD-SILENCER-001:underscore_prod_fn:_sync_edges_guard"))
+    );
+    assert!(
+        h.iter()
+            .any(|s| s.contains("HYG-DEAD-SILENCER-001:dead_size_query:size_of"))
+    );
+    assert!(
+        h.iter()
+            .any(|s| s.contains("HYG-UNUSED-PRIV-PARAM-001:bad_private::pack"))
+    );
+    assert!(
+        h.iter()
+            .any(|s| s.contains("HYG-UNUSED-PRIV-PARAM-001:bad_private::mode"))
+    );
+    assert!(!h.iter().any(|s| s.contains("bad_private::ptr")));
+    assert!(!h.iter().any(|s| s.contains("platform_stub::proxy")));
+    assert!(!h.iter().any(|s| s.contains("pop")));
+
+    let clean_sum = parse_local_ast_summary(
+        "pub fn ok(v: &mut Vec<i32>) -> Option<i32> { let _ = v.pop(); None }\n",
+    )
+    .unwrap();
+    assert_eq!(clean_sum.dead_silencers, Vec::new());
+    assert_eq!(clean_sum.tuple_smuggles, Vec::new());
+}
+
+#[test]
+fn v03_test_evasion_soft_skip_and_unasserted_tail() {
+    use archgate::graph::parse_local_ast_summary;
+
+    let bad_src = r"
+#[test]
+fn soft_skip_gpu() { let Some(gpu) = try_init() else { return; }; assert!(gpu); }
+#[test]
+fn trailing_mutation_in_runner() { session.enter(|| { let mut c = make_sig(); assert_eq!(c.get(), 1); c.set(42); mount.dispose(); }); }
+#[test]
+fn clean_test_with_drop_teardown() { let g = acquire(); assert_eq!(g.val(), 7); drop(g); }
+";
+    let sum = parse_local_ast_summary(bad_src).unwrap();
+    let rules: Vec<(&str, &str)> = sum
+        .rule_violations
+        .iter()
+        .map(|v| (v.rule_id.as_str(), v.message.as_str()))
+        .collect();
+    assert!(
+        rules
+            .iter()
+            .any(|(id, msg)| *id == "FAKE-TEST-007" && msg.contains("soft_skip_gpu"))
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|(id, msg)| *id == "FAKE-TEST-008" && msg.contains("trailing_mutation_in_runner"))
+    );
+    assert!(
+        !rules
+            .iter()
+            .any(|(_, msg)| msg.contains("clean_test_with_drop_teardown"))
+    );
+}
+
+#[test]
+fn v03_rm_gui_lifecycle_signals_and_sans_io_zone() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::boundary::{BoundaryMode, BoundaryOptions, run_boundary};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::{AgentEnv, WorkspacePaths};
+
+    let boundaries = "[[zones]]\nname = \"core\"\nprofile = \"application\"\nmodules = [\"core\"]\nsans_io = true\n";
+    let src = concat!(
+        "use std::sync::{OnceLock, RwLock}; use std::time::Duration;\n",
+        "const POLL_DELAY: Duration = Duration::from_millis(12);\n",
+        "static CACHE: OnceLock<RwLock<Vec<i32>>> = OnceLock::new();\n",
+        "pub struct Widget { pub label: String }\n",
+        "impl Widget {\n",
+        "  pub fn slice_bad(&self, s: &str, n: usize) -> &str { let _x = &s[..n]; &self.label[..n] }\n",
+        "  pub fn slice_good(s: &str, n: usize) -> &str { if s.is_char_boundary(n) { &s[..n] } else { s } }\n",
+        "  pub fn reentry_bad(&self, scope: &Scope, cb: impl Fn()) { let g = self.inner.borrow_mut(); scope.dispose(); cb(); let _ = g; }\n",
+        "  pub fn reentry_good(&self, scope: &Scope) { let g = self.inner.lock(); drop(g); scope.dispose(); }\n",
+        "  pub fn cycle_bad(&self) { let tree = self.clone(); Effect::new(move || { tree.ping(); }); }\n",
+        "  pub fn cycle_good(&self) { let weak = Rc::downgrade(&self.inner); Effect::new(move || { let _ = weak.upgrade(); }); }\n",
+        "}\n",
+        "pub fn cancel_bad(a: &mut Option<i32>, b: &mut Option<i32>) -> bool { a.take().is_some() || b.take().is_some() }\n",
+        "pub fn cancel_good(a: &mut Option<i32>, b: &mut Option<i32>) -> bool { a.take().is_some() | b.take().is_some() }\n",
+        "pub fn read_disk() -> std::io::Result<String> { std::fs::read_to_string(\"cfg.toml\") }\n",
+        "pub fn spin_loop() { loop { std::thread::sleep(POLL_DELAY); } }\n",
+    );
+    let tmp = make_temp_crate(
+        "v03_rm_a",
+        &[
+            ("boundaries.toml", boundaries),
+            ("src/lib.rs", "pub mod core;\n"),
+            ("src/core.rs", src),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let b_res = run_boundary(
+        &paths,
+        &BoundaryOptions {
+            mode: BoundaryMode::Full,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(false),
+            ..BoundaryOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        b_res
+            .violations
+            .iter()
+            .any(|d| d.file == "src/core.rs" && d.message.contains("sans_io zone `core`"))
+    );
+    let sigs = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap()
+    .report
+    .signals
+    .unwrap_or_default();
+    let has = |r: &str, n: &str| sigs.iter().any(|s| s.rule_id == r && s.detail.contains(n));
+    assert!(has("SIG-UTF8-SLICE-001", "s[..]") && has("SIG-UTF8-SLICE-001", "self.label[..]"));
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-UTF8-SLICE-001" && s.line == 7)
+    );
+    assert!(has("SIG-BORROW-REENTRY-001", "dispose") && has("SIG-BORROW-REENTRY-001", "cb"));
+    assert!(has("SIG-RC-CYCLE-001", "tree") && !has("SIG-RC-CYCLE-001", "weak"));
+    assert!(has("SIG-SHORTCIRCUIT-EFFECT-001", "||") && has("PERF-LOOP-001", "sleep(from_millis)"));
+    assert!(has("SIG-GLOBAL-MUT-001", "CACHE"));
+}
+
+#[test]
+fn v03_cqs_wildcard_chain_partial_hash_and_err_swallow() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::WorkspacePaths;
+
+    let src = concat!(
+        "pub enum Op { A, B, C, D }\n",
+        "pub struct W;\n",
+        "impl W {\n",
+        "  pub fn has_active(&self) -> bool { let _g = self.inner.borrow_mut(); true }\n",
+        "  pub fn validate_call(&self, name: &str) -> bool { self.call(name) }\n",
+        "  pub fn call(&self, _name: &str) -> bool { true }\n",
+        "}\n",
+        "pub fn fallible_op() -> Result<(), String> { Ok(()) }\n",
+        "pub fn swallow_bad(v: &mut Vec<i32>) { let _ = fallible_op(); let _ = v.pop(); let x = Box::leak(Box::new(1)); let _ = x; }\n",
+        "pub fn dispatch_chain(op: Op) { match op { Op::A => {}, Op::B => {}, other => dispatch_tail(other) } }\n",
+        "fn dispatch_tail(op: Op) { match op { Op::C => {}, Op::D => {}, _ => {} } }\n",
+        "pub struct H { a: i32, b: i32 }\n",
+        "impl std::hash::Hash for H { fn hash<S: std::hash::Hasher>(&self, _s: &mut S) { match self { H { a, .. } => { let _ = a; } } } }\n",
+    );
+    let tmp = make_temp_crate("v03_rm_b", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let sigs = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap()
+    .report
+    .signals
+    .unwrap_or_default();
+    let has = |r: &str, n: &str| sigs.iter().any(|s| s.rule_id == r && s.detail.contains(n));
+    assert!(has("SIG-CQS-EFFECT-001", "has_active") && has("SIG-CQS-EFFECT-001", "validate_call"));
+    assert!(has("SIG-WILDCARD-CHAIN-001", "dispatch_chain"));
+    assert!(has("SIG-PARTIAL-DESTRUCTURE-001", "H { .. }"));
+    assert!(has("SIG-ERR-SWALLOW-001", "fallible_op") && !has("SIG-ERR-SWALLOW-001", "pop"));
+    assert!(has("SIG-GLOBAL-MUT-001", "Box::leak"));
+}
+
+#[test]
+fn v03_lint_gap_and_mutants_pkg_slicing() {
+    use crate::fixtures::{make_temp_crate, write_file};
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::WorkspacePaths;
+
+    let tmp = make_temp_crate(
+        "v03_lint_gap",
+        &[("src/lib.rs", "pub fn ok() -> i32 { 1 }\n")],
+    );
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname=\"v03_lint_gap\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[lints.clippy]\ntoo_many_lines=\"deny\"\n",
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 50,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        res.report
+            .hygiene
+            .iter()
+            .any(|h| h.kind == "HYG-LINTS-GAP-001" && h.symbol.contains("indexing_slicing"))
+    );
+
+    let scope = archgate::compressor::resolve_cargo_scope(&archgate::compressor::ScopeInput {
+        kind: archgate::compressor::ScopeKind::Fast,
+        scope_mode: archgate::compressor::WorkspaceScopeMode::DiffDirty,
+        dirty_files: &std::collections::BTreeSet::from(["src/lib.rs".to_owned()]),
+        dirty_packages: &archgate::vcs::DirtyPackages {
+            dirty_pkgs: std::collections::BTreeSet::from(["crate-a".to_owned()]),
+            transitive_workspace_rdeps: std::collections::BTreeSet::from(["crate-b".to_owned()]),
+        },
+        receipt_extra_globs: &[],
+    })
+    .unwrap();
+    assert_eq!(
+        scope,
+        archgate::compressor::CargoScope::Packages(vec!["crate-a".to_owned()])
+    );
+}

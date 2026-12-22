@@ -32,21 +32,18 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
 
     let mut module_edges = Vec::new();
     for (rel_path, analyzed) in &input.graph.files {
-        let in_scope = input
-            .scope_files
-            .is_none_or(|dirty| dirty.contains(rel_path));
-
+        let in_scope = input.scope_files.is_none_or(|d| d.contains(rel_path));
+        let finfo = file_map.get(rel_path);
+        let pkg = finfo.and_then(|f| pkgs.get(f.pkg_idx));
+        let src_zone = finfo
+            .zip(pkg)
+            .and_then(|(f, p)| resolve_zone(input.policy, &p.name, &f.top_component));
         if in_scope {
-            check_file_hygiene(rel_path, analyzed, input.policy, &mut diagnostics);
+            check_file_hygiene(rel_path, analyzed, src_zone, input.policy, &mut diagnostics);
         }
-
-        let Some(finfo) = file_map.get(rel_path) else {
+        let (Some(finfo), Some(pkg)) = (finfo, pkg) else {
             continue;
         };
-        let Some(pkg) = pkgs.get(finfo.pkg_idx) else {
-            continue;
-        };
-
         if finfo.is_src_file {
             collect_mod_edges(
                 finfo,
@@ -56,15 +53,6 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
                 &mut module_edges,
             );
         }
-
-        let src_zone = resolve_zone(input.policy, &pkg.name, &finfo.top_component);
-        if in_scope
-            && analyzed.role == FileRole::Prod
-            && src_zone.is_some_and(|z| z.profile == ZoneProfile::DomainModel)
-        {
-            check_domain_model_pub_fields(rel_path, analyzed, &mut diagnostics);
-        }
-
         if analyzed.role == FileRole::Prod && finfo.is_src_file {
             let mut ctx = UseCheckCtx {
                 rel_path,
@@ -100,31 +88,31 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
     diagnostics
 }
 
-fn check_domain_model_pub_fields(
+pub(super) fn is_hollow_submodule(rel_path: &str) -> bool {
+    !matches!(
+        std::path::Path::new(rel_path)
+            .file_name()
+            .and_then(|n| n.to_str()),
+        Some("lib.rs" | "main.rs" | "build.rs")
+    )
+}
+
+fn push_diag(
+    rule_id: &str,
     rel_path: &str,
-    analyzed: &AnalyzedFile,
+    line: usize,
+    subkind: &str,
+    message: String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    for pub_field in &analyzed.summary.pub_struct_pub_fields {
-        diagnostics.push(Diagnostic {
-            rule_id: "DDD-001".to_owned(),
-            severity: Severity::Error,
-            file: rel_path.to_owned(),
-            line: pub_field.line,
-            message: format!(
-                "domain_model pub struct `{}` exposes pub field `{}`",
-                pub_field.struct_name, pub_field.field_name
-            ),
-            baseline_key: Some(policy::boundary_key(
-                "DDD-001",
-                &format!(
-                    "pub_field:{}.{}",
-                    pub_field.struct_name, pub_field.field_name
-                ),
-                rel_path,
-            )),
-        });
-    }
+    diagnostics.push(Diagnostic {
+        rule_id: rule_id.to_owned(),
+        severity: Severity::Error,
+        file: rel_path.to_owned(),
+        line,
+        message,
+        baseline_key: Some(policy::boundary_key(rule_id, subkind, rel_path)),
+    });
 }
 
 fn push_arch_diag(
@@ -134,19 +122,13 @@ fn push_arch_diag(
     message: String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    diagnostics.push(Diagnostic {
-        rule_id: "ARCH-001".to_owned(),
-        severity: Severity::Error,
-        file: rel_path.to_owned(),
-        line,
-        message,
-        baseline_key: Some(policy::boundary_key("ARCH-001", subkind, rel_path)),
-    });
+    push_diag("ARCH-001", rel_path, line, subkind, message, diagnostics);
 }
 
 fn check_file_hygiene(
     rel_path: &str,
     analyzed: &AnalyzedFile,
+    src_zone: Option<&ZoneConfig>,
     policy: &BoundariesPolicy,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -168,20 +150,66 @@ fn check_file_hygiene(
             diagnostics,
         );
     }
-    if analyzed.role == FileRole::Prod && analyzed.summary.has_path_mod {
-        let line = analyzed
-            .summary
-            .path_mod_lines
-            .first()
-            .copied()
-            .unwrap_or(1);
-        push_arch_diag(
-            rel_path,
-            line,
-            "path_mod",
-            "#[path = \"...\"] mod override in production code is forbidden".to_owned(),
-            diagnostics,
-        );
+    if analyzed.role == FileRole::Prod {
+        if is_hollow_submodule(rel_path)
+            && analyzed.summary.content_kind == crate::graph::FileContentKind::EmptyOrTestOnly
+        {
+            push_arch_diag(
+                rel_path,
+                1,
+                "hollow_module",
+                format!(
+                    "empty/hollow module `{rel_path}` contains zero production items; delete the file and remove its parent `mod` declaration"
+                ),
+                diagnostics,
+            );
+        }
+        if analyzed.summary.has_path_mod {
+            let line = analyzed
+                .summary
+                .path_mod_lines
+                .first()
+                .copied()
+                .unwrap_or(1);
+            push_arch_diag(
+                rel_path,
+                line,
+                "path_mod",
+                "#[path = \"...\"] mod override in production code is forbidden".to_owned(),
+                diagnostics,
+            );
+        }
+        if let Some(z) = src_zone {
+            if policy.is_zone_sans_io(&z.name) {
+                for hit in &analyzed.summary.sans_io_calls {
+                    push_arch_diag(
+                        rel_path,
+                        hit.line,
+                        &format!("sans_io:{}", hit.target),
+                        format!(
+                            "sans_io zone `{}` forbids OS I/O or ambient global `{}`",
+                            z.name, hit.target
+                        ),
+                        diagnostics,
+                    );
+                }
+            }
+            if z.profile == ZoneProfile::DomainModel {
+                for f in &analyzed.summary.pub_struct_pub_fields {
+                    push_diag(
+                        "DDD-001",
+                        rel_path,
+                        f.line,
+                        &format!("pub_field:{}.{}", f.struct_name, f.field_name),
+                        format!(
+                            "domain_model pub struct `{}` exposes pub field `{}`",
+                            f.struct_name, f.field_name
+                        ),
+                        diagnostics,
+                    );
+                }
+            }
+        }
     }
     check_use_globs_and_ironclad(rel_path, analyzed, policy, diagnostics);
 }
@@ -300,44 +328,33 @@ fn inspect_file_use_edges(ctx: &mut UseCheckCtx<'_>) {
 }
 
 fn check_external_use_edge(ctx: &mut UseCheckCtx<'_>, root: &str, line: usize) {
-    let Some(sz) = ctx.src_zone else {
-        return;
-    };
+    let Some(sz) = ctx.src_zone else { return };
     let root_dashed = root.replace('_', "-");
     if sz
         .forbid_crates
         .iter()
         .any(|c| c == root || c == &root_dashed)
     {
-        ctx.diagnostics.push(Diagnostic {
-            rule_id: "ARCH-001".to_owned(),
-            severity: Severity::Error,
-            file: ctx.rel_path.to_owned(),
+        push_arch_diag(
+            ctx.rel_path,
             line,
-            message: format!("zone `{}` forbids crate `{root}`", sz.name),
-            baseline_key: Some(policy::boundary_key(
-                "ARCH-001",
-                &format!("forbid_crate:{root}"),
-                ctx.rel_path,
-            )),
-        });
+            &format!("forbid_crate:{root}"),
+            format!("zone `{}` forbids crate `{root}`", sz.name),
+            ctx.diagnostics,
+        );
         return;
     }
     if let Some(other_pkg) = ctx.all_pkgs.iter().find(|p| p.crate_ident == root)
         && other_pkg.name != ctx.pkg.name
         && let Some(dz) = resolve_zone(ctx.policy, &other_pkg.name, "lib")
     {
-        check_zone_transition(
-            &ZoneTransitionLoc {
-                file: ctx.rel_path,
-                line,
-                src_comp: &ctx.pkg.name,
-                dst_comp: &other_pkg.name,
-            },
-            sz,
-            dz,
-            ctx.diagnostics,
-        );
+        let loc = ZoneTransitionLoc {
+            file: ctx.rel_path,
+            line,
+            src_comp: &ctx.pkg.name,
+            dst_comp: &other_pkg.name,
+        };
+        check_zone_transition(&loc, sz, dz, ctx.diagnostics);
     }
 }
 
@@ -356,41 +373,30 @@ fn check_zone_transition(
 ) {
     if src_zone.name == dst_zone.name {
         if !src_zone.allow_intra_zone && loc.src_comp != loc.dst_comp {
-            diagnostics.push(Diagnostic {
-                rule_id: "ARCH-001".to_owned(),
-                severity: Severity::Error,
-                file: loc.file.to_owned(),
-                line: loc.line,
-                message: format!(
+            push_arch_diag(
+                loc.file,
+                loc.line,
+                &format!("intra_zone:{}->{}", loc.src_comp, loc.dst_comp),
+                format!(
                     "intra-zone dependency `{} -> {}` forbidden in `{}` (`allow_intra_zone = false`)",
                     loc.src_comp, loc.dst_comp, src_zone.name
                 ),
-                baseline_key: Some(policy::boundary_key(
-                    "ARCH-001",
-                    &format!("intra_zone:{}->{}", loc.src_comp, loc.dst_comp),
-                    loc.file,
-                )),
-            });
+                diagnostics,
+            );
         }
         return;
     }
-
     if !src_zone.allow_depends_on.contains(&dst_zone.name) {
-        diagnostics.push(Diagnostic {
-            rule_id: "ARCH-001".to_owned(),
-            severity: Severity::Error,
-            file: loc.file.to_owned(),
-            line: loc.line,
-            message: format!(
+        push_arch_diag(
+            loc.file,
+            loc.line,
+            &format!("zone_dep:{}->{}", loc.src_comp, loc.dst_comp),
+            format!(
                 "zone `{}` (`{}`) cannot depend on zone `{}` (`{}`)",
                 src_zone.name, loc.src_comp, dst_zone.name, loc.dst_comp
             ),
-            baseline_key: Some(policy::boundary_key(
-                "ARCH-001",
-                &format!("zone_dep:{}->{}", loc.src_comp, loc.dst_comp),
-                loc.file,
-            )),
-        });
+            diagnostics,
+        );
     }
 }
 
@@ -411,33 +417,24 @@ fn check_workspace_crate_deps(
                 continue;
             }
             if src_zone.forbid_crates.iter().any(|f| f == &dep.name) {
-                diagnostics.push(Diagnostic {
-                    rule_id: "ARCH-001".to_owned(),
-                    severity: Severity::Error,
-                    file: file.clone(),
-                    line: 1,
-                    message: format!("zone `{}` forbids dependency `{}`", src_zone.name, dep.name),
-                    baseline_key: Some(policy::boundary_key(
-                        "ARCH-001",
-                        &format!("forbid_crate:{}", dep.name),
-                        &file,
-                    )),
-                });
+                push_arch_diag(
+                    &file,
+                    1,
+                    &format!("forbid_crate:{}", dep.name),
+                    format!("zone `{}` forbids dependency `{}`", src_zone.name, dep.name),
+                    diagnostics,
+                );
             }
             if let Some(target_pkg) = dep_index.resolve(dep)
                 && let Some(dst_zone) = resolve_zone(policy, &target_pkg.name, &target_pkg.name)
             {
-                check_zone_transition(
-                    &ZoneTransitionLoc {
-                        file: &file,
-                        line: 1,
-                        src_comp: pkg_name,
-                        dst_comp: &target_pkg.name,
-                    },
-                    src_zone,
-                    dst_zone,
-                    diagnostics,
-                );
+                let loc = ZoneTransitionLoc {
+                    file: &file,
+                    line: 1,
+                    src_comp: pkg_name,
+                    dst_comp: &target_pkg.name,
+                };
+                check_zone_transition(&loc, src_zone, dst_zone, diagnostics);
             }
         }
     }

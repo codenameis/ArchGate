@@ -1,12 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use syn::{Attribute, Block, Expr, File, ImplItem, Item, Meta, ReturnType, Stmt, Type};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+use syn::{
+    AttrStyle, Attribute, Block, Expr, ExprCall, File, ImplItem, Item, Lit, Macro, Meta,
+    ReturnType, Stmt, Type,
+};
 
-use super::normalize::{attrs_have_cfg_test, for_each_effective_meta, is_test_fn_attr};
-use super::summary::RuleViolation;
+use super::normalize::{
+    attr_path_string, attrs_have_cfg_test, for_each_effective_meta, is_test_fn_attr,
+};
+use super::summary::{RuleViolation, StructuralExpectFact, TestAstLockFact};
 use super::test_assertions::{HelperEvalMode, inspect_block_assertions};
 
 const HELPER_PREFIXES: [&str; 4] = ["assert_", "check_", "verify_", "expect_"];
+const STRUCTURAL_EXPECT_LINTS: [&str; 6] = [
+    "clippy::too_many_arguments",
+    "clippy::type_complexity",
+    "clippy::large_enum_variant",
+    "clippy::wrong_self_convention",
+    "clippy::excessive_nesting",
+    "clippy::too_many_lines",
+];
 
 struct HelperCand<'a> {
     name: String,
@@ -217,6 +232,8 @@ fn inspect_test_fn(
             message: format!("test `{name}` has zero valid runtime assertions"),
             subkind: String::new(),
         });
+    } else if !has_valid_should_panic {
+        super::test_evasion::check_test_evasion(name, block, &local_helpers, violations);
     }
 }
 
@@ -231,30 +248,18 @@ fn validate_should_panic(attrs: &[Attribute], violations: &mut Vec<RuleViolation
         {
             return;
         }
-        let Meta::List(list) = meta else {
-            violations.push(RuleViolation {
-                rule_id: "FAKE-TEST-006".to_owned(),
-                line,
-                message: "should_panic attribute requires non-empty `expected` string".to_owned(),
-                subkind: String::new(),
-            });
-            return;
-        };
         let mut expected_non_empty = false;
-        let parsed_ok = list
+        let parsed_ok = matches!(meta, Meta::List(list) if list
             .parse_nested_meta(|nested| {
                 if nested.path.is_ident("expected")
-                    && let Ok(Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(s),
-                        ..
-                    })) = nested.value()?.parse::<Expr>()
+                    && let Ok(Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. })) = nested.value()?.parse::<Expr>()
                     && !s.value().trim().is_empty()
                 {
                     expected_non_empty = true;
                 }
                 Ok(())
             })
-            .is_ok();
+            .is_ok());
         if parsed_ok && expected_non_empty {
             has_valid = true;
         } else {
@@ -267,4 +272,179 @@ fn validate_should_panic(attrs: &[Attribute], violations: &mut Vec<RuleViolation
         }
     });
     has_valid
+}
+
+pub(super) fn collect_test_ast_locks(ast: &File) -> Vec<TestAstLockFact> {
+    let mut out = Vec::new();
+    walk_test_ast_locks(&ast.items, attrs_have_cfg_test(&ast.attrs), &mut out);
+    out
+}
+
+fn walk_test_ast_locks(items: &[Item], in_test: bool, out: &mut Vec<TestAstLockFact>) {
+    struct LockVisitor<'a> {
+        out: &'a mut Vec<TestAstLockFact>,
+    }
+    impl<'ast> Visit<'ast> for LockVisitor<'_> {
+        fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+            if let Expr::Path(ep) = &*node.func
+                && ep
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "read_to_string")
+                && let Some(target) = node.args.first().and_then(find_src_rs_lit)
+            {
+                self.out.push(TestAstLockFact {
+                    target,
+                    line: node.span().start().line,
+                });
+            }
+            visit::visit_expr_call(self, node);
+        }
+        fn visit_macro(&mut self, node: &'ast Macro) {
+            if node
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "include_str")
+                && let Ok(Lit::Str(s)) = syn::parse2::<Lit>(node.tokens.clone())
+                && is_repo_src_rs_path(&s.value())
+            {
+                self.out.push(TestAstLockFact {
+                    target: s.value(),
+                    line: node.span().start().line,
+                });
+            }
+            visit::visit_macro(self, node);
+        }
+    }
+    for item in items {
+        match item {
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    walk_test_ast_locks(inner, in_test || attrs_have_cfg_test(&m.attrs), out);
+                }
+            }
+            Item::Fn(f) if in_test || f.attrs.iter().any(is_test_fn_attr) => {
+                LockVisitor { out }.visit_block(&f.block);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn find_src_rs_lit(expr: &Expr) -> Option<String> {
+    let mut found = None;
+    super::walk::walk_expr(expr, |node| {
+        if found.is_none()
+            && let super::walk::AstNode::Expr(Expr::Lit(l)) = node
+            && let Lit::Str(s) = &l.lit
+            && is_repo_src_rs_path(&s.value())
+        {
+            found = Some(s.value());
+        }
+    });
+    found
+}
+
+fn is_repo_src_rs_path(s: &str) -> bool {
+    let norm = s.replace('\\', "/");
+    if norm.starts_with('.')
+        || norm.contains("/.")
+        || norm.contains("snapshots/")
+        || norm.contains("fixtures/")
+        || norm.contains("target/")
+    {
+        return false;
+    }
+    (norm.starts_with("src/") || norm.contains("/src/"))
+        && std::path::Path::new(&norm)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
+
+pub(super) fn is_exhaustive_match_router_fn(block: &Block) -> bool {
+    let Some(Stmt::Expr(Expr::Match(m), _)) = block.stmts.last() else {
+        return false;
+    };
+    m.arms.len() >= 4
+        && m.arms.iter().all(|arm| match &arm.pat {
+            syn::Pat::Wild(_) => false,
+            syn::Pat::Ident(pi) => {
+                pi.subpat.is_some()
+                    || arm.guard.is_some()
+                    || pi
+                        .ident
+                        .to_string()
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_uppercase)
+            }
+            _ => true,
+        })
+}
+
+type ExpectListParser = fn(&Meta) -> Option<(bool, Vec<String>)>;
+
+pub(super) fn collect_structural_expects(
+    file: &File,
+    parse_expect: ExpectListParser,
+) -> Vec<StructuralExpectFact> {
+    struct StructExpectVisitor {
+        parse_expect: ExpectListParser,
+        out: Vec<StructuralExpectFact>,
+    }
+    impl<'ast> Visit<'ast> for StructExpectVisitor {
+        fn visit_item(&mut self, item: &'ast Item) {
+            let attrs = super::walk::item_attrs(item).unwrap_or(&[]);
+            if attrs_have_cfg_test(attrs)
+                || matches!(item, Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr))
+            {
+                return;
+            }
+            let exempt = matches!(item, Item::Fn(f) if is_exhaustive_match_router_fn(&f.block));
+            record_struct_expects(attrs, exempt, self.parse_expect, &mut self.out);
+            visit::visit_item(self, item);
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            if attrs_have_cfg_test(&item.attrs) || item.attrs.iter().any(is_test_fn_attr) {
+                return;
+            }
+            record_struct_expects(
+                &item.attrs,
+                is_exhaustive_match_router_fn(&item.block),
+                self.parse_expect,
+                &mut self.out,
+            );
+            visit::visit_impl_item_fn(self, item);
+        }
+    }
+    fn record_struct_expects(
+        attrs: &[Attribute],
+        exempt: bool,
+        parse_expect: ExpectListParser,
+        out: &mut Vec<StructuralExpectFact>,
+    ) {
+        for_each_effective_meta(attrs, |style, line, meta| {
+            let p = attr_path_string(meta.path());
+            if matches!(style, AttrStyle::Outer)
+                && (p == "expect" || p.ends_with("::expect"))
+                && let Some((_, lints)) = parse_expect(meta)
+            {
+                for lint in lints {
+                    if !(exempt && lint == "clippy::too_many_lines")
+                        && STRUCTURAL_EXPECT_LINTS.contains(&lint.as_str())
+                    {
+                        out.push(StructuralExpectFact { lint, line });
+                    }
+                }
+            }
+        });
+    }
+    let mut visitor = StructExpectVisitor {
+        parse_expect,
+        out: Vec::new(),
+    };
+    visitor.visit_file(file);
+    visitor.out
 }

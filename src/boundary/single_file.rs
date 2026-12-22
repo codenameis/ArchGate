@@ -42,100 +42,119 @@ pub fn check_single_file_edit(
         return Ok(None);
     };
     let rel = policy::normalize_rel_path(rel_path);
-    let today = policy::today_ymd_utc();
-    let active_waivers: Vec<_> = policy
+    let active: Vec<_> = policy
         .waivers
         .iter()
-        .filter(|w| !policy::is_waiver_expired(w, today))
+        .filter(|w| !policy::is_waiver_expired(w, policy::today_ymd_utc()))
         .collect();
-    let is_waived = |rule_id: &str, subkind: Option<&str>| -> bool {
-        active_waivers
-            .iter()
-            .any(|w| policy::waiver_matches_target(w, rule_id, subkind, &rel))
-    };
-
     let Some(info) = resolve_file_pkg_info(&paths.root, &rel) else {
         return Ok(None);
     };
-    let src_zone = policy.resolve_zone(&info.pkg_name, &info.top_component);
-
-    if let Some(zone) = src_zone
-        && policy.is_zone_frozen(&zone.name)
-        && !is_waived("ARCH-FROZEN-001", None)
+    let zone = policy.resolve_zone(&info.pkg_name, &info.top_component);
+    let frozen_waived = active
+        .iter()
+        .any(|w| policy::waiver_matches_target(w, "ARCH-FROZEN-001", None, &rel));
+    if let Some(z) = zone
+        && policy.is_zone_frozen(&z.name)
+        && !frozen_waived
     {
-        return Ok(Some(build_frozen_block(&policy, zone, &rel)));
+        let why = policy::format_zone_why(&policy, z, None).unwrap_or_else(|| "frozen".to_owned());
+        let cause = format!("zone `{}` is frozen; cannot edit `{rel}`", z.name);
+        let fix = format!("avoid `{}` or add a [[waivers]] entry", z.name);
+        return Ok(Some(precheck(
+            "ARCH-FROZEN-001",
+            1,
+            cause,
+            format!("why: {why}"),
+            fix,
+        )));
     }
     if !info.is_src_rs {
         return Ok(None);
     }
-
     let Ok(summary) = graph::parse_local_ast_summary(after_content) else {
         return Ok(None);
     };
-
-    if let Some(hit) = check_ast_uses(&policy, paths, &info, src_zone, &summary, &active_waivers) {
-        return Ok(Some(hit));
-    }
-    if let Some(first_unsafe) = summary.unsafe_usages.first()
-        && !policy.crate_allows_unsafe(&info.pkg_name)
-        && !is_waived("ARCH-UNSAFE-001", None)
-    {
-        let why = src_zone
-            .and_then(|z| policy::format_zone_why(&policy, z, None))
-            .unwrap_or_else(|| {
-                "only allow_unsafe = true crate zones may contain unsafe".to_owned()
-            });
-        return Ok(Some(SingleFilePreCheck {
-            rule_id: "ARCH-UNSAFE-001",
-            line: first_unsafe.line.max(1),
-            cause: format!(
-                "production `unsafe` (`{}`) forbidden in crate `{}`",
-                first_unsafe.symbol, info.pkg_name
-            ),
-            detail: format!("why: {why}"),
-            fix: "move unsafe FFI/SIMD code to an allow_unsafe = true leaf crate or use safe Rust"
-                .to_owned(),
-        }));
-    }
-    if (summary.total_lines > TOTAL_LOC_HARD_CAP || summary.prod_lines > PROD_LOC_HARD_CAP)
-        && !is_waived("ARCH-LOC-001", None)
-    {
-        return Ok(Some(SingleFilePreCheck {
-            rule_id: "ARCH-LOC-001",
-            line: 1,
-            cause: format!(
-                "file exceeds Dual-LOC hard cap (prod={}, total={})",
-                summary.prod_lines, summary.total_lines
-            ),
-            detail: format!(
-                "limit: prod <= {PROD_LOC_HARD_CAP} (target <= 450), total <= {TOTAL_LOC_HARD_CAP}"
-            ),
-            fix: "split cohesive passes into Edition 2024 `pub(super)` child submodules".to_owned(),
-        }));
-    }
-    Ok(None)
+    Ok(check_file_guards(&policy, &info, zone, &summary, &active)
+        .or_else(|| check_ast_uses(&policy, paths, &info, zone, &summary, &active)))
 }
 
-fn build_frozen_block(
-    policy: &BoundariesPolicy,
-    zone: &ZoneConfig,
-    rel: &str,
+fn precheck(
+    rule_id: &'static str,
+    line: usize,
+    cause: String,
+    detail: impl Into<String>,
+    fix: impl Into<String>,
 ) -> SingleFilePreCheck {
-    let why = policy::format_zone_why(policy, zone, None)
-        .unwrap_or_else(|| "frozen zone forbids edits in boundaries.toml".to_owned());
     SingleFilePreCheck {
-        rule_id: "ARCH-FROZEN-001",
-        line: 1,
-        cause: format!(
-            "zone `{}` is frozen and forbids edits to `{rel}`",
-            zone.name
-        ),
-        detail: format!("why: {why}"),
-        fix: format!(
-            "avoid modifying frozen zone `{}` or declare a scoped [[waivers]] entry in boundaries.toml",
-            zone.name
-        ),
+        rule_id,
+        line,
+        cause,
+        detail: detail.into(),
+        fix: fix.into(),
     }
+}
+
+fn check_file_guards(
+    policy: &BoundariesPolicy,
+    info: &FilePkgInfo,
+    src_zone: Option<&ZoneConfig>,
+    summary: &LocalAstSummary,
+    active_waivers: &[&policy::WaiverConfig],
+) -> Option<SingleFilePreCheck> {
+    let rel = info.rel_path.as_str();
+    let waived = |r: &str, s: Option<&str>| {
+        active_waivers
+            .iter()
+            .any(|w| policy::waiver_matches_target(w, r, s, rel))
+    };
+    if super::arch::is_hollow_submodule(rel)
+        && summary.content_kind == graph::FileContentKind::EmptyOrTestOnly
+        && !waived("ARCH-001", Some("hollow_module"))
+    {
+        let cause = format!("empty/hollow module `{rel}` has zero prod items");
+        return Some(precheck("ARCH-001", 1, cause, "dead", "delete file/mod"));
+    }
+    if let Some(z) = src_zone
+        && policy.is_zone_sans_io(&z.name)
+        && let Some(hit) = summary.sans_io_calls.first()
+        && !waived("ARCH-001", Some(&format!("sans_io:{}", hit.target)))
+    {
+        let cause = format!("sans_io zone `{}` forbids `{}`", z.name, hit.target);
+        return Some(precheck(
+            "ARCH-001",
+            hit.line.max(1),
+            cause,
+            "pure",
+            "inject I/O",
+        ));
+    }
+    if let Some(u) = summary.unsafe_usages.first()
+        && !policy.crate_allows_unsafe(&info.pkg_name)
+        && !waived("ARCH-UNSAFE-001", None)
+    {
+        let why = src_zone
+            .and_then(|z| policy::format_zone_why(policy, z, None))
+            .unwrap_or_else(|| "allow_unsafe only".to_owned());
+        let cause = format!("unsafe `{}` forbidden in `{}`", u.symbol, info.pkg_name);
+        let detail = format!("why: {why}");
+        return Some(precheck(
+            "ARCH-UNSAFE-001",
+            u.line.max(1),
+            cause,
+            detail,
+            "leaf crate",
+        ));
+    }
+    let over = summary.total_lines > TOTAL_LOC_HARD_CAP || summary.prod_lines > PROD_LOC_HARD_CAP;
+    (over && !waived("ARCH-LOC-001", None)).then(|| {
+        let cause = format!(
+            "Dual-LOC exceeded ({}/{})",
+            summary.prod_lines, summary.total_lines
+        );
+        let detail = format!("max {PROD_LOC_HARD_CAP}/{TOTAL_LOC_HARD_CAP}");
+        precheck("ARCH-LOC-001", 1, cause, detail, "split submodules")
+    })
 }
 
 fn check_ast_uses(
@@ -198,13 +217,13 @@ fn check_single_use_edge(
         let why = policy::format_zone_why(policy, sz, Some(first))
             .unwrap_or_else(|| format!("crate `{first}` is listed in forbid_crates"));
         return Some((
-            SingleFilePreCheck {
-                rule_id: "ARCH-001",
+            precheck(
+                "ARCH-001",
                 line,
-                cause: format!("zone `{}` forbids crate `{first}`", sz.name),
-                detail: format!("why: {why}"),
-                fix: format!("remove `use {first}::...` from zone `{}`", sz.name),
-            },
+                format!("zone `{}` forbids crate `{first}`", sz.name),
+                format!("why: {why}"),
+                format!("remove `use {first}::...` from zone `{}`", sz.name),
+            ),
             format!("forbid_crate:{first}"),
         ));
     }
@@ -232,24 +251,21 @@ fn check_zone_pair(
                 "allow_intra_zone = false forbids sibling dependencies".to_owned()
             });
             return Some((
-                SingleFilePreCheck {
-                    rule_id: "ARCH-001",
+                precheck(
+                    "ARCH-001",
                     line,
-                    cause: format!(
+                    format!(
                         "intra-zone dependency `{src_comp} -> {dst_comp}` forbidden in `{}`",
                         sz.name
                     ),
-                    detail: format!("why: {why}"),
-                    fix: format!(
-                        "coordinate `{src_comp}` and `{dst_comp}` from a higher zone instead"
-                    ),
-                },
+                    format!("why: {why}"),
+                    format!("coordinate `{src_comp}` and `{dst_comp}` from a higher zone instead"),
+                ),
                 format!("intra_zone:{src_comp}->{dst_comp}"),
             ));
         }
         return None;
     }
-
     if !sz.allow_depends_on.iter().any(|z| z == &dz.name) {
         let why = policy::format_zone_why(policy, sz, None).unwrap_or_else(|| {
             format!(
@@ -258,19 +274,19 @@ fn check_zone_pair(
             )
         });
         return Some((
-            SingleFilePreCheck {
-                rule_id: "ARCH-001",
+            precheck(
+                "ARCH-001",
                 line,
-                cause: format!(
+                format!(
                     "zone `{}` (`{src_comp}`) cannot depend on zone `{}` (`{dst_comp}`)",
                     sz.name, dz.name
                 ),
-                detail: format!("why: {why}"),
-                fix: format!(
+                format!("why: {why}"),
+                format!(
                     "remove dependency on `{dst_comp}` or invert via a trait in zone `{}`",
                     sz.name
                 ),
-            },
+            ),
             format!("zone_dep:{src_comp}->{dst_comp}"),
         ));
     }
@@ -287,46 +303,41 @@ fn resolve_internal_target_comp(
         return segments.get(1).filter(|s| s.as_str() != "self").cloned();
     }
     if first == "super" {
-        let base: Vec<&str> = info.mod_path.split("::").collect();
         let super_count = segments
             .iter()
             .take_while(|s| s.as_str() == "super")
             .count();
-        if base.len() > super_count {
-            return base.first().map(|s| (*s).to_owned());
-        }
-        return segments.get(super_count).cloned();
+        return if info.mod_path.split("::").count() > super_count {
+            info.mod_path.split("::").next().map(str::to_owned)
+        } else {
+            segments.get(super_count).cloned()
+        };
     }
-    if first == "self" || direct_mods.contains(first) {
-        return Some(info.top_component.clone());
-    }
-    None
+    (first == "self" || direct_mods.contains(first)).then(|| info.top_component.clone())
 }
 
 fn load_explicit_policy(paths: &WorkspacePaths) -> Result<Option<BoundariesPolicy>, BoundaryError> {
-    let target = if let Some(cfg) = &paths.explicit_config {
-        cfg
-    } else if paths.boundaries_toml.is_file() {
-        &paths.boundaries_toml
-    } else {
+    let target = paths.explicit_config.as_ref().or_else(|| {
+        paths
+            .boundaries_toml
+            .is_file()
+            .then_some(&paths.boundaries_toml)
+    });
+    let Some(target) = target else {
         return Ok(None);
     };
-    let raw = match std::fs::read_to_string(target) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(BoundaryError::Io(err)),
-    };
-    Ok(Some(policy::parse_boundaries_toml(&raw)?))
+    match std::fs::read_to_string(target) {
+        Ok(text) => Ok(Some(policy::parse_boundaries_toml(&text)?)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(BoundaryError::Io(err)),
+    }
 }
 
 fn resolve_file_pkg_info(root: &Path, rel: &str) -> Option<FilePkgInfo> {
     let abs = root.join(rel);
     let mut dir = abs.parent()?;
     let (pkg_name, manifest_dir) = loop {
-        let candidate = dir.join("Cargo.toml");
-        if candidate.is_file()
-            && let Some(name) = read_package_name(&candidate)
-        {
+        if let Some(name) = read_package_name(&dir.join("Cargo.toml")) {
             break (name, dir);
         }
         if dir == root {
@@ -334,7 +345,6 @@ fn resolve_file_pkg_info(root: &Path, rel: &str) -> Option<FilePkgInfo> {
         }
         dir = dir.parent()?;
     };
-
     let rel_in_pkg = abs.strip_prefix(manifest_dir).ok().map_or_else(
         || rel.to_owned(),
         |p| policy::normalize_rel_path(&p.to_string_lossy()),
@@ -342,20 +352,19 @@ fn resolve_file_pkg_info(root: &Path, rel: &str) -> Option<FilePkgInfo> {
     let (mod_path, top_component, is_src_rs) =
         if let Some(src_rel) = rel_in_pkg.strip_prefix("src/") {
             let trimmed = src_rel.strip_suffix(".rs").unwrap_or(src_rel);
-            let mod_path = trimmed
+            let mp = trimmed
                 .strip_suffix("/mod")
                 .unwrap_or(trimmed)
                 .replace('/', "::");
-            let top = mod_path.split("::").next().unwrap_or(&mod_path).to_owned();
+            let top = mp.split("::").next().unwrap_or(&mp).to_owned();
             let prod = Path::new(rel)
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
                 && !is_dedicated_test_file(rel);
-            (mod_path, top, prod)
+            (mp, top, prod)
         } else {
             (String::new(), "tests".to_owned(), false)
         };
-
     let crate_ident = pkg_name.replace('-', "_");
     Some(FilePkgInfo {
         rel_path: rel.to_owned(),
@@ -375,11 +384,13 @@ fn read_package_name(manifest_path: &Path) -> Option<String> {
 
 fn collect_sibling_crates(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
-    let root_toml = root.join("Cargo.toml");
-    let Ok(raw) = std::fs::read_to_string(&root_toml) else {
-        return out;
+    let mut add = |name: String| {
+        out.insert(name.replace('-', "_"), name);
     };
-    let Ok(val) = toml::from_str::<Value>(&raw) else {
+    let Some(val) = std::fs::read_to_string(root.join("Cargo.toml"))
+        .ok()
+        .and_then(|r| toml::from_str::<Value>(&r).ok())
+    else {
         return out;
     };
     if let Some(name) = val
@@ -387,7 +398,7 @@ fn collect_sibling_crates(root: &Path) -> BTreeMap<String, String> {
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
     {
-        out.insert(name.replace('-', "_"), name.to_owned());
+        add(name.to_owned());
     }
     let Some(members) = val
         .get("workspace")
@@ -396,18 +407,18 @@ fn collect_sibling_crates(root: &Path) -> BTreeMap<String, String> {
     else {
         return out;
     };
-
     let mut matchers = Vec::new();
-    for m in members {
-        if let Some(pat) = m.as_str() {
-            let norm = policy::normalize_rel_path(pat);
-            if !norm.contains('*') {
-                if let Some(name) = read_package_name(&root.join(&norm).join("Cargo.toml")) {
-                    out.insert(name.replace('-', "_"), name);
-                }
-            } else if let Ok(g) = Glob::new(&norm) {
-                matchers.push(g.compile_matcher());
+    for norm in members
+        .iter()
+        .filter_map(Value::as_str)
+        .map(policy::normalize_rel_path)
+    {
+        if !norm.contains('*') {
+            if let Some(name) = read_package_name(&root.join(&norm).join("Cargo.toml")) {
+                add(name);
             }
+        } else if let Ok(g) = Glob::new(&norm) {
+            matchers.push(g.compile_matcher());
         }
     }
     if !matchers.is_empty() {
@@ -419,15 +430,16 @@ fn collect_sibling_crates(root: &Path) -> BTreeMap<String, String> {
             .flatten()
         {
             if entry.file_name() == "Cargo.toml"
-                && let Some(parent) = entry.path().parent()
-                && let Ok(rel_dir) = parent.strip_prefix(root)
+                && let Some(dir) = entry
+                    .path()
+                    .parent()
+                    .and_then(|p| p.strip_prefix(root).ok())
+                && matchers
+                    .iter()
+                    .any(|m| m.is_match(policy::normalize_rel_path(&dir.to_string_lossy())))
+                && let Some(name) = read_package_name(entry.path())
             {
-                let norm = policy::normalize_rel_path(&rel_dir.to_string_lossy());
-                if matchers.iter().any(|m| m.is_match(&norm))
-                    && let Some(name) = read_package_name(entry.path())
-                {
-                    out.insert(name.replace('-', "_"), name);
-                }
+                add(name);
             }
         }
     }

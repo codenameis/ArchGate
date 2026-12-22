@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
-    BoundariesPolicy, Diagnostic, PolicyError, PolicyMode, Severity, ZoneConfig, ZoneProfile,
-    default_receipt_extra_globs, default_true, normalize_rel_path,
+    BoundariesPolicy, Diagnostic, PolicyError, PolicyMode, Severity, ZoneConfig, ZoneIoMode,
+    ZoneProfile, default_receipt_extra_globs, default_true, normalize_rel_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +45,8 @@ pub struct ZoneGovernance {
     pub forbid_reasons: BTreeMap<String, String>,
     #[serde(default, rename = "frozen")]
     pub lock_mode: ZoneLockMode,
+    #[serde(default)]
+    pub sans_io: ZoneIoMode,
 }
 
 impl ZoneGovernance {
@@ -53,6 +55,7 @@ impl ZoneGovernance {
             && self.decisions.is_empty()
             && self.forbid_reasons.is_empty()
             && !self.lock_mode.is_frozen()
+            && !self.sans_io.is_sans_io()
     }
 }
 
@@ -100,6 +103,8 @@ struct RawZoneToml {
     forbid_reasons: BTreeMap<String, String>,
     #[serde(default, rename = "frozen")]
     lock_mode: ZoneLockMode,
+    #[serde(default)]
+    sans_io: ZoneIoMode,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +142,7 @@ pub(super) fn parse_raw_boundaries_toml(raw: &str) -> Result<BoundariesPolicy, P
             decisions: rz.decisions,
             forbid_reasons: rz.forbid_reasons,
             lock_mode: rz.lock_mode,
+            sans_io: rz.sans_io,
         };
         if !gov.is_empty() {
             zone_governance.insert(rz.name.clone(), gov);

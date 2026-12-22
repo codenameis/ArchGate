@@ -35,6 +35,12 @@ pub(super) enum ScanChecks {
     Audit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ScanClippyMode {
+    Off,
+    On,
+}
+
 #[derive(Debug, Args)]
 pub(super) struct ScanArgs {
     #[arg(value_name = "PATH")]
@@ -51,6 +57,14 @@ pub(super) struct ScanArgs {
     scip: CliScipMode,
     #[arg(long, value_enum, default_value_t = CliGitMode::Auto)]
     git: CliGitMode,
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = ScanClippyMode::Off,
+        default_missing_value = "on",
+        num_args = 0..=1
+    )]
+    clippy: ScanClippyMode,
 }
 
 impl ScanArgs {
@@ -70,6 +84,9 @@ struct ScanJsonReport {
     boundary: Vec<Diagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audit: Option<AuditReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    clippy: Option<String>,
+    clippy_errors: usize,
 }
 
 pub(super) fn run_scan(
@@ -98,8 +115,14 @@ pub(super) fn run_scan(
         None
     };
 
+    let (clippy, clippy_errors) = if args.clippy == ScanClippyMode::On {
+        run_scan_clippy(paths, args, &ctx, offline)?
+    } else {
+        (None, 0)
+    };
+
     let boundary_errors = boundary.len();
-    let hard_failed = boundary_errors > 0;
+    let hard_failed = boundary_errors > 0 || clippy_errors > 0;
     let has_audit_issues = audit.as_ref().is_some_and(|rep| rep.status == "issues");
     let report = ScanJsonReport {
         status: if hard_failed || has_audit_issues {
@@ -113,6 +136,8 @@ pub(super) fn run_scan(
         boundary_skipped,
         boundary,
         audit,
+        clippy,
+        clippy_errors,
     };
 
     let stdout = match args.format {
@@ -193,6 +218,75 @@ fn run_scan_audit(
     Ok(res.report)
 }
 
+fn run_scan_clippy(
+    paths: &WorkspacePaths,
+    args: &ScanArgs,
+    ctx: &vcs::WorkspaceContext,
+    offline: bool,
+) -> Result<(Option<String>, usize), String> {
+    let mut cmd_args = vec!["clippy".to_owned(), "--all-targets".to_owned()];
+    if args.diff {
+        let dirty_files = ctx
+            .vcs
+            .dirty_files(paths)
+            .map_err(|err| format!("error: {err}"))?;
+        let dirty_pkgs =
+            vcs::dirty_packages_and_rdeps_with_metadata(paths, &ctx.metadata, &dirty_files)
+                .map_err(|err| format!("error: {err}"))?;
+        if dirty_pkgs.dirty_pkgs.is_empty() {
+            cmd_args.push("--workspace".to_owned());
+        } else {
+            for pkg in &dirty_pkgs.dirty_pkgs {
+                cmd_args.push("-p".to_owned());
+                cmd_args.push(pkg.clone());
+            }
+        }
+    } else {
+        cmd_args.push("--workspace".to_owned());
+    }
+    cmd_args.push("--message-format=json".to_owned());
+    if offline {
+        cmd_args.push("--offline".to_owned());
+        cmd_args.push("--locked".to_owned());
+    }
+    cmd_args.extend(
+        [
+            "--",
+            "-D",
+            "clippy::string_slice",
+            "-D",
+            "clippy::indexing_slicing",
+            "-D",
+            "clippy::let_underscore_must_use",
+            "-D",
+            "clippy::let_underscore_drop",
+            "-D",
+            "unused_must_use",
+            "-W",
+            "clippy::wildcard_enum_match_arm",
+        ]
+        .map(str::to_owned),
+    );
+    let out = std::process::Command::new("cargo")
+        .args(&cmd_args)
+        .current_dir(&paths.root)
+        .output()
+        .map_err(|err| format!("error: failed to spawn cargo clippy: {err}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let compressed = crate::compressor::compress_cargo_json(&stdout, 40);
+    let err_count = if out.status.success() && !compressed.has_errors {
+        0
+    } else {
+        compressed.total_entries.max(1)
+    };
+    let text = if err_count == 0 {
+        None
+    } else {
+        Some(compressed.rendered)
+    };
+    Ok((text, err_count))
+}
+
 fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error> {
     let (coh_n, shot_n, hyg_n, hyg_total, sig_n, unsafe_n) =
         report.audit.as_ref().map_or((0, 0, 0, None, 0, 0), |a| {
@@ -241,6 +335,12 @@ fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error
         writeln!(out, "[skipped]")?;
         for item in &report.boundary_skipped {
             writeln!(out, "  - {item}")?;
+        }
+    }
+    if let Some(clippy_out) = &report.clippy {
+        writeln!(out, "[clippy]")?;
+        for line in clippy_out.lines() {
+            writeln!(out, "  {line}")?;
         }
     }
 

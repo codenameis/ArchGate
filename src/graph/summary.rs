@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +123,31 @@ pub struct FnMutProfile {
     pub mut_events: Vec<MutationEventFact>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileContentKind {
+    #[default]
+    EmptyOrTestOnly,
+    HasProdItems,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfReceiverKind {
+    #[default]
+    None,
+    Ref,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FnEffectsFact {
+    pub returns_result: bool,
+    pub calls_borrow_mut: bool,
+    #[serde(default)]
+    pub self_receiver: SelfReceiverKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProdFnFact {
     pub name: String,
@@ -137,6 +162,8 @@ pub struct ProdFnFact {
     pub unused_underscore_params: Vec<UnusedParamFact>,
     #[serde(default)]
     pub mut_profile: FnMutProfile,
+    #[serde(default)]
+    pub effects: FnEffectsFact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +227,38 @@ pub struct UnsafeSurfaceFact {
     pub has_safety_doc: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TupleSmuggleFact {
+    pub symbol: String,
+    pub line: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadSilencerFact {
+    pub kind: String,
+    pub symbol: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructuralExpectFact {
+    pub lint: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SansIoFact {
+    pub target: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestAstLockFact {
+    pub target: String,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
     pub prod_lines: usize,
@@ -239,6 +298,20 @@ pub struct LocalAstSummary {
     pub unsafe_surfaces: Vec<UnsafeSurfaceFact>,
     #[serde(default)]
     pub documented_expect_unsafe_lines: BTreeSet<usize>,
+    #[serde(default)]
+    pub content_kind: FileContentKind,
+    #[serde(default)]
+    pub tuple_smuggles: Vec<TupleSmuggleFact>,
+    #[serde(default)]
+    pub dead_silencers: Vec<DeadSilencerFact>,
+    #[serde(default)]
+    pub structural_expects: Vec<StructuralExpectFact>,
+    #[serde(default)]
+    pub sans_io_calls: Vec<SansIoFact>,
+    #[serde(default)]
+    pub short_duration_consts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub test_ast_locks: Vec<TestAstLockFact>,
 }
 
 impl LocalAstSummary {
@@ -254,5 +327,100 @@ impl LocalAstSummary {
             && self
                 .documented_expect_unsafe_lines
                 .contains(&violation.line)
+    }
+}
+
+pub(super) const DIRECT_FS_WRITE_FNS: [&str; 8] = [
+    "write",
+    "rename",
+    "remove_file",
+    "remove_dir",
+    "remove_dir_all",
+    "copy",
+    "create_dir",
+    "create_dir_all",
+];
+
+pub(super) const BANNED_EXPECT_LINTS: [&str; 40] = [
+    "warnings",
+    "clippy::all",
+    "clippy::perf",
+    "clippy::complexity",
+    "clippy::restriction",
+    "clippy::suspicious",
+    "clippy::correctness",
+    "clippy::nursery",
+    "clippy::cargo",
+    "clippy::too_many_lines",
+    "clippy::cognitive_complexity",
+    "unsafe_code",
+    "unsafe_op_in_unsafe_fn",
+    "unused_must_use",
+    "unfulfilled_lint_expectations",
+    "unreachable_pub",
+    "let_underscore_drop",
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::todo",
+    "clippy::unimplemented",
+    "clippy::dbg_macro",
+    "clippy::indexing_slicing",
+    "clippy::let_underscore_must_use",
+    "clippy::underscore_drop",
+    "clippy::map_err_ignore",
+    "clippy::allow_attributes",
+    "clippy::allow_attributes_without_reason",
+    "clippy::items_after_test_module",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::disallowed_methods",
+    "clippy::disallowed_types",
+    "clippy::unreachable",
+    "clippy::unwrap_in_result",
+    "clippy::panic_in_result_fn",
+    "clippy::get_unwrap",
+    "clippy::fn_params_excessive_bools",
+    "clippy::struct_excessive_bools",
+];
+
+pub(super) fn sans_io_target_for_segments(
+    refs: &[&str],
+    allow_module_prefix: bool,
+) -> Option<String> {
+    match refs {
+        ["std", m @ ("fs" | "net" | "process"), rest @ ..]
+            if allow_module_prefix || !rest.is_empty() =>
+        {
+            Some(if rest.is_empty() {
+                format!("std::{m}")
+            } else {
+                format!("std::{m}::{}", rest.join("::"))
+            })
+        }
+        [
+            "std",
+            "env",
+            f @ ("var" | "var_os" | "vars" | "current_dir" | "current_exe"),
+        ] => Some(format!("std::env::{f}")),
+        ["std", "env"] | ["std", "env", "self"] if allow_module_prefix => {
+            Some("std::env".to_owned())
+        }
+        ["std", "thread", f @ ("spawn" | "sleep")] => Some(format!("std::thread::{f}")),
+        ["std", "thread"] | ["std", "thread", "self"] if allow_module_prefix => {
+            Some("std::thread".to_owned())
+        }
+        ["std", "time", t @ ("Instant" | "SystemTime"), "now"] => {
+            Some(format!("std::time::{t}::now"))
+        }
+        ["std", "time", t @ ("Instant" | "SystemTime")] if allow_module_prefix => {
+            Some(format!("std::time::{t}"))
+        }
+        ["std", "time"] | ["std", "time", "self"] if allow_module_prefix => {
+            Some("std::time".to_owned())
+        }
+        ["tokio", m @ ("fs" | "net" | "process"), ..] => Some(format!("tokio::{m}")),
+        ["tokio", "spawn"] => Some("tokio::spawn".to_owned()),
+        _ => None,
     }
 }

@@ -172,14 +172,6 @@ pub(super) fn resolve_context_with_ctx(
     Ok((policy, scope))
 }
 
-pub(super) fn probe_tool_ok(root: &Path, program: &str, args: &[&str]) -> bool {
-    Command::new(program)
-        .args(args)
-        .current_dir(root)
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 pub(super) fn run_cmd(
     paths: &WorkspacePaths,
     program: &str,
@@ -230,54 +222,6 @@ pub(super) fn write_fail_log(paths: &WorkspacePaths, raw: &str) -> Result<(), Co
     workspace::write_bytes_atomic(&paths.last_fail_log, raw.as_bytes()).map_err(Into::into)
 }
 
-pub(super) fn clear_fail_log(paths: &WorkspacePaths) -> Result<(), CompressorError> {
-    if !paths.should_write_repo_logs() {
-        return Ok(());
-    }
-    match std::fs::remove_file(&paths.last_fail_log) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(CompressorError::Io {
-            path: paths.last_fail_log.clone(),
-            source,
-        }),
-    }
-}
-
-pub(super) fn ensure_trailing_newline(mut text: String) -> String {
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
-}
-
-fn escape_regex_literal(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
-    for ch in input.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-pub(super) fn missing_tool_result(tool: &str, strict: ToolStrictness) -> CompressorResult {
-    let is_strict = strict == ToolStrictness::Strict;
-    CompressorResult {
-        exit_code: u8::from(is_strict),
-        output: if is_strict {
-            format!("missing required tool: {tool}\n")
-        } else {
-            "OK\n".to_owned()
-        },
-        skipped_tools: vec![tool.to_owned()],
-    }
-}
-
 pub(super) fn run_optional_ast_grep_failed(
     paths: &WorkspacePaths,
     max_issues: usize,
@@ -301,9 +245,15 @@ pub(super) fn execute_mutants_cmd(
     out_dir: &Path,
     opts: &MutantsOptions,
     retry_filter: Option<&str>,
+    packages: &[String],
 ) -> Result<Vec<MutantOutcome>, CompressorError> {
-    execute_mutants_with(diff_path, out_dir, opts, retry_filter, |args| {
-        run_cmd_owned(paths, "cargo", args, None)
+    execute_mutants_with(diff_path, out_dir, opts, retry_filter, |base_args| {
+        if packages.is_empty() {
+            return run_cmd_owned(paths, "cargo", base_args, None);
+        }
+        let mut args = base_args.to_vec();
+        append_mutants_package_args(&mut args, packages);
+        run_cmd_owned(paths, "cargo", &args, None)
     })
 }
 
@@ -332,6 +282,24 @@ where
     let args = build_mutants_cmd_args(diff_path, out_dir, opts, retry_filter, shard.as_deref());
     let out = run_cargo(&args)?;
     read_mutants_outcomes(out_dir, &out)
+}
+
+fn append_mutants_package_args(args: &mut Vec<String>, packages: &[String]) {
+    for pkg in packages {
+        args.push("--package".to_owned());
+        args.push(pkg.clone());
+    }
+}
+
+fn escape_regex_literal(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn failure_detail(out: &Output) -> String {
@@ -405,14 +373,21 @@ pub(super) fn retry_timed_out_mutants(
     tmp_root: &Path,
     opts: &MutantsOptions,
     outcomes: &mut [MutantOutcome],
+    packages: &[String],
 ) -> Result<(), CompressorError> {
     for (idx, item) in outcomes.iter_mut().enumerate() {
         if item.status != MutantStatus::Timeout {
             continue;
         }
         let retry_dir = tmp_root.join(format!("retry_{idx}"));
-        let retried =
-            execute_mutants_cmd(paths, diff_path, &retry_dir, opts, Some(&item.function))?;
+        let retried = execute_mutants_cmd(
+            paths,
+            diff_path,
+            &retry_dir,
+            opts,
+            Some(&item.function),
+            packages,
+        )?;
         if let Some(updated) = retried.into_iter().find(|r| {
             r.file == item.file && r.function == item.function && r.replacement == item.replacement
         }) {

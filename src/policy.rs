@@ -5,7 +5,7 @@ mod governance;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 pub use baseline::{
@@ -169,6 +169,13 @@ impl BoundariesPolicy {
             .get(zone_name)
             .is_some_and(|g| g.lock_mode.is_frozen())
     }
+
+    #[must_use]
+    pub fn is_zone_sans_io(&self, zone_name: &str) -> bool {
+        self.zone_governance
+            .get(zone_name)
+            .is_some_and(|g| g.sans_io.is_sans_io())
+    }
 }
 
 fn crate_name_matches(declared: &str, pkg_name: &str) -> bool {
@@ -326,6 +333,36 @@ pub struct StopState {
     #[serde(default)]
     pub last_failed_rule: String,
     pub escalated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZoneIoMode {
+    #[default]
+    Unrestricted,
+    SansIo,
+}
+
+impl ZoneIoMode {
+    #[must_use]
+    pub const fn is_sans_io(self) -> bool {
+        matches!(self, Self::SansIo)
+    }
+}
+
+impl Serialize for ZoneIoMode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bool(self.is_sans_io())
+    }
+}
+
+impl<'de> Deserialize<'de> for ZoneIoMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(if bool::deserialize(deserializer)? {
+            Self::SansIo
+        } else {
+            Self::Unrestricted
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

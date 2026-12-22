@@ -66,10 +66,19 @@ pub(super) fn finalize_audit_report(
     };
     let has_blocking_issues = !(collected.cohesion.is_empty()
         && collected.shotgun.is_empty()
-        && collected
-            .hygiene
-            .iter()
-            .all(|h| hygiene_rules::is_non_blocking_hygiene_kind(&h.kind)));
+        && collected.hygiene.iter().all(|h| {
+            matches!(
+                h.kind.as_str(),
+                "file_bloat"
+                    | "HYG-TEST-ONLY-IMPORT-001"
+                    | "HYG-DEAD-UNDERSCORE-USE-001"
+                    | "HYG-UNUSED-PRIV-PARAM-001"
+                    | "HYG-HARNESS-ORPHAN-001"
+                    | "HYG-DUP-MOD-001"
+                    | "HYG-STRUCT-EXPECT-001"
+                    | "HYG-LINTS-GAP-001"
+            )
+        }));
     let has_any_findings =
         has_blocking_issues || !collected.hygiene.is_empty() || !collected.signals.is_empty();
     collected.shotgun.truncate(ctx.opts.top);
@@ -142,6 +151,7 @@ pub(super) fn collect_unwaived_audit_targets(
     let (cohesion_rep, restricted_mods, mut signals, _) =
         stream_prod_files(paths, graph, &mod_idx, None, None);
     graph_signals::append_graph_signals(graph, &mod_idx, None, &mut signals);
+    append_graph_cqs_and_test_locks(graph, None, &mut signals);
     unsafe_signals::append_unsafe_surface_signals(
         graph,
         &mod_idx,
@@ -169,6 +179,7 @@ pub(super) fn collect_unwaived_audit_targets(
         scope_files: None,
     };
     hygiene_rules::append_v61_hygiene(paths, &v61_ctx, &mut hygiene)?;
+    append_v03_hygiene(paths, graph, None, &mut hygiene);
     let mut out = Vec::new();
     out.extend(
         cohesion_rep
@@ -231,6 +242,200 @@ fn format_audit_output(report: &AuditReport, format: AuditFormat) -> Result<Stri
             report.unsafe_count.unwrap_or(0),
         )),
     }
+}
+
+pub(super) fn append_v03_hygiene(
+    paths: &WorkspacePaths,
+    graph: &WorkspaceGraph,
+    scope_files: Option<&std::collections::BTreeSet<String>>,
+    findings: &mut Vec<HygieneFinding>,
+) {
+    for (rel_path, analyzed) in &graph.files {
+        if analyzed.role != crate::policy::FileRole::Prod
+            || scope_files.is_some_and(|s| !s.contains(rel_path))
+        {
+            continue;
+        }
+        for ts in &analyzed.summary.tuple_smuggles {
+            let sym = format!("{}({})", ts.symbol, ts.reason);
+            let msg = format!(
+                "anonymous tuple smuggling in `{}` ({}); extract a named context struct instead",
+                ts.symbol, ts.reason
+            );
+            findings.push(hygiene_rules::simple_hyg(
+                "HYG-TUPLE-SMUGGLE-001",
+                rel_path,
+                ts.line,
+                sym,
+                None,
+                msg,
+            ));
+        }
+        for ds in &analyzed.summary.dead_silencers {
+            let sym = format!("{}:{}", ds.kind, ds.symbol);
+            let msg = format!(
+                "dead warning-silencer `{}` (`{}`); remove dead code or wire it genuinely",
+                ds.kind, ds.symbol
+            );
+            findings.push(hygiene_rules::simple_hyg(
+                "HYG-DEAD-SILENCER-001",
+                rel_path,
+                ds.line,
+                sym,
+                None,
+                msg,
+            ));
+        }
+        for se in &analyzed.summary.structural_expects {
+            let msg = format!(
+                "structural `#[expect({})]` debt; replace with cohesive types or single-point router",
+                se.lint
+            );
+            findings.push(hygiene_rules::simple_hyg(
+                "HYG-STRUCT-EXPECT-001",
+                rel_path,
+                se.line,
+                se.lint.clone(),
+                None,
+                msg,
+            ));
+        }
+    }
+    if scope_files.is_none_or(|s| s.contains("Cargo.toml")) {
+        append_workspace_lint_gaps(paths, findings);
+    }
+}
+
+fn append_workspace_lint_gaps(paths: &WorkspacePaths, findings: &mut Vec<HygieneFinding>) {
+    let Ok(raw) = std::fs::read_to_string(paths.root.join("Cargo.toml")) else {
+        return;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    let Some(lints_tbl) = val
+        .get("workspace")
+        .and_then(|w| w.get("lints"))
+        .or_else(|| val.get("lints"))
+    else {
+        return;
+    };
+    let rust_tbl = lints_tbl.get("rust").and_then(toml::Value::as_table);
+    let clippy_tbl = lints_tbl.get("clippy").and_then(toml::Value::as_table);
+    let has_lint = |tbl: Option<&toml::map::Map<String, toml::Value>>, name: &str| {
+        tbl.is_some_and(|m| m.contains_key(name))
+    };
+    let mut missing = Vec::new();
+    for lint in ["unused_must_use", "let_underscore_drop"] {
+        if !has_lint(rust_tbl, lint) {
+            missing.push(lint);
+        }
+    }
+    for lint in ["let_underscore_must_use", "allow_attributes"] {
+        if !has_lint(clippy_tbl, lint) {
+            missing.push(lint);
+        }
+    }
+    if !has_lint(clippy_tbl, "indexing_slicing") && !has_lint(clippy_tbl, "string_slice") {
+        missing.push("indexing_slicing|string_slice");
+    }
+    if !missing.is_empty() {
+        let joined = missing.join(",");
+        let msg = format!(
+            "Cargo.toml is missing core type-safety lints: {} (enable to prevent UTF-8/indexing/silent-drop bugs)",
+            missing.join(", ")
+        );
+        findings.push(hygiene_rules::simple_hyg(
+            "HYG-LINTS-GAP-001",
+            "Cargo.toml",
+            1,
+            joined,
+            None,
+            msg,
+        ));
+    }
+}
+
+pub(super) fn append_graph_cqs_and_test_locks(
+    graph: &WorkspaceGraph,
+    scope_files: Option<&std::collections::BTreeSet<String>>,
+    findings: &mut Vec<SignalFinding>,
+) {
+    for (rel_path, analyzed) in &graph.files {
+        if scope_files.is_some_and(|s| !s.contains(rel_path)) {
+            continue;
+        }
+        if analyzed.role == crate::policy::FileRole::Prod {
+            for f in &analyzed.summary.prod_fns {
+                if f.effects.self_receiver != crate::graph::SelfReceiverKind::Ref {
+                    continue;
+                }
+                let label = f
+                    .owner_type
+                    .as_ref()
+                    .map_or_else(|| f.name.clone(), |o| format!("{o}::{}", f.name));
+                if f.effects.calls_borrow_mut && is_query_method_name(&f.name) {
+                    let msg = format!(
+                        "`&self` query method `{label}` mutates state via `borrow_mut()`/`try_borrow_mut()`"
+                    );
+                    super::match_cqs_signals::push_sig(
+                        findings,
+                        "SIG-CQS-EFFECT-001",
+                        rel_path,
+                        f.line,
+                        label.clone(),
+                        msg,
+                    );
+                }
+                if f.name.starts_with("validate_")
+                    && f.direct_calls.iter().any(|c| {
+                        c.is_self_method
+                            && c.segments.first().is_some_and(|m| {
+                                matches!(m.as_str(), "call" | "execute") || m.starts_with("apply")
+                            })
+                    })
+                {
+                    let msg = format!(
+                        "`validate_*` method `{label}` invokes mutating command (`call`/`execute`/`apply*`)"
+                    );
+                    super::match_cqs_signals::push_sig(
+                        findings,
+                        "SIG-CQS-EFFECT-001",
+                        rel_path,
+                        f.line,
+                        label.clone(),
+                        msg,
+                    );
+                }
+            }
+        } else if analyzed.role == crate::policy::FileRole::Test {
+            for lock in &analyzed.summary.test_ast_locks {
+                let msg = format!(
+                    "test reads production source `{}` directly (brittle source-grep lock blocks valid refactors)",
+                    lock.target
+                );
+                super::match_cqs_signals::push_sig(
+                    findings,
+                    "SIG-TEST-AST-LOCK-001",
+                    rel_path,
+                    lock.line,
+                    lock.target.clone(),
+                    msg,
+                );
+            }
+        }
+    }
+}
+
+fn is_query_method_name(name: &str) -> bool {
+    name.starts_with("is_")
+        || name.starts_with("has_")
+        || name.starts_with("can_")
+        || name.starts_with("should_")
+        || name.starts_with("check_")
+        || name.starts_with("validate_")
+        || name.ends_with("_count")
+        || name.ends_with("_len")
 }
 
 const fn git_mode_label(status: git_history::GitHistoryStatus) -> &'static str {
