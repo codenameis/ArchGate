@@ -1,7 +1,12 @@
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use cargo_metadata::Metadata;
+
 use crate::cohesion::CohesionFinding;
 use crate::git_history::{self, GitHistoryOptions};
 use crate::graph::WorkspaceGraph;
-use crate::policy::{self, BoundariesPolicy, PolicyMode, WaiverConfig};
+use crate::policy::{self, BoundariesPolicy, FileRole, PolicyMode, WaiverConfig};
 use crate::vcs::{GitMode, VcsBackend, WorkspaceContext};
 use crate::workspace::WorkspacePaths;
 
@@ -9,6 +14,7 @@ use super::baseline;
 use super::graph_signals;
 use super::hygiene::{self, HygieneFinding};
 use super::hygiene_rules;
+use super::lint_gov;
 use super::mod_index;
 use super::shotgun::{self, ShotgunFinding};
 use super::signals::SignalFinding;
@@ -77,6 +83,7 @@ pub(super) fn finalize_audit_report(
                     | "HYG-DUP-MOD-001"
                     | "HYG-STRUCT-EXPECT-001"
                     | "HYG-LINTS-GAP-001"
+                    | "LINT-GOV-002"
             )
         }));
     let has_any_findings =
@@ -152,6 +159,13 @@ pub(super) fn collect_unwaived_audit_targets(
         stream_prod_files(paths, graph, &mod_idx, None, None);
     graph_signals::append_graph_signals(graph, &mod_idx, None, &mut signals);
     append_graph_cqs_and_test_locks(graph, None, &mut signals);
+    super::arch_audit_signals::append_workspace_audit_signals(
+        paths,
+        &ctx.metadata,
+        graph,
+        None,
+        &mut signals,
+    );
     unsafe_signals::append_unsafe_surface_signals(
         graph,
         &mod_idx,
@@ -179,7 +193,7 @@ pub(super) fn collect_unwaived_audit_targets(
         scope_files: None,
     };
     hygiene_rules::append_v61_hygiene(paths, &v61_ctx, &mut hygiene)?;
-    append_v03_hygiene(paths, graph, None, &mut hygiene);
+    append_v03_hygiene(paths, &ctx.metadata, graph, None, &mut hygiene);
     let mut out = Vec::new();
     out.extend(
         cohesion_rep
@@ -246,14 +260,13 @@ fn format_audit_output(report: &AuditReport, format: AuditFormat) -> Result<Stri
 
 pub(super) fn append_v03_hygiene(
     paths: &WorkspacePaths,
+    metadata: &Metadata,
     graph: &WorkspaceGraph,
-    scope_files: Option<&std::collections::BTreeSet<String>>,
+    scope_files: Option<&BTreeSet<String>>,
     findings: &mut Vec<HygieneFinding>,
 ) {
     for (rel_path, analyzed) in &graph.files {
-        if analyzed.role != crate::policy::FileRole::Prod
-            || scope_files.is_some_and(|s| !s.contains(rel_path))
-        {
+        if analyzed.role != FileRole::Prod || scope_files.is_some_and(|s| !s.contains(rel_path)) {
             continue;
         }
         for ts in &analyzed.summary.tuple_smuggles {
@@ -301,59 +314,37 @@ pub(super) fn append_v03_hygiene(
             ));
         }
     }
-    if scope_files.is_none_or(|s| s.contains("Cargo.toml")) {
-        append_workspace_lint_gaps(paths, findings);
-    }
+    lint_gov::append_lint_governance(paths, metadata, graph, scope_files, findings);
 }
 
-fn append_workspace_lint_gaps(paths: &WorkspacePaths, findings: &mut Vec<HygieneFinding>) {
-    let Ok(raw) = std::fs::read_to_string(paths.root.join("Cargo.toml")) else {
-        return;
-    };
-    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-        return;
-    };
-    let Some(lints_tbl) = val
-        .get("workspace")
-        .and_then(|w| w.get("lints"))
-        .or_else(|| val.get("lints"))
-    else {
-        return;
-    };
-    let rust_tbl = lints_tbl.get("rust").and_then(toml::Value::as_table);
-    let clippy_tbl = lints_tbl.get("clippy").and_then(toml::Value::as_table);
-    let has_lint = |tbl: Option<&toml::map::Map<String, toml::Value>>, name: &str| {
-        tbl.is_some_and(|m| m.contains_key(name))
-    };
-    let mut missing = Vec::new();
-    for lint in ["unused_must_use", "let_underscore_drop"] {
-        if !has_lint(rust_tbl, lint) {
-            missing.push(lint);
+pub(super) fn merge_skipped(mut base: Vec<String>, extra: BTreeSet<String>) -> Vec<String> {
+    for item in extra {
+        if !base.contains(&item) {
+            base.push(item);
         }
     }
-    for lint in ["let_underscore_must_use", "allow_attributes"] {
-        if !has_lint(clippy_tbl, lint) {
-            missing.push(lint);
-        }
-    }
-    if !has_lint(clippy_tbl, "indexing_slicing") && !has_lint(clippy_tbl, "string_slice") {
-        missing.push("indexing_slicing|string_slice");
-    }
-    if !missing.is_empty() {
-        let joined = missing.join(",");
-        let msg = format!(
-            "Cargo.toml is missing core type-safety lints: {} (enable to prevent UTF-8/indexing/silent-drop bugs)",
-            missing.join(", ")
-        );
-        findings.push(hygiene_rules::simple_hyg(
-            "HYG-LINTS-GAP-001",
-            "Cargo.toml",
-            1,
-            joined,
-            None,
-            msg,
-        ));
-    }
+    base
+}
+
+pub(super) fn filter_dirty_prod(
+    dirty: &BTreeSet<String>,
+    graph: &WorkspaceGraph,
+) -> BTreeSet<String> {
+    let keep = |r: &&String| {
+        graph
+            .files
+            .get(*r)
+            .is_some_and(|f| f.role == FileRole::Prod)
+    };
+    dirty.iter().filter(keep).cloned().collect()
+}
+
+pub(super) fn current_unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
 }
 
 pub(super) fn append_graph_cqs_and_test_locks(

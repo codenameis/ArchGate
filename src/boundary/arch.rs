@@ -28,6 +28,12 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
     let file_map = map_files_to_packages(&mut pkgs, input.graph);
 
     check_workspace_crate_deps(input.metadata, input.policy, &mut diagnostics);
+    super::feat_dag::check_feature_sliced_deps(
+        input.root,
+        input.metadata,
+        input.scope_files,
+        &mut diagnostics,
+    );
     diagnostics.extend(check_crate_cycles(input.metadata));
 
     let mut module_edges = Vec::new();
@@ -244,7 +250,8 @@ fn check_use_globs_and_ironclad(
     }
     let sum = &analyzed.summary;
     for v in &sum.rule_violations {
-        let allow = sum.is_standalone_allowed_unsafe_expect(policy.policy_mode, v);
+        let allow = sum.is_standalone_allowed_unsafe_expect(policy.policy_mode, v)
+            || (v.subkind == "cheat_unreachable" && analyzed.role != FileRole::Prod);
         if v.rule_id.starts_with("IRONCLAD-") && !allow {
             let sub = if v.subkind.is_empty() {
                 &v.rule_id

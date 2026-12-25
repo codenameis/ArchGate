@@ -1,11 +1,15 @@
 use thiserror::Error;
 use toml::Table;
 
-pub const RUNTIME_ARTIFACTS: [&str; 4] = [
+pub const RUNTIME_ARTIFACTS: [&str; 8] = [
     ".archgate/ast_cache.json",
     ".archgate/last_fail.log",
     ".archgate/stop_state.json",
     ".archgate/verified_receipt.json",
+    ".rattle-gate/last_fail.log",
+    ".rattle-gate/slm_audit.jsonl",
+    ".rattle-gate/frontier_packet.json",
+    ".rattle-gate/frontier_packet.md",
 ];
 
 pub const BANNED_FILENAMES: [&str; 9] = [
@@ -20,10 +24,11 @@ pub const BANNED_FILENAMES: [&str; 9] = [
     "manager.rs",
 ];
 
-const PROTECTED_EXACT_PATHS: [&str; 18] = [
+const PROTECTED_EXACT_PATHS: [&str; 19] = [
     "AGENTS.md",
     "sgconfig.yml",
     "boundaries.toml",
+    "rattle-gate.toml",
     "clippy.toml",
     ".clippy.toml",
     "deny.toml",
@@ -96,6 +101,7 @@ pub fn classify_protected_path(rel_path: &str) -> ProtectedPathKind {
     if lower.starts_with(".agents/")
         || lower.starts_with(".ast-grep/")
         || lower.starts_with(".archgate/")
+        || (lower.starts_with(".rattle-gate/") && !is_runtime_artifact(&norm))
         || lower.ends_with("/build.rs")
     {
         return ProtectedPathKind::Protected;

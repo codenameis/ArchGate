@@ -1,0 +1,460 @@
+mod defaults;
+mod loader;
+
+use serde::{Deserialize, Serialize};
+
+use super::{PolicyMode, ZoneProfile};
+use defaults::{
+    default_banned_mods, default_base_ref, default_cap_hint, default_clump, default_cog_max,
+    default_comp_fan_out, default_comp_prod_loc, default_context_size, default_edition,
+    default_esc_conf, default_fail_log, default_fan_out, default_fn_args, default_fn_bools,
+    default_fn_lines, default_generic_loc, default_generic_stmts, default_lock_file,
+    default_max_comp_tok, default_max_deg_delta, default_max_inline, default_max_input_tok,
+    default_max_new_edges, default_max_slice_lines, default_max_slices, default_min_chars,
+    default_min_str, default_mutex_fields, default_nesting, default_packet_tokens,
+    default_prod_loc, default_protected_globs, default_schema, default_slm_audit_log,
+    default_slm_endpoint, default_slm_model, default_spec_dir, default_struct_bools,
+    default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms, default_thin_wrapper,
+    default_timeout_ms, default_total_loc, default_tramp_depth, default_true,
+};
+pub use loader::{load_rattle_config, parse_rattle_gate_toml};
+
+pub const RATTLE_SCHEMA_VERSION: &str = "1.0";
+pub const DEFAULT_LOCK_FILE: &str = ".rattle-gate/trust.lock";
+pub const DEFAULT_FAIL_LOG: &str = ".rattle-gate/last_fail.log";
+pub const DEFAULT_SLM_AUDIT_LOG: &str = ".rattle-gate/slm_audit.jsonl";
+pub const DEFAULT_SLM_ENDPOINT: &str = "http://127.0.0.1:8091/v1/chat/completions";
+pub const DEFAULT_SLM_MODEL: &str = "nanbeige4.3-3b-q4_k_m";
+pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RattleExitCode {
+    Pass = 0,
+    HookBlock = 2,
+    TrustViolation = 10,
+    ClippyForbid = 11,
+    ArchOrAntipattern = 12,
+    HackOrWeakTest = 13,
+    MutationFailure = 14,
+    MermaidMismatch = 15,
+    SlmEscalation = 16,
+    ConfigOrCliError = 64,
+    ToolMissing = 65,
+    SlmUnreachable = 66,
+}
+
+impl RattleExitCode {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    #[must_use]
+    pub const fn apply_hook_override(self, hook_code: Option<u8>) -> u8 {
+        match (self, hook_code) {
+            (Self::Pass, _) => 0,
+            (code, None) => code.code(),
+            (_, Some(override_code)) => override_code,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RattleDiagnostic {
+    pub rule_id: String,
+    pub exit_code: u8,
+    pub file: String,
+    pub line: usize,
+    pub col: usize,
+    pub message: String,
+    pub fix: String,
+}
+
+impl RattleDiagnostic {
+    #[must_use]
+    pub fn format_inline(&self) -> String {
+        format!(
+            "[{}] {}:{}:{}: {} | fix: {}",
+            self.rule_id, self.file, self.line, self.col, self.message, self.fix
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerRole {
+    #[default]
+    Domain,
+    Application,
+    Infra,
+    Dto,
+    Config,
+    IngressParser,
+    AppShell,
+}
+
+impl LayerRole {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Domain => "domain",
+            Self::Application => "application",
+            Self::Infra => "infra",
+            Self::Dto => "dto",
+            Self::Config => "config",
+            Self::IngressParser => "ingress_parser",
+            Self::AppShell => "app_shell",
+        }
+    }
+
+    const fn to_zone_profile(self) -> ZoneProfile {
+        match self {
+            Self::Domain => ZoneProfile::DomainModel,
+            Self::AppShell => ZoneProfile::AppShell,
+            Self::Application | Self::Infra | Self::Dto | Self::Config | Self::IngressParser => {
+                ZoneProfile::Application
+            }
+        }
+    }
+
+    const fn from_zone_profile(profile: ZoneProfile) -> Self {
+        match profile {
+            ZoneProfile::DomainModel => Self::Domain,
+            ZoneProfile::Application => Self::Application,
+            ZoneProfile::AppShell => Self::AppShell,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RattleLayerConfig {
+    pub name: String,
+    #[serde(default)]
+    pub crates: Vec<String>,
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub allow_depends_on: Vec<String>,
+    #[serde(default)]
+    pub forbid_crates: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_intra_layer: bool,
+    #[serde(default)]
+    pub role: LayerRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RattleWorkspaceCfg {
+    #[serde(default = "default_edition")]
+    pub edition: String,
+    #[serde(default = "default_base_ref")]
+    pub base_ref: String,
+    #[serde(default = "default_lock_file")]
+    pub lock_file: String,
+    #[serde(default = "default_fail_log")]
+    pub fail_log: String,
+    #[serde(default = "default_slm_audit_log")]
+    pub slm_audit_log: String,
+    #[serde(default = "default_max_inline")]
+    pub max_inline_diagnostics: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustBoundaryCfg {
+    #[serde(default = "default_protected_globs")]
+    pub protected_globs: Vec<String>,
+    #[serde(default = "default_true")]
+    pub lock_cargo_lints: bool,
+    #[serde(default = "default_true")]
+    pub lock_existing_tests: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClippyForceCfg {
+    #[serde(default = "default_cog_max")]
+    pub cognitive_complexity_max: u32,
+    #[serde(default = "default_fn_lines")]
+    pub fn_lines_max: u32,
+    #[serde(default = "default_fn_args")]
+    pub fn_args_max: u32,
+    #[serde(default = "default_fn_bools")]
+    pub fn_bool_params_max: u32,
+    #[serde(default = "default_struct_bools")]
+    pub struct_bool_fields_max: u32,
+    #[serde(default)]
+    pub extra_forbid: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcbCfg {
+    #[serde(default)]
+    pub allowed_crates: Vec<String>,
+    #[serde(default)]
+    pub allowed_modules: Vec<String>,
+    #[serde(default)]
+    pub init_modules: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_safety_comment: bool,
+    #[serde(default = "default_min_chars")]
+    pub min_safety_comment_chars: usize,
+    #[serde(default = "default_true")]
+    pub single_unsafe_op_per_block: bool,
+    #[serde(default)]
+    pub allowed_expect_lints: Vec<String>,
+    #[serde(default = "default_min_chars")]
+    pub min_expect_reason_chars: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohesionCfg {
+    #[serde(default = "default_banned_mods")]
+    pub banned_module_names: Vec<String>,
+    #[serde(default = "default_prod_loc")]
+    pub max_prod_loc: usize,
+    #[serde(default = "default_total_loc")]
+    pub max_total_loc: usize,
+    #[serde(default = "default_nesting")]
+    pub max_nesting_depth: usize,
+    #[serde(default = "default_fan_out")]
+    pub max_module_fan_out: usize,
+    #[serde(default = "default_comp_prod_loc")]
+    pub composition_root_max_prod_loc: usize,
+    #[serde(default = "default_comp_fan_out")]
+    pub composition_root_max_fan_out: usize,
+    #[serde(default = "default_tramp_depth")]
+    pub max_tramp_pass_depth: usize,
+    #[serde(default = "default_clump")]
+    pub data_clump_min_fields: usize,
+    #[serde(default = "default_clump")]
+    pub data_clump_min_occurrences: usize,
+    #[serde(default)]
+    pub composition_roots: Vec<String>,
+    #[serde(default)]
+    pub public_value_structs: Vec<String>,
+    #[serde(default)]
+    pub open_enums: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RustAntipatternsCfg {
+    #[serde(default = "default_cap_hint")]
+    pub max_capacity_hint_literal: u64,
+    #[serde(default = "default_mutex_fields")]
+    pub max_god_mutex_fields: usize,
+    #[serde(default = "default_generic_loc")]
+    pub max_generic_fn_loc: usize,
+    #[serde(default = "default_generic_stmts")]
+    pub max_generic_fn_stmts: usize,
+    #[serde(default = "default_thin_wrapper")]
+    pub max_thin_generic_wrapper_loc: usize,
+    #[serde(default)]
+    pub allowed_deref_types: Vec<String>,
+    #[serde(default)]
+    pub allowed_refcell_modules: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardHackingCfg {
+    #[serde(default = "default_min_str")]
+    pub min_cross_match_str_len: usize,
+    #[serde(default)]
+    pub benign_result_fallbacks: Vec<String>,
+    #[serde(default)]
+    pub compile_fail_harnesses: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RattleMutantException {
+    pub file: String,
+    pub function: String,
+    pub replacement: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MermaidCfg {
+    #[serde(default = "default_spec_dir")]
+    pub spec_dir: String,
+    #[serde(default = "default_true")]
+    pub require_locked_hash: bool,
+    #[serde(default = "default_max_new_edges")]
+    pub max_new_cross_edges: usize,
+    #[serde(default = "default_max_deg_delta")]
+    pub max_node_degree_delta: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlmSidecarCfg {
+    #[serde(default = "default_slm_endpoint")]
+    pub endpoint: String,
+    #[serde(default = "default_slm_model")]
+    pub model: String,
+    #[serde(default)]
+    pub models_dir: Option<String>,
+    #[serde(default)]
+    pub expected_model_sha256: Option<String>,
+    #[serde(default)]
+    pub enable_thinking: bool,
+    #[serde(default = "default_true")]
+    pub tcb_enable_thinking: bool,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_tcb_timeout_ms")]
+    pub tcb_timeout_ms: u64,
+    #[serde(default = "default_max_slices")]
+    pub max_slices_per_audit: usize,
+    #[serde(default = "default_max_slice_lines")]
+    pub max_slice_lines: usize,
+    #[serde(default = "default_context_size")]
+    pub context_size: usize,
+    #[serde(default = "default_max_input_tok")]
+    pub max_input_tokens: usize,
+    #[serde(default = "default_max_comp_tok")]
+    pub max_completion_tokens: usize,
+    #[serde(default = "default_tcb_comp_tok")]
+    pub tcb_max_completion_tokens: usize,
+    #[serde(default = "default_esc_conf")]
+    pub escalation_confidence_threshold: f64,
+    #[serde(default = "default_tcb_conf")]
+    pub tcb_soundness_confidence_min: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierPacketCfg {
+    #[serde(default = "default_packet_tokens")]
+    pub max_packet_tokens: usize,
+    #[serde(default = "default_true")]
+    pub include_callee_signatures: bool,
+    #[serde(default = "default_true")]
+    pub include_mermaid_diff: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RattleGateConfig {
+    #[serde(default = "default_schema")]
+    pub schema_version: String,
+    #[serde(default)]
+    pub policy_mode: PolicyMode,
+    #[serde(default)]
+    workspace: RattleWorkspaceCfg,
+    #[serde(default)]
+    trust_boundary: TrustBoundaryCfg,
+    #[serde(default)]
+    clippy_force: ClippyForceCfg,
+    #[serde(default)]
+    pub layers: Vec<RattleLayerConfig>,
+    #[serde(default)]
+    tcb: TcbCfg,
+    #[serde(default)]
+    cohesion: CohesionCfg,
+    #[serde(default)]
+    rust_antipatterns: RustAntipatternsCfg,
+    #[serde(default)]
+    reward_hacking: RewardHackingCfg,
+    #[serde(default)]
+    pub mutant_exceptions: Vec<RattleMutantException>,
+    #[serde(default)]
+    mermaid: MermaidCfg,
+    #[serde(default)]
+    slm_sidecar: SlmSidecarCfg,
+    #[serde(default)]
+    frontier_packet: FrontierPacketCfg,
+}
+
+impl RattleGateConfig {
+    #[must_use]
+    pub const fn workspace(&self) -> &RattleWorkspaceCfg {
+        &self.workspace
+    }
+    #[must_use]
+    pub const fn trust_boundary(&self) -> &TrustBoundaryCfg {
+        &self.trust_boundary
+    }
+    #[must_use]
+    pub const fn clippy_force(&self) -> &ClippyForceCfg {
+        &self.clippy_force
+    }
+    #[must_use]
+    pub const fn tcb(&self) -> &TcbCfg {
+        &self.tcb
+    }
+    #[must_use]
+    pub const fn cohesion(&self) -> &CohesionCfg {
+        &self.cohesion
+    }
+    #[must_use]
+    pub const fn rust_antipatterns(&self) -> &RustAntipatternsCfg {
+        &self.rust_antipatterns
+    }
+    #[must_use]
+    pub const fn reward_hacking(&self) -> &RewardHackingCfg {
+        &self.reward_hacking
+    }
+    #[must_use]
+    pub const fn mermaid(&self) -> &MermaidCfg {
+        &self.mermaid
+    }
+    #[must_use]
+    pub const fn slm_sidecar(&self) -> &SlmSidecarCfg {
+        &self.slm_sidecar
+    }
+    pub fn allow_tcb_module(&mut self, module: impl Into<String>) {
+        self.tcb.allowed_modules.push(module.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_rattle_gate_toml_and_adapts_legacy_boundaries() {
+        use super::{RattleExitCode, RattleGateConfig, parse_rattle_gate_toml};
+        use crate::policy::parse_boundaries_toml;
+        let raw = r#"
+schema_version = "1.0"
+[[layers]]
+name = "domain"
+modules = ["core"]
+allow_depends_on = []
+role = "domain"
+[tcb]
+allowed_modules = ["domain::simd"]
+[slm_sidecar]
+max_slice_lines = 80
+"#;
+        let cfg = parse_rattle_gate_toml(raw).unwrap();
+        assert_eq!(cfg.layers.len(), 1);
+        assert!(cfg.is_tcb_path("src/simd.rs", "demo"));
+        assert!(!cfg.is_tcb_path("src/other.rs", "demo"));
+        assert_eq!(RattleExitCode::MermaidMismatch.code(), 15);
+        assert_eq!(
+            RattleExitCode::SlmEscalation.apply_hook_override(Some(2)),
+            2
+        );
+
+        let legacy = parse_boundaries_toml(
+            "[[zones]]\nname=\"ffi\"\nprofile=\"application\"\ncrates=[\"ffi-leaf\"]\nallow_unsafe=true\n",
+        )
+        .unwrap();
+        let adapted = RattleGateConfig::from_boundaries_policy(&legacy);
+        assert_eq!(adapted.tcb.allowed_crates, vec!["ffi-leaf"]);
+        assert!(
+            adapted
+                .to_boundaries_policy()
+                .crate_allows_unsafe("ffi-leaf")
+        );
+    }
+
+    #[test]
+    fn rejects_slice_line_cap_over_80() {
+        use super::{SlmSidecarCfg, parse_rattle_gate_toml};
+        use crate::policy::PolicyError;
+        assert_eq!(SlmSidecarCfg::default().context_size, 8_192);
+        let err = parse_rattle_gate_toml("[slm_sidecar]\nmax_slice_lines = 120\n").unwrap_err();
+        assert!(matches!(err, PolicyError::InvalidPolicy(_)));
+        let low = parse_rattle_gate_toml("[slm_sidecar]\ncontext_size = 128\n").unwrap_err();
+        assert!(matches!(low, PolicyError::InvalidPolicy(_)));
+        let high = parse_rattle_gate_toml("[slm_sidecar]\ncontext_size = 900000\n").unwrap_err();
+        assert!(matches!(high, PolicyError::InvalidPolicy(_)));
+    }
+}

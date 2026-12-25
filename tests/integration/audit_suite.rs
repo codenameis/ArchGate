@@ -400,3 +400,178 @@ fn v64_scan_reports_capped_hygiene_total() {
         "expected hygiene=50/55 in scan text output, got:\n{text}"
     );
 }
+
+#[test]
+fn audit_v6_plus_survivability_facade_lint_and_vacuous_rules_fire_on_bad_and_stay_quiet_on_good() {
+    let bad_manifest = concat!(
+        "[package]\nname = \"web_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[features]\nweb-dom = []\n",
+        "[dependencies]\ntokio = \"1\"\n",
+        "[lints.clippy]\ntodo = \"deny\"\n",
+    );
+    let bad_lib = concat!(
+        "use std::cell::RefCell;\nuse std::collections::HashMap;\nuse std::hash::{Hash, Hasher};\n",
+        "pub trait HardwareSink { fn send(&self); }\npub struct MockHardwareSink;\n",
+        "impl HardwareSink for MockHardwareSink { fn send(&self) {} }\n",
+        "pub fn bad_unreach(opt: Option<i32>) -> i32 { match opt { Some(v) => v, None => unreachable!(\"missing\") } }\n",
+        "pub fn bad_float(det: f32, v: f32, lo: f32, hi: f32) -> f32 { if det <= 1e-6 { return 0.0; } v.clamp(lo, hi) }\n",
+        "pub fn bad_utf8(src: &str, cursor: usize) -> bool { let rest = &src[cursor..]; &rest[..4] == \"test\" }\n",
+        "pub fn bad_drop(cell: &RefCell<Vec<i32>>) { let mut g = cell.borrow_mut(); g.clear(); }\n",
+        "pub fn bad_io(p: &std::path::Path) -> bool { p.is_file() }\n",
+        "pub fn bad_hash(s: &S, h: &mut impl Hasher) { let S { a, .. } = s; a.hash(h); }\n",
+        "pub struct S { pub a: i32, pub b: i32 }\npub struct Scratch { pub rects: Vec<i32> }\n",
+        "pub fn render_frame(scratch: &mut Scratch) { let _ = std::mem::take(&mut scratch.rects); }\n",
+        "fn helper(_flag: bool) {}\npub fn bench_loop() { helper(false); helper(true); }\n",
+        "thread_local! { static MAP: RefCell<HashMap<i32, i32>> = RefCell::new(HashMap::new()); }\n",
+        "#[unsafe(no_mangle)] pub extern \"C\" fn c_api() { let _ = MAP.with(|m| m.try_borrow_mut().ok()); }\n",
+        "#[cfg(test)] mod tests { #[test] fn vacuous() { let o: Option<i32> = None; if let Some(v) = o { assert_eq!(v, 1); } } }\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    write_file(tmp.path(), "Cargo.toml", bad_manifest);
+    write_file(tmp.path(), "src/lib.rs", bad_lib);
+    write_file(
+        tmp.path(),
+        "src/main.rs",
+        "#![forbid(unsafe_code)]\nfn main() { let _ = web_demo::MockHardwareSink; }\n",
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.unwrap_or_default();
+    let rules: std::collections::BTreeSet<&str> =
+        signals.iter().map(|s| s.rule_id.as_str()).collect();
+    for expected in [
+        "LINT-GOV-002",
+        "ARCH-FEAT-DAG-003",
+        "CHEAT-UNREACHABLE-001",
+        "SIG-FLOAT-NAN-GUARD-001",
+        "SIG-UTF8-SLICE-001",
+        "SIG-REFCELL-DROP-001",
+        "SIG-FFI-TLS-HANDLE-001",
+        "SIG-FAKE-PERF-002",
+        "SIG-HASH-WILDCARD-001",
+        "SIG-FACADE-001",
+        "TEST-VACUOUS-ASSERT-002",
+    ] {
+        assert!(
+            rules.contains(expected),
+            "missing rule {expected} in {rules:?}"
+        );
+    }
+}
+
+#[test]
+fn audit_v6_plus_clean_fixture_emits_no_survivability_signals() {
+    // Verify clean fixed form produces zero of those signals.
+    let good_manifest = concat!(
+        "[package]\nname = \"clean_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[lints.rust]\nunsafe_op_in_unsafe_fn = \"deny\"\nunused_must_use = \"deny\"\nlet_underscore_drop = \"deny\"\n",
+        "[lints.clippy]\nunwrap_used = \"deny\"\nexpect_used = \"deny\"\npanic = \"deny\"\nunreachable = \"deny\"\n",
+        "todo = \"deny\"\nunimplemented = \"deny\"\ndbg_macro = \"deny\"\nperf = \"deny\"\n",
+        "let_underscore_must_use = \"deny\"\nallow_attributes = \"deny\"\ndisallowed_methods = \"deny\"\n",
+        "disallowed_macros = \"deny\"\nawait_holding_lock = \"deny\"\nawait_holding_refcell_ref = \"deny\"\n",
+    );
+    let good_lib = concat!(
+        "#![forbid(unsafe_code)]\n",
+        "pub trait HardwareSink { fn send(&self); }\n",
+        "pub struct RealHardwareSink;\n",
+        "impl HardwareSink for RealHardwareSink { fn send(&self) {} }\n",
+        "pub fn ok_float(det: f32, v: f32, lo: f32, hi: f32) -> f32 {\n",
+        "    if !det.is_finite() || det <= 1e-6 { return 0.0; }\n",
+        "    let safe_hi = hi.max(lo);\n",
+        "    v.clamp(lo, safe_hi)\n",
+        "}\n",
+        "pub fn ok_utf8(src: &str, cursor: usize) -> bool {\n",
+        "    src.get(cursor..).is_some_and(|r| r.starts_with(\"test\"))\n",
+        "}\n",
+        "#[cfg(test)] mod tests {\n",
+        "    #[test] fn solid() { let v = Some(1); assert_eq!(v, Some(1)); }\n",
+        "}\n",
+    );
+    let good_tmp = TempDir::new().unwrap();
+    write_file(good_tmp.path(), "Cargo.toml", good_manifest);
+    write_file(good_tmp.path(), "src/lib.rs", good_lib);
+    let good_paths = WorkspacePaths::new(good_tmp.path(), None).unwrap();
+    let good_res = run_audit(
+        &good_paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let good_rules: Vec<String> = good_res
+        .report
+        .signals
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| format!("{}:{}", s.rule_id, s.detail))
+        .collect();
+    assert!(
+        good_rules.is_empty(),
+        "unexpected signals on clean fixture: {good_rules:?}"
+    );
+}
+
+#[test]
+fn audit_v6_plus_pure_lib_sans_io_and_god_bucket_rules() {
+    use std::fmt::Write as _;
+
+    let mut fields = String::new();
+    for i in 0..42 {
+        writeln!(fields, "    pub f{i}: i32,").unwrap();
+    }
+    let mut lib_src = format!(
+        "#![forbid(unsafe_code)]\npub struct GodBucket {{\n{fields}}}\npub fn bad_io(p: &std::path::Path) -> bool {{ p.is_file() }}\n"
+    );
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"pure_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    for i in 0..10 {
+        writeln!(lib_src, "mod u{i};").unwrap();
+        write_file(
+            tmp.path(),
+            &format!("src/u{i}.rs"),
+            "use crate::GodBucket;\npub fn touch(_: &GodBucket) {}\n",
+        );
+    }
+    write_file(tmp.path(), "src/lib.rs", &lib_src);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.unwrap_or_default();
+    let rules: std::collections::BTreeSet<&str> =
+        signals.iter().map(|s| s.rule_id.as_str()).collect();
+    assert!(
+        rules.contains("ARCH-SANS-IO-002"),
+        "missing ARCH-SANS-IO-002 in {rules:?}"
+    );
+    assert!(
+        rules.contains("COH-GOD-BUCKET-005"),
+        "missing COH-GOD-BUCKET-005 in {rules:?}"
+    );
+}

@@ -34,6 +34,7 @@ fn cohesion_fingerprint(finding: &CohesionFinding) -> String {
         }
         CohesionFinding::RestrictedCoupling(f) => format!("COH-003:{}:{}", f.file, f.symbol),
         CohesionFinding::CfgScattering(f) => format!("COH-004:{}:{}", f.file, f.condition),
+        CohesionFinding::GodBucket(f) => format!("COH-005:{}:{}", f.file, f.struct_name),
     }
 }
 

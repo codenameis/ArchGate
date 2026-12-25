@@ -1,4 +1,6 @@
 mod clippy;
+pub mod clippy_force;
+pub mod deep_flow;
 mod mutants;
 mod process;
 mod scope;

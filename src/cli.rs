@@ -5,6 +5,10 @@ mod hook_antigravity;
 mod hook_cmd;
 mod hook_session;
 mod intel_cmd;
+mod rattle_check_cmd;
+mod rattle_cmd;
+mod rattle_review_cmd;
+mod rattle_trust_cmd;
 mod scan_cmd;
 
 use std::ffi::OsString;

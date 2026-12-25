@@ -18,6 +18,7 @@ pub(super) enum HookWireFormat {
 
 pub(super) fn is_harness_initialized(root: &Path, has_explicit_config: bool) -> bool {
     has_explicit_config
+        || root.join("rattle-gate.toml").is_file()
         || root.join("boundaries.toml").is_file()
         || root.join(".agents").join("hooks.json").is_file()
 }

@@ -1,4 +1,5 @@
 mod cfg_scatter;
+mod god_bucket;
 mod islands;
 mod visibility;
 mod write_partition;
@@ -11,6 +12,7 @@ use crate::policy::FileRole;
 use crate::scip::ScipIndex;
 
 pub use cfg_scatter::{Coh004Finding, ScatteredCfgItem};
+pub use god_bucket::Coh005Finding;
 pub use islands::Coh002Finding;
 pub use visibility::{Coh003Finding, VisibilityLeakFinding};
 pub use write_partition::{Coh001Finding, WritePartition, WritePartitionPattern};
@@ -28,6 +30,8 @@ pub enum CohesionFinding {
     RestrictedCoupling(Coh003Finding),
     #[serde(rename = "COH-004")]
     CfgScattering(Coh004Finding),
+    #[serde(rename = "COH-005")]
+    GodBucket(Coh005Finding),
 }
 
 impl CohesionFinding {
@@ -38,6 +42,7 @@ impl CohesionFinding {
             Self::DisconnectedIslands(_) => "COH-002",
             Self::RestrictedCoupling(_) => "COH-003",
             Self::CfgScattering(_) => "COH-004",
+            Self::GodBucket(_) => "COH-005",
         }
     }
 
@@ -48,6 +53,7 @@ impl CohesionFinding {
             Self::DisconnectedIslands(f) => &f.file,
             Self::RestrictedCoupling(f) => &f.file,
             Self::CfgScattering(f) => &f.file,
+            Self::GodBucket(f) => &f.file,
         }
     }
 }
@@ -63,6 +69,7 @@ pub struct CohesionStream<'a> {
     write_idx: write_partition::WritePartitionIndex<'a>,
     islands_idx: islands::IslandsIndex<'a>,
     visibility: visibility::VisibilityStream<'a>,
+    god_buckets: god_bucket::GodBucketStream,
     scope_files: Option<&'a BTreeSet<String>>,
     coh001: Vec<CohesionFinding>,
     coh002: Vec<CohesionFinding>,
@@ -81,6 +88,7 @@ impl<'a> CohesionStream<'a> {
             write_idx: write_partition::WritePartitionIndex::new(graph, scip),
             islands_idx: islands::IslandsIndex::new(scip),
             visibility: visibility::VisibilityStream::new(graph, scip),
+            god_buckets: god_bucket::GodBucketStream::default(),
             scope_files,
             coh001: Vec::new(),
             coh002: Vec::new(),
@@ -102,6 +110,7 @@ impl<'a> CohesionStream<'a> {
             }
         }
         self.visibility.visit_file(rel_path, ast, in_scope);
+        self.god_buckets.visit_file(rel_path, ast, in_scope);
         if in_scope {
             let mut cfg_out = Vec::new();
             cfg_scatter::collect_file_cfg_scatter(rel_path, ast, &mut cfg_out);
@@ -120,6 +129,9 @@ impl<'a> CohesionStream<'a> {
             findings.push(CohesionFinding::RestrictedCoupling(f));
         }
         findings.extend(self.coh004);
+        for f in self.god_buckets.finish() {
+            findings.push(CohesionFinding::GodBucket(f));
+        }
         CohesionReport {
             findings,
             visibility_leaks: vis.visibility_leaks,

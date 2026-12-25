@@ -1,6 +1,7 @@
 mod baseline;
 mod cargo_lock;
 mod governance;
+mod rattle_config;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,14 @@ pub use governance::{
     DecisionConfig, WaiverConfig, ZoneGovernance, ZoneLockMode, apply_policy_waivers,
     diagnostic_subkind, format_zone_why, is_waiver_expired, today_ymd_utc, waiver_matches,
     waiver_matches_diagnostic, waiver_matches_target,
+};
+pub use rattle_config::{
+    ClippyForceCfg, CohesionCfg, DEFAULT_FAIL_LOG, DEFAULT_LOCK_FILE, DEFAULT_MODEL_FILENAME,
+    DEFAULT_SLM_AUDIT_LOG, DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL, FrontierPacketCfg, LayerRole,
+    MermaidCfg, RATTLE_SCHEMA_VERSION, RattleDiagnostic, RattleExitCode, RattleGateConfig,
+    RattleLayerConfig, RattleMutantException, RattleWorkspaceCfg, RewardHackingCfg,
+    RustAntipatternsCfg, SlmSidecarCfg, TcbCfg, TrustBoundaryCfg, load_rattle_config,
+    parse_rattle_gate_toml,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

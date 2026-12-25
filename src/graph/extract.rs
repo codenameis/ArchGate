@@ -44,6 +44,7 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
     super::unsafe_facts::extract_unsafe_facts(&ast, src, &mut summary);
     super::evasion_facts::extract_evasion_facts(&ast, &mut summary);
     summary.test_ast_locks = super::test_checks::collect_test_ast_locks(&ast);
+    super::v04_facts::extract_v04_facts(&ast, &mut summary);
     summary.structural_expects =
         super::test_checks::collect_structural_expects(&ast, super::rules::parse_expect_list);
     Ok(summary)

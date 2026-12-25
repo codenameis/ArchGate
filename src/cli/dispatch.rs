@@ -13,8 +13,9 @@ use crate::workspace::{
 
 use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
 use super::args::{BoundaryArgs, Command, InitArgs};
-use super::intel_cmd;
-use super::scan_cmd;
+use super::{
+    intel_cmd, rattle_check_cmd, rattle_cmd, rattle_review_cmd, rattle_trust_cmd, scan_cmd,
+};
 
 pub(super) struct GlobalCliOpts<'a> {
     pub(super) root: &'a Path,
@@ -119,6 +120,18 @@ pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> Com
         }
         Command::Audit(args) => run_audit_cmd(&paths, args, agent_env, opts.offline),
         Command::Deny(args) => run_deny_cmd(&paths, args, opts.offline),
+        Command::Check(args) => {
+            rattle_out(rattle_check_cmd::run_check_cmd(&paths, args, opts.offline))
+        }
+        Command::SpecLock(args) => rattle_out(rattle_cmd::run_spec_lock_cmd(&paths, args)),
+        Command::TrustLock(args) => rattle_out(rattle_trust_cmd::run_trust_lock_cmd(
+            &paths, args, agent_env,
+        )),
+        Command::Review(args) => rattle_out(rattle_review_cmd::run_review_cmd(
+            &paths,
+            args,
+            opts.offline,
+        )),
         Command::Hook(_) => err_output("error: hook command routed through wrong dispatcher"),
     }
 }
@@ -382,6 +395,13 @@ fn run_audit_cmd(
         return err_output(&format!("error: {err}"));
     }
 
+    if args.wants_rattle_review() {
+        return rattle_out(audit::rattle_pipeline::run_rattle_review(
+            paths,
+            &args.to_rattle_review_options(offline),
+        ));
+    }
+
     let opts = args.to_audit_options(agent_env, offline);
     let ctx = match vcs::build_workspace_context(paths, opts.git_mode, opts.network) {
         Ok(ctx) => ctx,
@@ -405,6 +425,13 @@ fn run_deny_cmd(paths: &WorkspacePaths, args: &DenyArgs, offline: bool) -> Comma
             stderr: String::new(),
         },
         Err(err) => err_output(&format!("error: {err}")),
+    }
+}
+
+fn rattle_out(res: Result<audit::rattle_pipeline::RattleRunOutput, String>) -> CommandOutput {
+    match res {
+        Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+        Err(msg) => err_output(&msg),
     }
 }
 

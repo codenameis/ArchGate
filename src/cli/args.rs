@@ -77,6 +77,10 @@ pub(super) enum Command {
     Mutants(MutantsArgs),
     Audit(AuditArgs),
     Deny(DenyArgs),
+    Check(super::rattle_check_cmd::CheckArgs),
+    SpecLock(super::rattle_cmd::SpecLockArgs),
+    TrustLock(super::rattle_trust_cmd::TrustLockArgs),
+    Review(super::rattle_review_cmd::ReviewArgs),
 }
 
 #[derive(Debug, Args)]

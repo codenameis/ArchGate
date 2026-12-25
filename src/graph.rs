@@ -7,14 +7,17 @@ mod lexer_facts;
 mod module_facts;
 mod normalize;
 mod prod_cheating;
+pub mod rattle_rules;
 pub mod rules;
 mod shattering;
+pub mod slice_facts;
 mod summary;
 mod test_assertions;
 mod test_checks;
 mod test_evasion;
 mod unsafe_facts;
 mod unsafe_ops;
+mod v04_facts;
 mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,7 +72,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 10;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {

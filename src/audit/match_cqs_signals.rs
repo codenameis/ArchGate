@@ -421,7 +421,9 @@ fn is_exhaustive_hash_or_eq_fn(name: &str) -> bool {
         || name.contains("fingerprint")
         || name.contains("damage")
         || name == "eq"
+        || name.starts_with("eq_")
         || name.ends_with("_eq")
+        || name.contains("_eq_")
 }
 
 pub(super) fn push_sig(

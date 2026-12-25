@@ -5,6 +5,12 @@ fast:
     cargo clippy --all-targets -- -D warnings
     archgate boundary
 
+check:
+    archgate check
+
+review:
+    archgate review --with-local-slm --emit-packet .rattle-gate
+
 verify: fast
     cargo test
     archgate verify

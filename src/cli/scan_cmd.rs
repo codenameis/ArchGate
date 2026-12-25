@@ -99,24 +99,37 @@ pub(super) fn run_scan(
     let ctx = vcs::build_workspace_context(paths, git_mode, net_mode)
         .map_err(|err| format!("error: {err}"))?;
 
+    // Match BoundaryArgs/AuditArgs precedence: explicit `--diff` wins over env default.
+    let scope_mode = if args.diff {
+        BoundaryMode::Diff
+    } else {
+        BoundaryMode::Full
+    };
     let (boundary, boundary_skipped) =
         if matches!(args.checks, ScanChecks::All | ScanChecks::Boundary) {
-            run_scan_boundary(paths, args, &ctx, git_mode, net_mode)
+            run_scan_boundary(paths, scope_mode, &ctx, git_mode, net_mode)
                 .map_err(|err| format!("error: {err}"))?
         } else {
             (Vec::new(), Vec::new())
         };
     let audit = if matches!(args.checks, ScanChecks::All | ScanChecks::Audit) {
         Some(
-            run_scan_audit(paths, args, &ctx, git_mode, net_mode)
-                .map_err(|err| format!("error: {err}"))?,
+            run_scan_audit(
+                paths,
+                scope_mode,
+                args.scip.into(),
+                &ctx,
+                git_mode,
+                net_mode,
+            )
+            .map_err(|err| format!("error: {err}"))?,
         )
     } else {
         None
     };
 
     let (clippy, clippy_errors) = if args.clippy == ScanClippyMode::On {
-        run_scan_clippy(paths, args, &ctx, offline)?
+        run_scan_clippy(paths, scope_mode, &ctx, offline)?
     } else {
         (None, 0)
     };
@@ -131,7 +144,11 @@ pub(super) fn run_scan(
             "ok"
         },
         root: paths.root.display().to_string(),
-        scope: if args.diff { "diff" } else { "full" },
+        scope: if scope_mode == BoundaryMode::Diff {
+            "diff"
+        } else {
+            "full"
+        },
         boundary_errors,
         boundary_skipped,
         boundary,
@@ -157,17 +174,13 @@ pub(super) fn run_scan(
 
 fn run_scan_boundary(
     paths: &WorkspacePaths,
-    args: &ScanArgs,
+    mode: BoundaryMode,
     ctx: &vcs::WorkspaceContext,
     git_mode: crate::vcs::GitMode,
     net_mode: crate::policy::NetworkMode,
 ) -> Result<(Vec<Diagnostic>, Vec<String>), boundary::BoundaryError> {
     let b_opts = BoundaryOptions {
-        mode: if args.diff {
-            BoundaryMode::Diff
-        } else {
-            BoundaryMode::Full
-        },
+        mode,
         max_issues: usize::MAX,
         scope: ScopeEnforce::Off,
         lock_tests: false,
@@ -189,20 +202,21 @@ fn run_scan_boundary(
 
 fn run_scan_audit(
     paths: &WorkspacePaths,
-    args: &ScanArgs,
+    mode: BoundaryMode,
+    scip_mode: crate::scip::ScipMode,
     ctx: &vcs::WorkspaceContext,
     git_mode: crate::vcs::GitMode,
     net_mode: crate::policy::NetworkMode,
 ) -> Result<AuditReport, audit::AuditError> {
     let a_opts = AuditOptions {
-        scope_mode: if args.diff {
+        scope_mode: if mode == BoundaryMode::Diff {
             AuditScopeMode::TouchedOnly
         } else {
             AuditScopeMode::FullRepo
         },
         top: 20,
         max_hygiene: 50,
-        scip_mode: args.scip.into(),
+        scip_mode,
         baseline_mode: if paths.baseline.is_file() {
             AuditBaselineMode::Diff
         } else {
@@ -220,12 +234,12 @@ fn run_scan_audit(
 
 fn run_scan_clippy(
     paths: &WorkspacePaths,
-    args: &ScanArgs,
+    mode: BoundaryMode,
     ctx: &vcs::WorkspaceContext,
     offline: bool,
 ) -> Result<(Option<String>, usize), String> {
     let mut cmd_args = vec!["clippy".to_owned(), "--all-targets".to_owned()];
-    if args.diff {
+    if mode == BoundaryMode::Diff {
         let dirty_files = ctx
             .vcs
             .dirty_files(paths)

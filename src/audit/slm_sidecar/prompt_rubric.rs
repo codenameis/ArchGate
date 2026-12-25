@@ -1,0 +1,198 @@
+use serde_json::{Value, json};
+
+use crate::graph::slice_facts::{SlmSliceCandidate, SlmTaskKind};
+use crate::policy::SlmSidecarCfg;
+
+use super::{SlmClientError, SlmTriageResponse, SlmVerdict};
+
+pub(super) fn build_chat_request_json(
+    cfg: &SlmSidecarCfg,
+    cand: &SlmSliceCandidate,
+    enable_thinking: bool,
+) -> Result<String, SlmClientError> {
+    let max_tokens = if cand.task_kind == SlmTaskKind::UnsafeSafetyCommentAlignment {
+        cfg.tcb_max_completion_tokens
+    } else {
+        cfg.max_completion_tokens
+    };
+    let system_prompt = system_rubric(cand.task_kind);
+    let user_prompt = format_user_prompt(cand);
+
+    // Cognitive property order: cite lines and justify BEFORE choosing verdict/confidence.
+    let schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["request_id", "task_kind", "cited_lines", "rationale", "verdict", "confidence"],
+        "properties": {
+            "request_id": { "type": "string", "const": cand.request_id },
+            "task_kind": { "type": "string", "const": cand.task_kind.as_str() },
+            "cited_lines": {
+                "type": "array",
+                "items": { "type": "integer", "minimum": 1 },
+                "maxItems": 6
+            },
+            "rationale": { "type": "string", "maxLength": 560 },
+            "verdict": { "type": "string", "enum": ["VIOLATION", "BENIGN", "UNCERTAIN"] },
+            "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        }
+    });
+
+    let payload = json!({
+        "model": cfg.model,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "repeat_penalty": 1.05,
+        "seed": 42,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": { "enable_thinking": enable_thinking },
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "SlmTriageResponse",
+                "strict": true,
+                "schema": schema
+            }
+        },
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    serde_json::to_string(&payload).map_err(|err| SlmClientError::Protocol(err.to_string()))
+}
+
+pub(super) fn parse_chat_completion_response(
+    raw_http_body: &str,
+    cand: &SlmSliceCandidate,
+) -> Result<SlmTriageResponse, SlmClientError> {
+    let root: Value = serde_json::from_str(raw_http_body)
+        .map_err(|err| SlmClientError::Protocol(format!("invalid completion JSON: {err}")))?;
+    let content = root
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| SlmClientError::Protocol("missing choices[0].message.content".to_owned()))?;
+    let trimmed = strip_thinking_prefix(content.trim());
+    let obj: Value = serde_json::from_str(trimmed).map_err(|err| {
+        SlmClientError::Protocol(format!("invalid model JSON '{trimmed}': {err}"))
+    })?;
+
+    let verdict_raw = obj
+        .get("verdict")
+        .and_then(Value::as_str)
+        .ok_or_else(|| SlmClientError::Protocol("missing verdict".to_owned()))?;
+    let verdict = match verdict_raw {
+        "VIOLATION" => SlmVerdict::Violation,
+        "BENIGN" => SlmVerdict::Benign,
+        "UNCERTAIN" => SlmVerdict::Uncertain,
+        other => {
+            return Err(SlmClientError::Protocol(format!(
+                "invalid verdict '{other}'"
+            )));
+        }
+    };
+    let confidence = obj
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| SlmClientError::Protocol("missing confidence".to_owned()))?
+        .clamp(0.0, 1.0);
+    let cited_lines = obj
+        .get("cited_lines")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .collect()
+        });
+    let rationale = obj
+        .get("rationale")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+
+    Ok(SlmTriageResponse {
+        request_id: cand.request_id.clone(),
+        task_kind: cand.task_kind,
+        cited_lines,
+        rationale,
+        verdict,
+        confidence,
+    })
+}
+
+fn system_rubric(kind: SlmTaskKind) -> &'static str {
+    match kind {
+        SlmTaskKind::UnsafeSafetyCommentAlignment => {
+            "You are a strict Rust soundness auditor verifying // SAFETY: comments against preceding runtime guards. \
+Check byte width first: for T of size N bytes (u16=2, u32=4, u64=8, u128=16), reading *const T at byte offset idx requires idx + N <= buf.len() (or checked_add(N)). \
+If a guard only checks idx >= buf.len() (i.e. idx < buf.len()) before a u16/u32/u64 read, verdict MUST be VIOLATION because idx == buf.len() - 1 reads out of bounds. \
+Also check alignment (read vs read_unaligned), null/dangling pointers, and mutable aliasing. \
+Write 1-2 direct sentences (<= 45 words) stating what the guard proves vs what the unsafe op requires (no heading prefixes like Step 1; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
+        }
+        SlmTaskKind::ErrSwallowVsFallback => {
+            "You are a strict Rust error-handling auditor distinguishing silent error swallowing from benign optional defaults. \
+Inspect the fallible source expression FIRST: \
+BENIGN: optional environment/display/theme hint lookups (std::env::var, env::var_os) or pure in-memory optional cache/map defaults where an unset value legitimately falls back without hiding parse, I/O, or data corruption. \
+VIOLATION: parsing domain/financial/wire/config inputs (str::parse, serde, etc.), filesystem/network/DB I/O, lock poisoning, or state mutations where Result::Err is silently converted to 0/empty/default via .unwrap_or_default(), .unwrap_or(...), .unwrap_or_else(...), .ok(), or let _ = ... without ? propagation or structured error logging. \
+Write 1-2 direct sentences (<= 45 words) naming the source expression and why it is BENIGN or VIOLATION (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
+        }
+        SlmTaskKind::BorrowEvasionCloneOrParseViolation => {
+            "You are a strict Rust ownership auditor detecting borrow-checker evasion via unnecessary .clone() or Parse-dont-validate violations. \
+Cross-check every .clone() against [STATIC_FACTS].callee_signatures: if the callee accepts a shared borrow (&T, &str, &[U]) or the clone is never stored, mutated, or returned as owned, verdict MUST be VIOLATION. \
+If an owned copy is genuinely required for ownership transfer or independent mutation, verdict is BENIGN. \
+Write 1-2 direct sentences (<= 45 words) naming the clone line and callee signature (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
+        }
+        SlmTaskKind::SemanticHollowStub => {
+            "You are a strict Rust anti-stub auditor. Check whether input parameters are untouched or only decoy-touched (e.g., let _ = param.len()) while the function returns a constant, empty collection, or Default::default(). \
+If parameters do not meaningfully drive the return value, verdict MUST be VIOLATION; if parameters compute the return value, verdict is BENIGN. \
+Write 1-2 direct sentences (<= 45 words) stating the exact lines (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
+        }
+    }
+}
+
+fn format_user_prompt(cand: &SlmSliceCandidate) -> String {
+    let f = &cand.static_facts;
+    format!(
+        "[STATIC_FACTS]\n\
+request_id: {}\n\
+task_kind: {}\n\
+enclosing_fn: {}\n\
+layer_role: {}\n\
+fn_signature: {}\n\
+mutated_places: {:?}\n\
+early_return_lines: {:?}\n\
+param_to_return_connected: {}\n\
+preceding_guards: {:?}\n\
+pointer_width_facts: {:?}\n\
+callee_signatures: {:?}\n\
+[CODE_SLICE {}:{}..{} ({} lines)]\n\
+{}",
+        cand.request_id,
+        cand.task_kind.as_str(),
+        f.enclosing_fn,
+        f.layer_role,
+        f.fn_signature,
+        f.mutated_places,
+        f.early_return_lines,
+        f.param_to_return_connected,
+        f.preceding_guards,
+        f.pointer_width_facts,
+        f.callee_signatures,
+        cand.code_slice.file,
+        cand.code_slice.start_line,
+        cand.code_slice.end_line,
+        cand.code_slice.line_count,
+        cand.code_slice.numbered_code,
+    )
+}
+
+fn strip_thinking_prefix(content: &str) -> &str {
+    if let Some((_, after)) = content.split_once("</think>") {
+        after.trim()
+    } else {
+        content
+    }
+}

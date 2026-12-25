@@ -213,6 +213,32 @@ struct AuditBaselineFlags {
 }
 
 #[derive(Debug, Args)]
+struct AuditRattleSlmFlags {
+    #[arg(long)]
+    rattle: bool,
+    #[arg(long)]
+    with_local_slm: bool,
+}
+
+#[derive(Debug, Args)]
+struct AuditRattleBehaviorFlags {
+    #[arg(long)]
+    require_slm: bool,
+    #[arg(long)]
+    fail_on_escalation: bool,
+}
+
+#[derive(Debug, Args)]
+struct AuditRattleArgs {
+    #[command(flatten)]
+    slm: AuditRattleSlmFlags,
+    #[command(flatten)]
+    behavior: AuditRattleBehaviorFlags,
+    #[arg(long, value_name = "DIR")]
+    emit_packet: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Args)]
 pub(super) struct AuditArgs {
     #[command(flatten)]
     scope: AuditScopeFlags,
@@ -234,11 +260,49 @@ pub(super) struct AuditArgs {
     git: CliGitMode,
     #[arg(long, value_enum, default_value_t = CliAuditFormat::Agent)]
     format: CliAuditFormat,
+    #[command(flatten)]
+    rattle: AuditRattleArgs,
 }
 
 impl AuditArgs {
     pub(super) const fn unlock_requested(&self) -> bool {
         self.unlock_config
+    }
+
+    pub(super) const fn wants_rattle_review(&self) -> bool {
+        self.rattle.slm.rattle
+            || self.rattle.slm.with_local_slm
+            || self.rattle.behavior.require_slm
+            || self.rattle.behavior.fail_on_escalation
+            || self.rattle.emit_packet.is_some()
+    }
+
+    pub(super) fn to_rattle_review_options(
+        &self,
+        offline: bool,
+    ) -> crate::audit::rattle_pipeline::RattleReviewOptions {
+        use crate::audit::rattle_pipeline::{
+            RattleOutputFormat, RattleReviewOptions, SlmRunPolicy,
+        };
+        let slm_policy = if self.rattle.behavior.require_slm {
+            SlmRunPolicy::RequiredAutostart
+        } else if self.rattle.slm.with_local_slm {
+            SlmRunPolicy::OptionalAutostart
+        } else {
+            SlmRunPolicy::Disabled
+        };
+        let format = match self.format {
+            CliAuditFormat::Agent => RattleOutputFormat::Compact,
+            CliAuditFormat::Human => RattleOutputFormat::Markdown,
+        };
+        RattleReviewOptions {
+            slm_policy,
+            skip_mutants: false,
+            fail_on_escalation: self.rattle.behavior.fail_on_escalation,
+            emit_packet_dir: self.rattle.emit_packet.clone(),
+            format,
+            network: network_mode(offline),
+        }
     }
 
     pub(super) fn to_audit_options(&self, agent_env: AgentEnv, offline: bool) -> AuditOptions {

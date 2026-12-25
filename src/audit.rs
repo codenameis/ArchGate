@@ -1,16 +1,23 @@
+mod arch_audit_signals;
 mod baseline;
 pub mod contract;
 mod expr_signals;
+pub mod frontier_packet;
 mod graph_signals;
 mod hygiene;
 mod hygiene_rules;
 pub mod infer;
+mod lint_gov;
 mod match_cqs_signals;
 mod mod_index;
+mod prod_stream;
+pub mod rattle_pipeline;
 mod report;
 mod rm_signals;
 mod shotgun;
 mod signals;
+pub mod slm_sidecar;
+mod survivability_signals;
 mod triangle_filter;
 mod truncate_flow;
 mod truncate_signal;
@@ -18,14 +25,13 @@ mod unsafe_signals;
 pub mod vet;
 
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
 
-use crate::cohesion::{self, CohesionFinding};
+use crate::cohesion::CohesionFinding;
 use crate::git_history::{self, GitHistoryError, GitHistoryOptions};
 use crate::graph::{self, GraphError, WorkspaceGraph};
-use crate::policy::{self, FileRole, PolicyError, PolicyMode};
+use crate::policy::{self, PolicyError, PolicyMode};
 use crate::scip::{self, ScipError, ScipIndex, ScipMode, ScipRunOptions, ScipStatus};
 use crate::vcs::{self, GitMode, VcsError, WorkspaceContext};
 use crate::workspace::{AgentEnv, PrivilegedAction, WorkspaceError, WorkspacePaths};
@@ -147,6 +153,7 @@ pub struct AuditResult {
 
 struct PreparedAudit {
     graph: WorkspaceGraph,
+    dirty_all: Option<BTreeSet<String>>,
     dirty_prod: Option<BTreeSet<String>>,
 }
 
@@ -164,22 +171,21 @@ fn prepare_audit_context_with_ctx(
     }
 
     let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)?;
-    if opts.scope_mode == AuditScopeMode::TouchedOnly {
-        let dirty = ctx.vcs.dirty_files(paths)?;
-        let prod = filter_dirty_prod(&dirty, &graph);
-        if prod.is_empty() && opts.baseline_mode != AuditBaselineMode::Write {
+    let (dirty_all, dirty_prod) = if opts.scope_mode == AuditScopeMode::TouchedOnly {
+        let all = ctx.vcs.dirty_files(paths)?;
+        let prod = report::filter_dirty_prod(&all, &graph);
+        if all.is_empty() && opts.baseline_mode != AuditBaselineMode::Write {
             return Ok(None);
         }
-        Ok(Some(PreparedAudit {
-            graph,
-            dirty_prod: Some(prod),
-        }))
+        (Some(all), Some(prod))
     } else {
-        Ok(Some(PreparedAudit {
-            graph,
-            dirty_prod: None,
-        }))
-    }
+        (None, None)
+    };
+    Ok(Some(PreparedAudit {
+        graph,
+        dirty_all,
+        dirty_prod,
+    }))
 }
 
 pub fn run_audit(paths: &WorkspacePaths, opts: &AuditOptions) -> Result<AuditResult, AuditError> {
@@ -192,8 +198,11 @@ pub(crate) fn run_audit_with_ctx(
     opts: &AuditOptions,
     ctx: &WorkspaceContext,
 ) -> Result<AuditResult, AuditError> {
-    let Some(PreparedAudit { graph, dirty_prod }) =
-        prepare_audit_context_with_ctx(paths, opts, ctx)?
+    let Some(PreparedAudit {
+        graph,
+        dirty_all,
+        dirty_prod,
+    }) = prepare_audit_context_with_ctx(paths, opts, ctx)?
     else {
         return report::build_zero_touched_result(opts.format);
     };
@@ -222,7 +231,17 @@ pub(crate) fn run_audit_with_ctx(
             },
         },
     };
-    execute_audit_core(paths, opts, ctx, &graph, dirty_prod.as_ref(), scip_exec)
+    execute_audit_core(
+        paths,
+        opts,
+        ctx,
+        &graph,
+        &AuditScope {
+            prod: dirty_prod.as_ref(),
+            all: dirty_all.as_ref(),
+        },
+        scip_exec,
+    )
 }
 
 pub fn run_audit_with_scip(
@@ -231,22 +250,38 @@ pub fn run_audit_with_scip(
     injected_scip: Option<&ScipIndex>,
 ) -> Result<AuditResult, AuditError> {
     let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
-    let Some(PreparedAudit { graph, dirty_prod }) =
-        prepare_audit_context_with_ctx(paths, opts, &ctx)?
+    let Some(PreparedAudit {
+        graph,
+        dirty_all,
+        dirty_prod,
+    }) = prepare_audit_context_with_ctx(paths, opts, &ctx)?
     else {
         return report::build_zero_touched_result(opts.format);
     };
-    let label = if injected_scip.is_some() {
-        "loaded"
-    } else {
-        "skipped_no_scip"
-    };
-    let scip_exec = AuditScipExec {
-        index: injected_scip,
-        label,
-        skipped: Vec::new(),
-    };
-    execute_audit_core(paths, opts, &ctx, &graph, dirty_prod.as_ref(), scip_exec)
+    execute_audit_core(
+        paths,
+        opts,
+        &ctx,
+        &graph,
+        &AuditScope {
+            prod: dirty_prod.as_ref(),
+            all: dirty_all.as_ref(),
+        },
+        AuditScipExec {
+            index: injected_scip,
+            label: if injected_scip.is_some() {
+                "loaded"
+            } else {
+                "skipped_no_scip"
+            },
+            skipped: Vec::new(),
+        },
+    )
+}
+
+struct AuditScope<'a> {
+    prod: Option<&'a BTreeSet<String>>,
+    all: Option<&'a BTreeSet<String>>,
 }
 
 struct AuditScipExec<'a> {
@@ -255,96 +290,17 @@ struct AuditScipExec<'a> {
     skipped: Vec<String>,
 }
 
-type StreamedProd = (
-    cohesion::CohesionReport,
-    std::collections::BTreeMap<String, String>,
-    Vec<SignalFinding>,
-    BTreeSet<String>,
-);
-
-pub(in crate::audit) fn stream_prod_files(
-    paths: &WorkspacePaths,
-    graph: &WorkspaceGraph,
-    mod_idx: &mod_index::WorkspaceModIndex<'_>,
-    scope_files: Option<&BTreeSet<String>>,
-    scip_ctx: Option<(&ScipIndex, &scip::ScipSymbolLookup<'_>)>,
-) -> StreamedProd {
-    let scip_index = scip_ctx.map(|(idx, _)| idx);
-    let scip_lookup = scip_ctx.map(|(_, lk)| lk);
-    let mut cohesion_stream = cohesion::CohesionStream::new(graph, scip_index, scope_files);
-    let mut restricted_mods = std::collections::BTreeMap::new();
-    let mut signals = Vec::new();
-    let mut extra_skipped = BTreeSet::new();
-    let ret_table = mod_index::WorkspaceReturnTable::new(graph, mod_idx);
-    let result_table = match_cqs_signals::WorkspaceResultTable::new(graph, mod_idx);
-    let need_all_prod = scip_index.is_some();
-
-    for (rel_path, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Prod {
-            continue;
-        }
-        let in_scope = scope_files.is_none_or(|s| s.contains(rel_path));
-        let is_lib = rel_path == "src/lib.rs" || rel_path.ends_with("/lib.rs");
-        if !in_scope && !is_lib && !need_all_prod {
-            continue;
-        }
-        let Ok(src) = std::fs::read_to_string(paths.root.join(rel_path)) else {
-            continue;
-        };
-        let Ok(ast) = syn::parse_file(&src) else {
-            continue;
-        };
-        if need_all_prod || in_scope {
-            cohesion_stream.visit_prod_file(rel_path, &ast);
-        }
-        if is_lib {
-            hygiene::collect_lib_restricted_mods(rel_path, &ast, graph, &mut restricted_mods);
-        }
-        if in_scope {
-            if analyzed.summary.short_duration_consts.is_empty() {
-                signals::inspect_file_signals(rel_path, &ast, &mut signals);
-            } else {
-                signals::inspect_file_signals_with_consts(
-                    rel_path,
-                    &ast,
-                    &analyzed.summary.short_duration_consts,
-                    &mut signals,
-                );
-            }
-            rm_signals::inspect_rm_signals(rel_path, &ast, &mut signals);
-            match_cqs_signals::inspect_file_match_and_err_signals(
-                rel_path,
-                &ast,
-                &result_table,
-                &mut signals,
-            );
-            expr_signals::inspect_file_expr_signals(
-                rel_path,
-                &ast,
-                &ret_table,
-                scip_lookup,
-                &mut signals,
-                &mut extra_skipped,
-            );
-        }
-    }
-
-    (
-        cohesion_stream.finish(),
-        restricted_mods,
-        signals,
-        extra_skipped,
-    )
-}
+pub(in crate::audit) use prod_stream::stream_prod_files;
 
 fn execute_audit_core(
     paths: &WorkspacePaths,
     opts: &AuditOptions,
     ctx: &WorkspaceContext,
     graph: &WorkspaceGraph,
-    scope_files: Option<&BTreeSet<String>>,
+    scope: &AuditScope<'_>,
     scip_exec: AuditScipExec<'_>,
 ) -> Result<AuditResult, AuditError> {
+    let (scope_files, all_dirty) = (scope.prod, scope.all);
     let policy = baseline::load_policy_with_metadata(paths, &ctx.metadata)?;
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
     let scip_lookup = scip_exec.index.map(scip::ScipSymbolLookup::new);
@@ -353,25 +309,27 @@ fn execute_audit_core(
         stream_prod_files(paths, graph, &mod_idx, scope_files, scip_pair);
     graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
     report::append_graph_cqs_and_test_locks(graph, scope_files, &mut signals);
+    arch_audit_signals::append_workspace_audit_signals(
+        paths,
+        &ctx.metadata,
+        graph,
+        all_dirty,
+        &mut signals,
+    );
     let sig_scope = (&mod_idx, &policy, scope_files);
     let unsafe_count =
         unsafe_signals::collect_unsafe_signals(paths, ctx, graph, sig_scope, &mut signals)?;
     signals::sort_signals(&mut signals);
+    signals.dedup();
     let hist_opts = GitHistoryOptions {
         window_days: opts.window_days,
         git_mode: opts.git_mode,
         ..GitHistoryOptions::default()
     };
     let history = git_history::collect_git_history_with_vcs(paths, &ctx.vcs, &hist_opts)?;
-    let coh003_pairs = baseline::extract_coh003_pairs(&cohesion_rep.findings);
-    let shotgun = shotgun::analyze_shotgun(
-        paths,
-        &ctx.metadata,
-        graph,
-        &history,
-        &coh003_pairs,
-        scope_files,
-    );
+    let coh003 = baseline::extract_coh003_pairs(&cohesion_rep.findings);
+    let shotgun =
+        shotgun::analyze_shotgun(paths, &ctx.metadata, graph, &history, &coh003, scope_files);
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
         paths,
         vcs: &ctx.vcs,
@@ -379,23 +337,27 @@ fn execute_audit_core(
         visibility_leaks: &cohesion_rep.visibility_leaks,
         restricted_mods: &restricted_mods,
         scope_files,
-        now_unix_secs: opts.now_unix_secs.unwrap_or_else(current_unix_seconds),
+        now_unix_secs: opts
+            .now_unix_secs
+            .unwrap_or_else(report::current_unix_seconds),
         git_mode: opts.git_mode,
         policy_mode: policy.policy_mode,
     })?;
-    let v61_ctx = hygiene_rules::V61HygieneCtx {
-        graph,
-        metadata: &ctx.metadata,
-        mod_idx: &mod_idx,
-        scip_lookup: scip_lookup.as_ref(),
-        scope_files,
-    };
-    hygiene_rules::append_v61_hygiene(paths, &v61_ctx, &mut hygiene)?;
-    report::append_v03_hygiene(paths, graph, scope_files, &mut hygiene);
+    hygiene_rules::append_v61_hygiene(
+        paths,
+        &hygiene_rules::V61HygieneCtx {
+            graph,
+            metadata: &ctx.metadata,
+            mod_idx: &mod_idx,
+            scip_lookup: scip_lookup.as_ref(),
+            scope_files,
+        },
+        &mut hygiene,
+    )?;
+    report::append_v03_hygiene(paths, &ctx.metadata, graph, all_dirty, &mut hygiene);
     hygiene.sort_by(|a, b| {
         (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
     });
-    let skipped = merge_skipped(scip_exec.skipped, extra_skipped);
     report::finalize_audit_report(
         &report::FinalizeCtx {
             paths,
@@ -412,38 +374,11 @@ fn execute_audit_core(
             hygiene,
             signals,
             unsafe_count,
-            skipped,
+            skipped: report::merge_skipped(scip_exec.skipped, extra_skipped),
             policy_mode: policy.policy_mode,
             git_status: history.status,
         },
     )
-}
-
-fn merge_skipped(mut base: Vec<String>, extra: BTreeSet<String>) -> Vec<String> {
-    for item in extra {
-        if !base.contains(&item) {
-            base.push(item);
-        }
-    }
-    base
-}
-
-fn filter_dirty_prod(dirty: &BTreeSet<String>, graph: &WorkspaceGraph) -> BTreeSet<String> {
-    let keep = |r: &&String| {
-        graph
-            .files
-            .get(*r)
-            .is_some_and(|f| f.role == FileRole::Prod)
-    };
-    dirty.iter().filter(keep).cloned().collect()
-}
-
-fn current_unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

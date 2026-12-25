@@ -7,4 +7,5 @@
 - Never use `todo!()`, `unimplemented!()`, `dbg!()`, `#[allow(...)]`, Tier-1 `#[expect]`, or `std::env::set_var`.
 - Never weaken tests (Append-Only), delete fixtures, or edit protected config files.
 - Run `archgate fast` after edits and `archgate verify` before stopping; audit via `archgate audit --touched-only`.
+- Run `archgate check` for Tier 0–2 static gates and `archgate review --with-local-slm --emit-packet .rattle-gate` for Tier 3–4 local SLM triage & review packet generation.
 - Escalate only after 3/3 stop failures via `.agents/.state/ESCALATION.json` (`failed_rule`).

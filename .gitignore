@@ -31,3 +31,6 @@ rustc-ice-*.txt
 # OS metadata
 .DS_Store
 Thumbs.db
+
+# Local SLM sidecar weights and llama.cpp runtime binaries
+/models/

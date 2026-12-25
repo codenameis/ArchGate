@@ -1,9 +1,12 @@
 mod arch;
 mod cycles;
+mod feat_dag;
 mod governance_gate;
 mod layout;
+pub mod mermaid_spec;
 mod scope;
 mod single_file;
+pub mod trust_lock;
 mod unsafe_gate;
 
 use std::collections::BTreeSet;
@@ -21,6 +24,7 @@ use crate::workspace::{
 
 pub use crate::policy::{NetworkMode, ToolStrictness};
 use arch::ArchCheckInput;
+pub(crate) use feat_dag::check_feature_sliced_deps;
 pub use single_file::{SingleFilePreCheck, check_single_file_edit};
 
 #[derive(Debug, Error)]
