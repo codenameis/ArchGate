@@ -216,6 +216,7 @@ pub fn parse_rattle_gate_toml(raw: &str) -> Result<RattleGateConfig, PolicyError
             "slm_sidecar.context_size must be within 512..=524288".to_owned(),
         ));
     }
+    validate_reasoning_budget(&cfg.slm_sidecar)?;
     if cfg.slm_sidecar.max_slices_per_audit == 0 {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.max_slices_per_audit must be >= 1".to_owned(),
@@ -292,6 +293,34 @@ pub fn load_rattle_config(
     Ok(RattleGateConfig::from_boundaries_policy(
         &synthesize_zero_config(pkgs),
     ))
+}
+
+fn validate_reasoning_budget(slm: &SlmSidecarCfg) -> Result<(), PolicyError> {
+    if !(-1..=65_536).contains(&slm.reasoning_budget) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.reasoning_budget must be within -1..=65536".to_owned(),
+        ));
+    }
+    if slm.max_completion_tokens == 0 || slm.tcb_max_completion_tokens == 0 {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar completion token caps must be >= 1".to_owned(),
+        ));
+    }
+    if slm.reasoning_budget <= 0 {
+        return Ok(());
+    }
+    let budget = usize::try_from(slm.reasoning_budget).unwrap_or(usize::MAX);
+    if slm.tcb_enable_thinking && budget >= slm.tcb_max_completion_tokens {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.reasoning_budget must be < tcb_max_completion_tokens when tcb_enable_thinking = true".to_owned(),
+        ));
+    }
+    if slm.enable_thinking && budget >= slm.max_completion_tokens {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.reasoning_budget must be < max_completion_tokens when enable_thinking = true".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn path_to_mod_key(norm: &str) -> String {

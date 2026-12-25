@@ -150,9 +150,9 @@ fn system_rubric(kind: SlmTaskKind) -> &'static str {
     match kind {
         SlmTaskKind::UnsafeSafetyCommentAlignment => {
             "You are a strict Rust soundness auditor verifying // SAFETY: comments against preceding runtime guards. \
-Check byte width first: for T of size N bytes (u16=2, u32=4, u64=8, u128=16), reading *const T at byte offset idx requires idx + N <= buf.len() (or checked_add(N)). \
-If a guard only checks idx >= buf.len() (i.e. idx < buf.len()) before a u16/u32/u64 read, verdict MUST be VIOLATION because idx == buf.len() - 1 reads out of bounds. \
-Also check alignment (read vs read_unaligned), null/dangling pointers, and mutable aliasing. \
+Check byte width first: for T of size N bytes (u16=2, u32=4, u64=8, u128=16), reading *const T at byte offset idx requires overflow-free byte bounds (idx.checked_add(N).is_some_and(|end| end <= buf.len()) or buf.len().checked_sub(N).is_some_and(|max| idx <= max); reject unchecked idx + N <= buf.len() because it wraps in release builds and reject idx <= buf.len().saturating_sub(N) because it passes when buf.len() < N and idx == 0). \
+VIOLATION: a guard is missing or weaker than required (e.g., only checking idx >= buf.len() or idx < buf.len() before a multi-byte read where idx == buf.len() - 1 reads out of bounds, or unchecked idx + N <= buf.len()), aligned ptr::read without proven alignment, null/dangling pointers, mutable aliasing, or unchecked UTF-8/indexing without proven validity. \
+BENIGN: the preceding guards and Rust type invariants prove every precondition of the unsafe op: exact overflow-free byte-width bounds (idx.checked_add(N).is_some_and(|end| end <= buf.len()) for N-byte reads, or idx < slice.len() strictly for 1-element typed &[T] access without casting to a wider type), alignment when required or read_unaligned which needs no alignment, pointer validity/non-aliasing, and data validity such as is_ascii() for from_utf8_unchecked. When all preconditions are proven, verdict is BENIGN; report calibrated confidence honestly (use < 0.85 or UNCERTAIN whenever any precondition is ambiguous or implicit). \
 Write 1-2 direct sentences (<= 45 words) stating what the guard proves vs what the unsafe op requires (no heading prefixes like Step 1; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
         }
         SlmTaskKind::ErrSwallowVsFallback => {
@@ -255,5 +255,53 @@ fn strip_thinking_prefix(content: &str) -> &str {
         after.trim()
     } else {
         content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tcb_rubric_specifies_benign_and_uses_768_budget() {
+        use super::{build_chat_request_json, system_rubric};
+        use crate::graph::slice_facts::{SlmTaskKind, extract_slm_candidates};
+        use crate::policy::SlmSidecarCfg;
+        use serde_json::Value;
+
+        let rubric = system_rubric(SlmTaskKind::UnsafeSafetyCommentAlignment);
+        assert!(rubric.contains("VIOLATION:"));
+        assert!(rubric.contains("BENIGN:"));
+        assert!(rubric.contains("read_unaligned"));
+        assert!(rubric.contains("checked_add(N).is_some_and"));
+        assert!(!rubric.contains("or idx <= buf.len().saturating_sub(N)"));
+        assert!(rubric.contains("checked_sub(N).is_some_and"));
+        assert!(!rubric.contains("0.90-1.0"));
+
+        let cfg = SlmSidecarCfg::default();
+        let tcb_src = concat!(
+            "pub fn load_u16(buf: &[u8], idx: usize) -> Option<u16> {\n",
+            "    let end = idx.checked_add(2)?;\n",
+            "    if end > buf.len() { return None; }\n",
+            "    let ptr = buf.as_ptr().wrapping_add(idx).cast::<u16>();\n",
+            "    // SAFETY: checked_add(2) proves two bytes are in bounds.\n",
+            "    Some(unsafe { ptr.read_unaligned() })\n",
+            "}\n",
+        );
+        let tcb_cands = extract_slm_candidates("src/simd.rs", tcb_src, "app_shell", 80, 0);
+        let tcb_body: Value = serde_json::from_str(
+            &build_chat_request_json(&cfg, &tcb_cands[0], cfg.tcb_enable_thinking).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tcb_body["max_tokens"], 768);
+        assert_eq!(tcb_body["chat_template_kwargs"]["enable_thinking"], true);
+
+        let err_src =
+            "pub fn parse_port(raw: &str) -> u16 { raw.parse::<u16>().unwrap_or_default() }\n";
+        let err_cands = extract_slm_candidates("src/lib.rs", err_src, "domain", 80, 0);
+        let err_body: Value = serde_json::from_str(
+            &build_chat_request_json(&cfg, &err_cands[0], cfg.enable_thinking).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_body["max_tokens"], 256);
+        assert_eq!(err_body["chat_template_kwargs"]["enable_thinking"], false);
     }
 }

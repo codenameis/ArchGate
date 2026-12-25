@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/codenameis/ArchGate/actions/workflows/ci.yml/badge.svg)](https://github.com/codenameis/ArchGate/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/codenameis/ArchGate)](https://github.com/codenameis/ArchGate/releases)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#contributing-and-license)
 
 **English** | [한국어](README.ko.md)
 
 **A deterministic static architecture harness, trust-boundary gate, and context slicer for Rust Edition 2024 workspaces, with an optional local 3B SLM triage sidecar.**
 
-ArchGate enforces repository integrity, compiler lints, layer DAGs, anti-evasion AST rules, and Mermaid design alignment inside a single native binary (`13.34 MB` stripped release build). Mechanical defects and reward-hacking attempts are rejected locally before any frontier LLM review runs. Every deterministic check executes without a language model or network connection; local semantic triage activates only when you pass `--with-local-slm` (or `--require-slm`) against a loopback OpenAI-compatible server.
+ArchGate enforces repository integrity, compiler lints, layer DAGs, anti-evasion AST rules, and Mermaid design alignment inside a single native binary (`13.35 MB` / `13,995,520 B` stripped release build). Mechanical defects and reward-hacking attempts are rejected locally before any frontier LLM review runs. Every deterministic check executes without a language model or network connection; local semantic triage activates only when you pass `--with-local-slm` (or `--require-slm`) against a loopback OpenAI-compatible server.
 
 - **Edition:** Rust 2024 (`rustc >= 1.100.1`)
 - **Runtime:** Deterministic static core; optional loopback 3B SLM sidecar via `--with-local-slm`; no `build.rs`
@@ -40,7 +40,7 @@ flowchart LR
 
 ## Measured Benchmarks
 
-Measured on the ArchGate repository itself (`144` `.rs` files / `47,699` LOC / `1,551,756 B` in `src/`; `161` files / `58,255` LOC / `1,934,682 B` across `src/` and `tests/`) with `rustc 1.100.1`, `rust-analyzer 1.100.1`, `cargo-nextest 0.9.152`, `ast-grep 0.51.4`, `cargo-deny 0.22.3`, and `cargo-mutants 27.1.0`.
+Measured on the ArchGate repository itself (`144` `.rs` files / `47,873` LOC / `1,559,409 B` in `src/`; `161` files / `58,429` LOC / `1,942,335 B` across `src/` and `tests/`) with `rustc 1.100.1`, `rust-analyzer 1.100.1`, `cargo-nextest 0.9.152`, `ast-grep 0.51.4`, `cargo-deny 0.22.3`, and `cargo-mutants 27.1.0`.
 
 > Token estimates use `ceil(bytes / 4)` over combined UTF-8 `stdout + stderr`.
 
@@ -48,9 +48,9 @@ Measured on the ArchGate repository itself (`144` `.rs` files / `47,699` LOC / `
 
 | Workflow | Baseline (`Bytes / Est. Tok`) | ArchGate (`Bytes / Est. Tok`) | Reduction | Elapsed |
 | :--- | ---: | ---: | ---: | ---: |
-| **Source + Tests Context** (`161` files) | `1,934,682 B` (`~483,671`) | `157 B` (``~40``) | **99.99%** | `40.96s` |
+| **Source + Tests Context** (`161` files) | `1,942,335 B` (`~485,584`) | `157 B` (``~40``) | **99.99%** | `40.96s` |
 | **Fast Gate** (`cargo clippy --message-format=json`) | `91,676 B` (`~22,919`) | `3 B` (``~1``) | **>99.99%** | `10.32s` |
-| **Full Verify Gate** (`fast` + tests + `--doc` + `cargo doc`) | `1,551,756 B` (`src/` raw) | `3 B` (``~1``) | **>99.99%** | `72.27s` |
+| **Full Verify Gate** (`fast` + `242/242` tests + `--doc` + `cargo doc`) | `1,559,409 B` (`src/` raw) | `3 B` (``~1``) | **>99.99%** | `74.0s` |
 
 ### Self-Audit Precision (Before vs. After Phase 1 & Phase 2 Tuning)
 
@@ -72,19 +72,26 @@ Evaluated with `archgate check --full` against `ArchGate` using the standalone R
 | `RG-TEST-002` (Orphan test) | `14` | `0` | `0` | `Stmt::Macro` false positives cleared |
 | `RG-COH-001` (Banned module name) | `1` | `0` | `0` | Zero horizontal dump filenames |
 
-### Live RTX 3060 Mobile SLM Verification (`Nanbeige4.3-3B-Q4_K_M`)
+### Live RTX 3060 Mobile SLM Verification (`Nanbeige4.3-3B-Q4_K_M`, Post-Fix)
 
-Measured on `NVIDIA GeForce RTX 3060 Laptop GPU` (`6,144 MiB` total VRAM) with `-c 8192 -fa on -ctk q8_0 -ctv q8_0` against an intentional bug fixture (`run_live_slm_bug_fixture.ps1`):
+Measured on `NVIDIA GeForce RTX 3060 Laptop GPU` (`6,144 MiB` total VRAM, `1,954 -> 5,181 MiB`, `boot 2.09s`, `ORPHAN_LLAMA=0`) with `-c 8192 -fa on -ctk q8_0 -ctv q8_0 --reasoning-budget 384` against a 30-case balanced dataset (`15 VIOLATION / 15 BENIGN`):
 
-| Metric | Measured Result |
-| :--- | :--- |
-| Exit code & runtime | `16` (`SlmEscalation`) / `37.83s` |
-| Packet token estimate | `988` (budget `<= 12,000`) |
-| Benign `Option::unwrap_or(0)` (`first_byte_or_zero`) | Omitted from `slm_audit.jsonl` (0 false positives) |
-| `Result::unwrap_or_default()` (`parse_payment_cents`) | `VIOLATION`, `conf=0.95`, `esc=True`, `cited=8` |
-| TCB off-by-one `read_unaligned` (`read_u16_le_buggy`) | `VIOLATION`, `conf=0.00` (fail-closed), `esc=True`, `cited=2,5,6` |
-| Orphan `llama-server.exe` processes after exit | `0` |
-| Self-review (`review --with-local-slm` on `ArchGate`) | `EXIT=11` (`37.28s`): `0` hits in `src/`, blocked honestly on `4` locked `tests/integration/*.rs` `cognitive_complexity` hits; no packet emitted; `ORPHAN_LLAMA=0` |
+| Mode | Acc | EscAcc | FPR | FNR / EscFNR | Cited | FB | `T4_TCB` | `T4_zero_conf` | p50 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `A` (Before, no budget / old T4 rubric) | `73.3%` | `73.3%` | `53.3%` | `0.0% / 0.0%` | `100.0%` | `6` | `50.0%` (`FP 3`) | `0` | `2,958ms` |
+| **`A_fixed` (Default Hybrid)** | **`83.3%`** | **`83.3%`** | **`33.3%`** | **`0.0% / 0.0%`** | **`100.0%`** | **`0`** | **`100.0%` (`6/6`)** | **`0`** | `3,058ms` |
+| `B` (Before, budget `384` / old T4 rubric) | `80.0%` | `80.0%` | `40.0%` | `0.0% / 0.0%` | `100.0%` | `0` | `50.0%` (`FP 3`) | `1` | `10,867ms` |
+| **`B_fixed` (Full Thinking Opt-in)** | **`93.3%`** | **`96.7%`** | **`6.7%`** | `6.7%` / **`0.0%`** | `93.3%` | **`0`** | `83.3%` (`FP 0, U 1`) | **`0`** | `10,607ms` |
+
+*(In `B_fixed`, `S04_V3` returned `UNCERTAIN (0.35)` and escalated cleanly via fail-closed (`esc_fnr=0.0%`); `2` citation misses pointed at adjacent lines.)*
+
+Installed `archgate.exe` end-to-end runs (autostart sidecar, `ORPHAN_LLAMA=0`):
+
+| E2E Scenario | Exit / Elapsed | Packet Est. Tok | Observed SLM Outcome |
+| :--- | :---: | :---: | :--- |
+| `bug_fixture_v2` | `16` / `28.58s` | `974` | Benign `Option::unwrap_or(0)` omitted (`0` FP); `parse_payment_cents` `VIOLATION (conf=0.95, esc=True, cited=8)`; `read_u16_le_buggy` `VIOLATION (conf=0.97, esc=True, cited=2,5,6)` (`0` fallbacks) |
+| `sound_tcb_fixture` | `0` / `24.91s` | `372` | `slm_status=PASSED`; `read_u16_le_sound` `BENIGN (conf=0.98, esc=False, cited=7)` |
+| `ArchGate` self-review | `11` / `37.28s` | none | `0` hits in `src/`; blocked honestly on `4` locked `tests/integration/*.rs` `cognitive_complexity` hits |
 
 ---
 
@@ -180,7 +187,7 @@ The local SLM sidecar is loosely coupled and disabled by default. Without `--wit
 
 - **Validated model:** `Nanbeige4.3-3B-Q4_K_M.gguf` (`2,793,675,360 B`, `2.60 GiB`)
 - **Runtime:** `llama.cpp` `b13710` (`win-cuda-12.4-x64`, `models/llama-cpp/llama-server.exe`)
-- **VRAM profile:** Fits inside a `6 GB` RTX 3060 Mobile GPU using `-c 8192 -fa on -ctk q8_0 -ctv q8_0` (`+3,193 MiB` delta measured during live 8K context runs)
+- **VRAM profile:** Fits inside a `6 GB` RTX 3060 Mobile GPU using `-c 8192 -fa on -ctk q8_0 -ctv q8_0 --reasoning-budget 384` (`1,954 -> 5,181 MiB`, `+3,227 MiB` delta, `814 MiB` free, `2.09s` cold load)
 - **Integrity check:** Before autostart, ArchGate verifies the GGUF SHA-256 against `slm_sidecar.expected_model_sha256` or `models/SHA256SUMS.txt` and refuses to load unverified weights.
 - **Loopback enforcement:** The client permits loopback endpoints only (`http://127.0.0.1:8091/v1/chat/completions` by default).
 
@@ -199,7 +206,7 @@ ArchGate locates `llama-cpp/llama-server.exe` and `Nanbeige4.3-3B-Q4_K_M.gguf` i
 For repeated review runs, you can pre-warm the server instead of relying on per-command autostart and teardown:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action background -ContextSize 8192
+powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action background -ContextSize 8192 -ReasoningBudget 384
 powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action status
 powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action stop
 ```
@@ -213,9 +220,21 @@ Supported actions: `start` (foreground), `background` (waits up to 45s for `/hea
 | `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | Error swallowing vs. legitimate fallback | `256` | `VIOLATION` and `confidence >= 0.78` |
 | `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | Borrow-evasion `.clone()` vs. justified copy | `256` | `VIOLATION` and `confidence >= 0.78` |
 | `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | Semantic hollow stub bypassing Def-Use | `256` | `VIOLATION` and `confidence >= 0.78` |
-| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `// SAFETY:` precondition vs. guard logic | `640` (`tcb_enable_thinking = true`) | Fail-closed: `verdict != BENIGN` or `confidence < 0.85` |
+| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `// SAFETY:` precondition vs. guard logic | `768` (`tcb_enable_thinking = true`, `--reasoning-budget 384`) | Fail-closed: `verdict != BENIGN` or `confidence < 0.85` |
 
-Sampling is fixed at `temperature = 0.0`, `top_p = 1.0`, `repeat_penalty = 1.05`, `seed = 42`, with strict JSON schema output. Ambiguous non-TCB results (`UNCERTAIN` or low confidence) are recorded in `.rattle-gate/slm_audit.jsonl` rather than escalating to the frontier packet.
+Sampling is fixed at `temperature = 0.0`, `top_p = 1.0`, `repeat_penalty = 1.05`, `seed = 42`, with strict JSON schema output. The `RG-SLM-004` rubric mandates overflow-free byte bounds (`checked_add`/`checked_sub`), explicitly rejects wrapping `idx + N` and unsound `saturating_sub`, restricts `idx < slice.len()` to 1-element typed `&[T]` access, and requests honest calibrated confidence without hard-anchoring. Ambiguous non-TCB results (`UNCERTAIN` or low confidence) are recorded in `.rattle-gate/slm_audit.jsonl` rather than escalating to the frontier packet.
+
+To opt into full thinking mode across all four tasks (`B_fixed` profile, `93.3%` raw / `96.7%` fail-closed escalation accuracy), set in `rattle-gate.toml` (`loader.rs` validates `reasoning_budget` in `-1..=65536`, completion caps `>= 1`, and `reasoning_budget < completion_cap` whenever thinking is enabled and `reasoning_budget > 0`):
+
+```toml
+[slm_sidecar]
+enable_thinking = true
+reasoning_budget = 384
+max_completion_tokens = 768
+tcb_max_completion_tokens = 768
+timeout_ms = 30000
+tcb_timeout_ms = 30000
+```
 
 ---
 
@@ -225,7 +244,7 @@ ArchGate reads three complementary configuration files depending on the workflow
 
 1. **`rattle-gate.toml`** (Tier 0 to Tier 4 policy, strict `deny_unknown_fields` validation; see [SPEC.md](SPEC.md) section 10.1):
    - Core sections: `[workspace]`, `[trust_boundary]`, `[clippy_force]`, `[[layers]]`, `[tcb]`, `[cohesion]`, `[rust_antipatterns]`, `[reward_hacking]`, `[mutation]`, `[[mutant_exceptions]]`, `[mermaid]`, `[slm_sidecar]`, `[frontier_packet]`.
-   - Notable defaults in `src/policy/rattle_config/defaults.rs`: `max_prod_loc = 800`, `max_total_loc = 800`, `cognitive_complexity_max = 15`, `fn_lines_max = 80`, `fn_args_max = 5` (note: `clippy.toml` and `templates/clippy.toml` set `too-many-arguments-threshold = 6`), `context_size = 8192`, `max_input_tokens = 6144`, `max_completion_tokens = 256`, `tcb_max_completion_tokens = 640`, `max_packet_tokens = 12000`.
+   - Notable defaults in `src/policy/rattle_config/defaults.rs`: `max_prod_loc = 800`, `max_total_loc = 800`, `cognitive_complexity_max = 15`, `fn_lines_max = 80`, `fn_args_max = 5` (note: `clippy.toml` and `templates/clippy.toml` set `too-many-arguments-threshold = 6`), `context_size = 8192`, `max_input_tokens = 6144`, `reasoning_budget = 384`, `tcb_timeout_ms = 30000`, `max_completion_tokens = 256`, `tcb_max_completion_tokens = 768`, `max_packet_tokens = 12000`.
    - When `rattle-gate.toml` is absent, ArchGate adapts `boundaries.toml` automatically.
 2. **`boundaries.toml`** (Zone DAG and governance contracts; see [boundaries.toml](boundaries.toml)):
    - `[[zones]]` with `allow_depends_on`, `allow_intra_zone`, `allow_unsafe`, and `frozen = true` (`ARCH-FROZEN-001` blocks edits in `pre-edit` and `boundary`).
@@ -258,11 +277,11 @@ ArchGate reads three complementary configuration files depending on the workflow
 | `map` | Render workspace zone topology and unowned units | `--format <text\|mermaid\|json>`, `--git` |
 | `hook` | Fast-path agent hook gates | `<pre-edit\|pre-cmd\|post-audit\|session-start\|stop>`, `--block-exit-code`, `--input` |
 | `init` | Deploy or drift-check 17 embedded harness templates | `--check`, `--dry-run`, `--force`, `--infer`, `--toolchain` |
-| `boundary` | Enforce zone DAG, SCC cycles, DDD, unsafe, frozen, locks | `--diff` \| `--full`, `--max-issues`, `--scope`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git` |
+| `boundary` | Enforce zone DAG, SCC cycles, DDD, unsafe, frozen, locks | `--diff` \| `--full`, `--max-issues`, `--scope`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--write-baseline`, `--ignore-baseline`, `--strict-tools`, `--git` |
 | `fast` | Run `boundary`, `fmt --check`, `clippy` JSON, `ast-grep` | `--workspace`, `--max-issues`, `--strict-tools`, `--git` |
 | `verify` | Run `fast`, tests, `--doc`, `cargo doc`, refresh receipt | `--workspace`, `--max-fail-lines`, `--max-assert-chars`, `--max-issues`, `--strict-tools`, `--git` |
 | `mutants` | Run `cargo mutants --in-diff` with `MUT-001..003` checks | `--mutants-jobs`, `--mutants-timeout`, `--max-mutants`, `--strict-verify`, `--strict-tools`, `--git` |
-| `audit` | Cohesion, shotgun-surgery, hygiene, signals, optional Rattle review | `--touched-only` \| `--full-repo`, `--top`, `--max-hygiene`, `--window-days`, `--scip`, `--write-baseline` \| `--diff-baseline`, `--format`, `--rattle`, `--with-local-slm`, `--require-slm`, `--fail-on-escalation`, `--emit-packet`, `--base-ref` |
+| `audit` | Cohesion, shotgun-surgery, hygiene, signals, optional Rattle review | `--touched-only` \| `--full-repo`, `--top`, `--max-hygiene`, `--window-days`, `--scip`, `--write-baseline` \| `--diff-baseline`, `--unlock-config`, `--strict-tools`, `--format`, `--rattle`, `--with-local-slm`, `--require-slm`, `--fail-on-escalation`, `--emit-packet`, `--base-ref` |
 | `deny` | Run `cargo deny check` with compressed output | `--strict-tools` |
 | `check` | Tier 0 to Tier 2-D Rattle-Gate deterministic check | `--diff` \| `--staged` \| `--full`, `--fast-ast-only`, `--hook-exit-code` |
 | `spec-lock` | Validate and lock Mermaid specs (`specs/*.mmd`) | `[SPECS...]` |

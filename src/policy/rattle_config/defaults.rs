@@ -154,6 +154,7 @@ impl Default for SlmSidecarCfg {
             enable_thinking: false,
             chat_template_kwargs: None,
             tcb_enable_thinking: true,
+            reasoning_budget: default_reasoning_budget(),
             timeout_ms: default_timeout_ms(),
             tcb_timeout_ms: default_tcb_timeout_ms(),
             max_slices_per_audit: default_max_slices(),
@@ -306,11 +307,14 @@ pub(super) fn default_slm_endpoint() -> String {
 pub(super) fn default_slm_model() -> String {
     DEFAULT_SLM_MODEL.to_owned()
 }
+pub(super) const fn default_reasoning_budget() -> i32 {
+    384
+}
 pub(super) const fn default_timeout_ms() -> u64 {
     8_000
 }
 pub(super) const fn default_tcb_timeout_ms() -> u64 {
-    20_000
+    30_000
 }
 pub(super) const fn default_max_slices() -> usize {
     8
@@ -346,7 +350,7 @@ pub(super) const fn default_max_comp_tok() -> usize {
     256
 }
 pub(super) const fn default_tcb_comp_tok() -> usize {
-    640
+    768
 }
 pub(super) const fn default_esc_conf() -> f64 {
     0.78

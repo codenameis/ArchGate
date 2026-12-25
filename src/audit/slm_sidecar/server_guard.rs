@@ -63,42 +63,10 @@ pub(super) fn ensure_sidecar_session(
     )?;
 
     let host_ip = endpoint.host_ip_str();
-    let ctx_arg = cfg.context_size.clamp(512, 524_288).to_string();
+    let args = build_llama_server_args(&gguf_name, &host_ip, endpoint.port(), cfg);
     let mut child = Command::new(&exe_path)
         .current_dir(&models_dir)
-        .args([
-            "-m",
-            &gguf_name,
-            "--alias",
-            &cfg.model,
-            "--host",
-            &host_ip,
-            "--port",
-            &endpoint.port().to_string(),
-            "--jinja",
-            "--reasoning-format",
-            "deepseek",
-            "-ngl",
-            "99",
-            "-c",
-            &ctx_arg,
-            "-np",
-            "1",
-            "-t",
-            "6",
-            "-fa",
-            "on",
-            "-ctk",
-            "q8_0",
-            "-ctv",
-            "q8_0",
-            "--temp",
-            "0",
-            "--top-p",
-            "1.0",
-            "--seed",
-            "42",
-        ])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -108,6 +76,55 @@ pub(super) fn ensure_sidecar_session(
     let (tx, rx) = mpsc::sync_channel::<ReadySignal>(1);
     spawn_stderr_watcher(&mut child, tx);
     await_sidecar_ready(child, &rx, endpoint)
+}
+
+fn build_llama_server_args(
+    gguf_name: &str,
+    host_ip: &str,
+    port: u16,
+    cfg: &SlmSidecarCfg,
+) -> Vec<String> {
+    let ctx_arg = cfg.context_size.clamp(512, 524_288).to_string();
+    let budget_arg = cfg.reasoning_budget.clamp(-1, 65_536).to_string();
+    let port_arg = port.to_string();
+    [
+        "-m",
+        gguf_name,
+        "--alias",
+        &cfg.model,
+        "--host",
+        host_ip,
+        "--port",
+        &port_arg,
+        "--jinja",
+        "--reasoning-format",
+        "deepseek",
+        "--reasoning-budget",
+        &budget_arg,
+        "-ngl",
+        "99",
+        "-c",
+        &ctx_arg,
+        "-np",
+        "1",
+        "-t",
+        "6",
+        "-fa",
+        "on",
+        "-ctk",
+        "q8_0",
+        "-ctv",
+        "q8_0",
+        "--temp",
+        "0",
+        "--top-p",
+        "1.0",
+        "--seed",
+        "42",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 fn spawn_stderr_watcher(child: &mut Child, tx: mpsc::SyncSender<ReadySignal>) {
@@ -300,6 +317,40 @@ mod tests {
             let (fb_dir, _, _) =
                 locate_local_sidecar_files(empty_root.path(), &fallback_cfg).unwrap();
             assert_eq!(fb_dir, manifest_models);
+        }
+    }
+
+    #[test]
+    fn build_args_includes_reasoning_budget_flag() {
+        use super::build_llama_server_args;
+        use crate::policy::SlmSidecarCfg;
+
+        let default_args =
+            build_llama_server_args("model.gguf", "127.0.0.1", 8091, &SlmSidecarCfg::default());
+        assert!(default_args.windows(4).any(|w| w
+            == [
+                "--reasoning-format",
+                "deepseek",
+                "--reasoning-budget",
+                "384"
+            ]));
+
+        for (budget, expected) in [
+            (0, "0"),
+            (-1, "-1"),
+            (-99, "-1"),
+            (65_536, "65536"),
+            (70_000, "65536"),
+        ] {
+            let cfg = SlmSidecarCfg {
+                reasoning_budget: budget,
+                ..SlmSidecarCfg::default()
+            };
+            let args = build_llama_server_args("model.gguf", "127.0.0.1", 8091, &cfg);
+            assert!(
+                args.windows(2)
+                    .any(|w| w == ["--reasoning-budget", expected])
+            );
         }
     }
 }

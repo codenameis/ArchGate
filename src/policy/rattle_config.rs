@@ -13,11 +13,11 @@ use defaults::{
     default_max_new_edges, default_max_slice_lines, default_max_slices, default_min_chars,
     default_min_slice_lines, default_min_str, default_mutex_fields, default_nesting,
     default_output_formats, default_packet_tokens, default_prod_loc, default_protected_globs,
-    default_repeat_penalty, default_schema, default_seed, default_slm_audit_log,
-    default_slm_endpoint, default_slm_model, default_spec_dir, default_struct_bools,
-    default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms, default_thin_wrapper,
-    default_timeout_ms, default_timeout_multiplier, default_top_p, default_total_loc,
-    default_tramp_depth, default_true,
+    default_reasoning_budget, default_repeat_penalty, default_schema, default_seed,
+    default_slm_audit_log, default_slm_endpoint, default_slm_model, default_spec_dir,
+    default_struct_bools, default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms,
+    default_thin_wrapper, default_timeout_ms, default_timeout_multiplier, default_top_p,
+    default_total_loc, default_tramp_depth, default_true,
 };
 pub use loader::{load_rattle_config, parse_rattle_gate_toml};
 
@@ -333,6 +333,8 @@ pub struct SlmSidecarCfg {
     pub chat_template_kwargs: Option<ChatTemplateKwargsCfg>,
     #[serde(default = "default_true")]
     pub tcb_enable_thinking: bool,
+    #[serde(default = "default_reasoning_budget")]
+    pub reasoning_budget: i32,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_tcb_timeout_ms")]
@@ -465,5 +467,45 @@ max_slice_lines = 80
         assert!(matches!(low, PolicyError::InvalidPolicy(_)));
         let high = parse_rattle_gate_toml("[slm_sidecar]\ncontext_size = 900000\n").unwrap_err();
         assert!(matches!(high, PolicyError::InvalidPolicy(_)));
+    }
+
+    #[test]
+    fn validates_reasoning_budget_and_tcb_defaults() {
+        use super::{SlmSidecarCfg, parse_rattle_gate_toml};
+        use crate::policy::PolicyError;
+
+        let defaults = SlmSidecarCfg::default();
+        assert_eq!(defaults.reasoning_budget, 384);
+        assert!(!defaults.enable_thinking);
+        assert!(defaults.tcb_enable_thinking);
+        assert_eq!(defaults.max_completion_tokens, 256);
+        assert_eq!(defaults.tcb_max_completion_tokens, 768);
+        assert_eq!(defaults.timeout_ms, 8_000);
+        assert_eq!(defaults.tcb_timeout_ms, 30_000);
+
+        for valid in [-1, 0, 512] {
+            let cfg =
+                parse_rattle_gate_toml(&format!("[slm_sidecar]\nreasoning_budget = {valid}\n"))
+                    .unwrap();
+            assert_eq!(cfg.slm_sidecar().reasoning_budget, valid);
+        }
+        let max_cfg = parse_rattle_gate_toml(
+            "[slm_sidecar]\nreasoning_budget = 65536\ntcb_max_completion_tokens = 65537\n",
+        )
+        .unwrap();
+        assert_eq!(max_cfg.slm_sidecar().reasoning_budget, 65_536);
+
+        for invalid in [
+            "[slm_sidecar]\nreasoning_budget = -2\n",
+            "[slm_sidecar]\nreasoning_budget = 65537\n",
+            "[slm_sidecar]\nreasoning_budget = 70000\n",
+            "[slm_sidecar]\nreasoning_budget = 768\n",
+            "[slm_sidecar]\nenable_thinking = true\n",
+            "[slm_sidecar]\ntcb_max_completion_tokens = 0\n",
+            "[slm_sidecar]\nmax_completion_tokens = 0\n",
+        ] {
+            let err = parse_rattle_gate_toml(invalid).unwrap_err();
+            assert!(matches!(err, PolicyError::InvalidPolicy(_)));
+        }
     }
 }

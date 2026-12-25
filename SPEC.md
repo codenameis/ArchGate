@@ -693,10 +693,10 @@ stateDiagram-v2
 
 | 규칙 ID | `task_kind` | 판정 과업 | 추론 모드 (`Nanbeige4.3-3B`) | 출력 토큰 상한 | 에스컬레이션 조건 (Tier 4 편입) |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | 의미론적 에러 삼킴 vs 정당한 기본값 폴백 | `enable_thinking: false` | `192` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | 보로우 회피용 `.clone()` / `Parse, don't validate` 위반 vs 정당한 복제 | `enable_thinking: false` | `192` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | 형식적 파라미터 참조로 정적 Def-Use를 우회한 껍데기 스텁 여부 | `enable_thinking: false` | `192` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `[tcb]` `// SAFETY:` 주석 사전조건과 직전 가드 조건문의 논리 부합 여부 | `tcb_enable_thinking` (기본 `true`, 선택적 단기 추론) | `640` | **Fail-Closed:** `verdict != "BENIGN"` \|\| `confidence < 0.85` |
+| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | 의미론적 에러 삼킴 vs 정당한 기본값 폴백 | `enable_thinking: false` | `256` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | 보로우 회피용 `.clone()` / `Parse, don't validate` 위반 vs 정당한 복제 | `enable_thinking: false` | `256` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | 형식적 파라미터 참조로 정적 Def-Use를 우회한 껍데기 스텁 여부 | `enable_thinking: false` | `256` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `[tcb]` `// SAFETY:` 주석 사전조건과 직전 가드 조건문의 논리 부합 여부 | `tcb_enable_thinking` (기본 `true`, `--reasoning-budget 384`) | `768` | **Fail-Closed:** `verdict != "BENIGN"` \|\| `confidence < 0.85` |
 
 4. **비용 역전(오탐 폭주) 및 6GB VRAM 보호 규칙:**
    - 샘플링 파라미터 고정: `temperature = 0.0`, `top_p = 1.0`, `seed = 42`, `repeat_penalty = 1.05`.
@@ -879,15 +879,16 @@ model = "nanbeige4.3-3b-q4_k_m"
 # models_dir = "models" # optional override; defaults to ARCHGATE_MODELS_DIR -> <root>/models -> ~/.archgate/models -> ArchGate build dir
 chat_template_kwargs = { enable_thinking = false }
 tcb_enable_thinking = true
+reasoning_budget = 384
 timeout_ms = 8000
-tcb_timeout_ms = 20000
+tcb_timeout_ms = 30000
 max_slices_per_audit = 8
 min_slice_lines = 40
 max_slice_lines = 80
 context_size = 8192
 max_input_tokens = 6144
 max_completion_tokens = 256
-tcb_max_completion_tokens = 640
+tcb_max_completion_tokens = 768
 temperature = 0.0
 top_p = 1.0
 repeat_penalty = 1.05
@@ -1218,7 +1219,7 @@ output_formats = ["json", "markdown"]
   3. **Looped KV 캐시 팽창 원천 억제:** 장문(128K~512K)에서 발생하는 Looped KV 캐시 증가 단점은 본 명세의 기본 `n_ctx = 8192`(`512..=524288` 설정 가능) 및 40~80줄 슬라이싱 제약으로 억제한다(`q8_0` KV 캐시 기준 총 VRAM `~3.25 GiB`, RTX 3060 실가용 대비 `1.2+ GiB` 여유 마진).
 - **단일 모델 이원화 운용:**
   - 일반 과업(`RG-SLM-001`..`003`): `chat_template_kwargs.enable_thinking = false`, `max_completion_tokens = 256` → GBNF `{` JSON 즉시 출력(`~1.5s` 응답).
-  - TCB `unsafe` 과업(`RG-SLM-004`): `tcb_enable_thinking = true`, `tcb_max_completion_tokens = 640` → 짧은 논리 검증 후 JSON 판정(단, `llama-server.exe`와 GBNF `json_schema` 동시 사용 시 `<think>` 태그와 `{` 제약이 충돌하면 `tcb_enable_thinking = false`로 즉시 폴백하고 Fail-Closed 에스컬레이션 유지).
+  - TCB `unsafe` 과업(`RG-SLM-004`): `tcb_enable_thinking = true`, `reasoning_budget = 384` (`--reasoning-budget 384`), `tcb_max_completion_tokens = 768`, `tcb_timeout_ms = 30000` → 짧은 논리 검증 후 JSON 판정(단, `llama-server.exe`와 GBNF `json_schema` 동시 사용 시 `<think>` 태그와 `{` 제약이 충돌하면 `tcb_enable_thinking = false`로 즉시 폴백하고 Fail-Closed 에스컬레이션 유지).
 
 ### 11.3 타 후보군 정량 비교 및 배제 근거
 
@@ -1226,7 +1227,7 @@ output_formats = ["json", "markdown"]
 | :--- | :---: | :---: | :---: | :--- |
 | **`Nanbeige4.3-3B`** (Looped Full-Attention, Apache-2.0) | `~2.45 ~ 2.75 GiB` | `~2.95 ~ 3.20 GiB` | 지원 (`enable_thinking: false`) | **단독 주력 선정.** Full Attention + 반복 연산 깊이, LiveCodeBench v6 `~80.15%` 및 SWE-bench Pro `~67.85%`로 Rust 심볼·가드 대조 최상위. |
 | `NVIDIA-Nemotron-3-Nano-4B` (Hybrid Mamba-2 + Attention) | `~2.55 ~ 2.80 GiB` | `~2.85 ~ 3.05 GiB` | 지원 (프롬프트 제어) | **주력 제외.** Mamba-2 SSM 상태 압축으로 인해 정확한 토큰 매칭(시그니처↔변수↔가드)이 불리하며 LiveCodeBench v6 `~50.0% ~ 51.8%`로 코딩 격차 큼. |
-| `VibeThinker-3B` (Dense Qwen2.5-Coder-3B RL, MIT) | `~2.00 GiB` | `~2.60 GiB` (+ CoT 증가) | 미지원 | **배제.** 권장 설정(`temperature=1.0`, `8K~40K+` 장문 `<think>`) 의존으로 `enable_thinking: false` + `192`토큰 GBNF JSON 계약 및 지연 예산과 정면 충돌. |
+| `VibeThinker-3B` (Dense Qwen2.5-Coder-3B RL, MIT) | `~2.00 GiB` | `~2.60 GiB` (+ CoT 증가) | 미지원 | **배제.** 권장 설정(`temperature=1.0`, `8K~40K+` 장문 `<think>`) 의존으로 `enable_thinking: false` + `256`토큰 GBNF JSON 계약 및 지연 예산과 정면 충돌. |
 | JetBrains `Mellum-4B` / `Mellum-4b-sft-rust` (Dense FIM) | `~2.50 GiB` | `~3.00 GiB` | 해당 없음 (FIM 전용) | **배제.** `<fim_prefix>/<fim_middle>` 코드 자동완성 전용 모델로 지시문 기반 JSON 스키마 감사 판정 불가. |
 | JetBrains `Mellum2.1-12B-A2.5B-Instruct` (MoE 12.1B/2.5B) | `~8.10 GiB` (`Q3_K_S`: `~6.0 GiB`) | **`> 6.0 GiB` (초과)** | 지원 (Instruct 전용) | **배제.** 전체 `12.1B` 가중치 상주 필요로 6GB VRAM 초과; DDR4 RAM 오프로딩 시 `rustc`/`ra_ap_hir`/`cargo-mutants`와 Ryzen 5 5600H 메모리 대역폭 경합 유발. |
 | `Qwen2.5-Coder-3B-Instruct` (`Q5_K_M`, Dense) | `~2.18 GiB` | `~2.65 GiB` | 기본 Non-Thinking | **참고 폴백.** 구형 GGUF 런타임 호환성 비상 대체용(`Nanbeige4.3-3B` 템플릿 미지원 빌드에 한함). |
@@ -1243,7 +1244,7 @@ output_formats = ["json", "markdown"]
   -m "models\Nanbeige4.3-3B-Q4_K_M.gguf" `
   --alias nanbeige4.3-3b-q4_k_m `
   --host 127.0.0.1 --port 8091 `
-  --jinja --reasoning-format deepseek `
+  --jinja --reasoning-format deepseek --reasoning-budget 384 `
   -ngl 99 -c 8192 -np 1 -t 6 -fa on `
   -ctk q8_0 -ctv q8_0 `
   --temp 0 --top-p 1.0 --seed 42
@@ -1251,7 +1252,8 @@ output_formats = ["json", "markdown"]
 
 - `--jinja`: `Nanbeige4.3-3B` 내장 채팅 템플릿의 `chat_template_kwargs.enable_thinking` 토글을 활성화하기 위한 **필수 플래그**.
 - `--reasoning-format deepseek`: 추론 태그 분리 파싱 호환 플래그.
+- `--reasoning-budget 384`: `<think>` 추론 토큰 상한(`rattle-gate.toml`의 `reasoning_budget`, 기본 `384`, `-1..=65536` 허용)을 제한하여 `tcb_max_completion_tokens = 768` 내에서 JSON 본문 절단·폴백을 방지.
 - `--host 127.0.0.1`: 외부 인터페이스 바인딩 금지(루프백 보안 불변식).
 - `-ngl 99 -c 8192 -np 1 -fa on -ctk q8_0 -ctv q8_0`: 전 레이어 RTX 3060 VRAM 상주, 단일 슬롯 고정, 기본 8K 컨텍스트(`rattle-gate.toml`의 `context_size`로 `512..=524288` 조정 가능), 네이티브 CUDA FlashAttention 벡터 커널(`llama.cpp b13710`에서 `q5_1`은 `f16` 폴백 경고를 발생시키므로 `q8_0` 채택).
 - 자동 관리 사이드카 세션: `review --with-local-slm` 실행 시 `/health`가 미응답이고 `models/llama-cpp/llama-server.exe` + `models/Nanbeige4.3-3B-Q4_K_M.gguf`가 존재하면 SHA-256 검증 후 `stderr` 리슨 시그널(`mpsc::sync_channel`, 무폴링)로 기동하고 종료 시 `Drop`으로 즉시 회수한다.
-- 헬스체크 프로브: `rattle-gate audit --with-local-slm`은 요청 전 `GET http://127.0.0.1:8091/health`를 `timeout_ms` 이내에 확인하고 HTTP `200` 이외 응답 시 미구동 규약(2.3절)을 적용한다.
+- 헬스체크 프로브: `rattle-gate audit --with-local-slm`은 요청 전 `GET http://127.0.0.1:8091/health`를 `450ms` (`HEALTH_PROBE_TIMEOUT_MS`) 이내에 확인하고 HTTP `200` 이외 응답 시 미구동 규약(2.3절)을 적용한다.
