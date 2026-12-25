@@ -109,9 +109,11 @@ fn index_workspace_sigs(
             rel,
             &mod_path,
             &ast.items,
-            &mut sig_by_mod_name,
-            &mut sig_by_short,
-            &mut result_returning_fns,
+            &mut SigCollectOut {
+                sig_by_mod_name: &mut sig_by_mod_name,
+                sig_by_short: &mut sig_by_short,
+                result_returning_fns: &mut result_returning_fns,
+            },
         );
     }
     (sig_by_short, result_returning_fns)
@@ -154,14 +156,21 @@ pub(super) fn build_scip_result_map(
     map
 }
 
+struct SigCollectOut<'a> {
+    sig_by_mod_name: &'a mut BTreeMap<(String, String), ResolvedSignature>,
+    sig_by_short: &'a mut BTreeMap<String, ResolvedSignature>,
+    result_returning_fns: &'a mut BTreeSet<String>,
+}
+
 fn collect_sigs_from_items(
     rel: &str,
     mod_path: &str,
     items: &[syn::Item],
-    sig_by_mod_name: &mut BTreeMap<(String, String), ResolvedSignature>,
-    sig_by_short: &mut BTreeMap<String, ResolvedSignature>,
-    result_returning_fns: &mut BTreeSet<String>,
+    out: &mut SigCollectOut<'_>,
 ) {
+    let sig_by_mod_name = &mut *out.sig_by_mod_name;
+    let sig_by_short = &mut *out.sig_by_short;
+    let result_returning_fns = &mut *out.result_returning_fns;
     for item in items {
         match item {
             syn::Item::Fn(f) => {

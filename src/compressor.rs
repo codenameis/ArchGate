@@ -243,15 +243,14 @@ pub fn run_mutants_summary(
         path: diff_path.clone(),
         source,
     })?;
-    let mut outcomes = execute_mutants_cmd(paths, &diff_path, &out_dir, opts, None, &mutants_pkgs)?;
-    retry_timed_out_mutants(
+    let mut_ctx = process::MutantsRunCtx {
         paths,
-        &diff_path,
-        tmp.path(),
+        diff_path: &diff_path,
         opts,
-        &mut outcomes,
-        &mutants_pkgs,
-    )?;
+        packages: &mutants_pkgs,
+    };
+    let mut outcomes = execute_mutants_cmd(&mut_ctx, &out_dir, None)?;
+    retry_timed_out_mutants(&mut_ctx, tmp.path(), &mut outcomes)?;
     let exceptions_path = paths.root.join(".archgate").join("mutant_exceptions.toml");
     let mut exceptions = match std::fs::read_to_string(&exceptions_path) {
         Ok(raw) => parse_mutant_exceptions(&raw)?,

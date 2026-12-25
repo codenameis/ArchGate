@@ -30,6 +30,14 @@ pub(super) struct WorkspaceModIndex<'a> {
     use_aliases: BTreeMap<(String, String), Vec<String>>,
 }
 
+struct ModQuery<'a> {
+    pkg: &'a str,
+    cur_mod: &'a str,
+    segs: &'a [String],
+    allow_relative: bool,
+    depth: usize,
+}
+
 impl<'a> WorkspaceModIndex<'a> {
     pub(super) fn new(
         paths: &WorkspacePaths,
@@ -115,7 +123,13 @@ impl<'a> WorkspaceModIndex<'a> {
         if use_local_aliases && segs.len() == 1 {
             let leaf = segs.first()?;
             if let Some(imp) = self.use_aliases.get(&(from_file.to_owned(), leaf.clone())) {
-                return self.resolve_from_mod(pkg, cur_mod, imp, true, 0);
+                return self.resolve_from_mod(&ModQuery {
+                    pkg,
+                    cur_mod,
+                    segs: imp,
+                    allow_relative: true,
+                    depth: 0,
+                });
             }
             return Some(ResolvedTarget::Item {
                 mod_key: (pkg.clone(), cur_mod.clone()),
@@ -128,52 +142,66 @@ impl<'a> WorkspaceModIndex<'a> {
         {
             let mut combined = imp.clone();
             combined.extend(segs.get(1..).unwrap_or(&[]).iter().cloned());
-            if let Some(res) = self.resolve_from_mod(pkg, cur_mod, &combined, false, 0) {
+            if let Some(res) = self.resolve_from_mod(&ModQuery {
+                pkg,
+                cur_mod,
+                segs: &combined,
+                allow_relative: false,
+                depth: 0,
+            }) {
                 return Some(res);
             }
         }
-        self.resolve_from_mod(pkg, cur_mod, segs, use_local_aliases, 0)
+        self.resolve_from_mod(&ModQuery {
+            pkg,
+            cur_mod,
+            segs,
+            allow_relative: use_local_aliases,
+            depth: 0,
+        })
     }
 
-    fn resolve_from_mod(
+    fn resolve_root<'s>(
         &self,
         pkg: &str,
         cur_mod: &str,
-        segs: &[String],
+        segs: &'s [String],
         allow_relative: bool,
-        depth: usize,
-    ) -> Option<ResolvedTarget> {
-        if depth > 4 || segs.is_empty() {
-            return None;
-        }
+    ) -> Option<(String, String, &'s [String])> {
         let first = segs.first()?.as_str();
-        let (target_pkg, mut target_mod, rest) = match first {
-            "crate" => (
-                pkg.to_owned(),
-                self.root_of(pkg),
-                segs.get(1..).unwrap_or(&[]),
-            ),
-            "self" => (
-                pkg.to_owned(),
-                cur_mod.to_owned(),
-                segs.get(1..).unwrap_or(&[]),
-            ),
+        let rest = segs.get(1..).unwrap_or(&[]);
+        match first {
+            "crate" => Some((pkg.to_owned(), self.root_of(pkg), rest)),
+            "self" => Some((pkg.to_owned(), cur_mod.to_owned(), rest)),
             "super" => {
                 let sup = segs.iter().take_while(|s| s.as_str() == "super").count();
-                (
+                Some((
                     pkg.to_owned(),
                     self.pop_super(pkg, cur_mod, sup),
                     segs.get(sup..).unwrap_or(&[]),
-                )
+                ))
             }
-            other if self.pkg_roots.contains_key(other) => (
-                other.to_owned(),
-                self.root_of(other),
-                segs.get(1..).unwrap_or(&[]),
-            ),
-            _ if allow_relative => (pkg.to_owned(), cur_mod.to_owned(), segs),
-            _ => return None,
-        };
+            other if self.pkg_roots.contains_key(other) => {
+                Some((other.to_owned(), self.root_of(other), rest))
+            }
+            _ if allow_relative => Some((pkg.to_owned(), cur_mod.to_owned(), segs)),
+            _ => None,
+        }
+    }
+
+    fn resolve_from_mod(&self, q: &ModQuery<'_>) -> Option<ResolvedTarget> {
+        let ModQuery {
+            pkg,
+            cur_mod,
+            segs,
+            allow_relative,
+            depth,
+        } = *q;
+        if depth > 4 || segs.is_empty() {
+            return None;
+        }
+        let (target_pkg, mut target_mod, rest) =
+            self.resolve_root(pkg, cur_mod, segs, allow_relative)?;
         if rest.is_empty() {
             return Some(ResolvedTarget::Module);
         }
@@ -186,7 +214,13 @@ impl<'a> WorkspaceModIndex<'a> {
             {
                 let mut combined = re.clone();
                 combined.extend(rest.get(idx + 1..).unwrap_or(&[]).iter().cloned());
-                return self.resolve_from_mod(&target_pkg, &target_mod, &combined, true, depth + 1);
+                return self.resolve_from_mod(&ModQuery {
+                    pkg: &target_pkg,
+                    cur_mod: &target_mod,
+                    segs: &combined,
+                    allow_relative: true,
+                    depth: depth + 1,
+                });
             }
             let next_mod = child_mod_path(&target_mod, seg);
             if self
@@ -213,7 +247,13 @@ impl<'a> WorkspaceModIndex<'a> {
             .reexports
             .get(&((target_pkg.clone(), target_mod.clone()), leaf.clone()))
         {
-            return self.resolve_from_mod(&target_pkg, &target_mod, re, true, depth + 1);
+            return self.resolve_from_mod(&ModQuery {
+                pkg: &target_pkg,
+                cur_mod: &target_mod,
+                segs: re,
+                allow_relative: true,
+                depth: depth + 1,
+            });
         }
         let sub_key = (target_pkg.clone(), child_mod_path(&target_mod, leaf));
         if self.mod_files.contains_key(&sub_key) {

@@ -167,11 +167,13 @@ pub(super) fn collect_unwaived_audit_targets(
         &mut signals,
     );
     unsafe_signals::append_unsafe_surface_signals(
-        graph,
-        &mod_idx,
-        policy,
-        None,
-        None,
+        &unsafe_signals::UnsafeSignalInput {
+            graph,
+            mod_idx: &mod_idx,
+            policy,
+            scope_files: None,
+            changed_lines: None,
+        },
         &mut signals,
     );
     let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {

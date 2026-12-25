@@ -9,7 +9,8 @@ use syn::visit::Visit;
 use syn::{Block, ImplItem, Item, Signature};
 
 use super::rules::{attrs_have_cfg_test, is_test_fn_attr};
-use flow_facts::{build_centered_slice, compute_param_to_return_connected};
+pub(super) use flow_facts::is_mutating_method;
+use flow_facts::{SliceWindow, build_centered_slice, compute_param_to_return_connected};
 pub use flow_facts::{is_likely_result_swallow, render_receiver_chain};
 use visitor::{FnFactVisitor, render_signature_line};
 
@@ -201,25 +202,26 @@ struct ExtractCtx<'a> {
     out: Vec<SlmSliceCandidate>,
 }
 
+struct EmitReq {
+    task_kind: SlmTaskKind,
+    target_line: usize,
+    facts: StaticFacts,
+    slice: NumberedCodeSlice,
+    referenced_callees: Vec<String>,
+}
+
 impl ExtractCtx<'_> {
-    fn emit(
-        &mut self,
-        task_kind: SlmTaskKind,
-        target_line: usize,
-        facts: StaticFacts,
-        slice: NumberedCodeSlice,
-        referenced_callees: Vec<String>,
-    ) {
+    fn emit(&mut self, req: EmitReq) {
         self.seq += 1;
         let request_id = format!("triage-{:04}", self.seq);
         self.out.push(SlmSliceCandidate {
             request_id,
-            task_kind,
-            candidate_rule_id: task_kind.candidate_rule_id().to_owned(),
-            target_line,
-            static_facts: facts,
-            code_slice: slice,
-            referenced_callees,
+            task_kind: req.task_kind,
+            candidate_rule_id: req.task_kind.candidate_rule_id().to_owned(),
+            target_line: req.target_line,
+            static_facts: req.facts,
+            code_slice: req.slice,
+            referenced_callees: req.referenced_callees,
             in_diff: self.cur_in_diff,
         });
     }
@@ -276,49 +278,44 @@ fn emit_fn_candidates(
         callee_signatures: visitor.callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts.clone(),
     };
-    for &u_line in &visitor.unsafe_lines {
-        let local_slice =
-            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, u_line, ctx.cap);
-        ctx.emit(
-            SlmTaskKind::UnsafeSafetyCommentAlignment,
-            u_line,
-            make_facts(u_line),
-            local_slice,
-            visitor.callee_names.clone(),
+    let mut push_kind = |task_kind: SlmTaskKind, target_line: usize, fact_line: usize| {
+        let slice = build_centered_slice(
+            ctx.rel_path,
+            ctx.lines,
+            SliceWindow {
+                fn_start,
+                fn_end,
+                target_line,
+                max_lines: ctx.cap,
+            },
         );
+        ctx.emit(EmitReq {
+            task_kind,
+            target_line: if task_kind == SlmTaskKind::SemanticHollowStub {
+                fn_start
+            } else {
+                target_line
+            },
+            facts: make_facts(fact_line),
+            slice,
+            referenced_callees: visitor.callee_names.clone(),
+        });
+    };
+    for &u_line in &visitor.unsafe_lines {
+        push_kind(SlmTaskKind::UnsafeSafetyCommentAlignment, u_line, u_line);
     }
     if let Some(&s_line) = visitor.err_swallow_lines.first() {
-        let local_slice =
-            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, s_line, ctx.cap);
-        ctx.emit(
-            SlmTaskKind::ErrSwallowVsFallback,
-            s_line,
-            make_facts(s_line),
-            local_slice,
-            visitor.callee_names.clone(),
-        );
+        push_kind(SlmTaskKind::ErrSwallowVsFallback, s_line, s_line);
     }
     if let Some(&c_line) = visitor.clone_lines.first() {
-        let local_slice =
-            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, c_line, ctx.cap);
-        ctx.emit(
+        push_kind(
             SlmTaskKind::BorrowEvasionCloneOrParseViolation,
             c_line,
-            make_facts(c_line),
-            local_slice,
-            visitor.callee_names.clone(),
+            c_line,
         );
     }
     if visitor.decoy_param_touch && !matches!(sig.output, syn::ReturnType::Default) {
-        let local_slice =
-            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, fn_end, ctx.cap);
-        ctx.emit(
-            SlmTaskKind::SemanticHollowStub,
-            fn_start,
-            make_facts(fn_end),
-            local_slice,
-            visitor.callee_names.clone(),
-        );
+        push_kind(SlmTaskKind::SemanticHollowStub, fn_end, fn_end);
     }
 }
 

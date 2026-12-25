@@ -270,14 +270,14 @@ pub fn build_file_contract(
             .collect();
         (a.summary.prod_lines, a.summary.total_lines, syms)
     });
-    let downstream_zones = collect_downstream_zones(
-        &policy,
-        &graph,
-        &pkg_dirs,
-        &owner_pkg,
-        &owner_comp,
-        owner_zone.map(|z| z.name.as_str()),
-    );
+    let downstream_zones = collect_downstream_zones(&DownstreamQuery {
+        policy: &policy,
+        graph: &graph,
+        pkg_dirs: &pkg_dirs,
+        owner_pkg: &owner_pkg,
+        owner_comp: &owner_comp,
+        owner_zone_name: owner_zone.map(|z| z.name.as_str()),
+    });
     let hist_opts = GitHistoryOptions {
         window_days: opts.window_days,
         git_mode: opts.git_mode,
@@ -337,14 +337,24 @@ fn build_zone_contract(policy: &BoundariesPolicy, z: &ZoneConfig) -> FileZoneCon
     }
 }
 
-fn collect_downstream_zones(
-    policy: &BoundariesPolicy,
-    graph: &WorkspaceGraph,
-    pkg_dirs: &[(String, String)],
-    owner_pkg: &str,
-    owner_comp: &str,
-    owner_zone_name: Option<&str>,
-) -> Vec<String> {
+struct DownstreamQuery<'a> {
+    policy: &'a BoundariesPolicy,
+    graph: &'a WorkspaceGraph,
+    pkg_dirs: &'a [(String, String)],
+    owner_pkg: &'a str,
+    owner_comp: &'a str,
+    owner_zone_name: Option<&'a str>,
+}
+
+fn collect_downstream_zones(q: &DownstreamQuery<'_>) -> Vec<String> {
+    let DownstreamQuery {
+        policy,
+        graph,
+        pkg_dirs,
+        owner_pkg,
+        owner_comp,
+        owner_zone_name,
+    } = *q;
     let owner_ident = owner_pkg.replace('-', "_");
     let mut zones = BTreeSet::new();
     for (rel, analyzed) in graph.files.iter().filter(|(_, a)| a.role == FileRole::Prod) {

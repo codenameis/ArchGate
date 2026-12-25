@@ -103,21 +103,26 @@ pub(super) fn is_hollow_submodule(rel_path: &str) -> bool {
     )
 }
 
-fn push_diag(
-    rule_id: &str,
-    rel_path: &str,
+struct ArchDiag<'a> {
+    rule_id: &'a str,
+    rel_path: &'a str,
     line: usize,
-    subkind: &str,
+    subkind: &'a str,
     message: String,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
+}
+
+fn push_diag(spec: ArchDiag<'_>, diagnostics: &mut Vec<Diagnostic>) {
     diagnostics.push(Diagnostic {
-        rule_id: rule_id.to_owned(),
+        rule_id: spec.rule_id.to_owned(),
         severity: Severity::Error,
-        file: rel_path.to_owned(),
-        line,
-        message,
-        baseline_key: Some(policy::boundary_key(rule_id, subkind, rel_path)),
+        file: spec.rel_path.to_owned(),
+        line: spec.line,
+        message: spec.message,
+        baseline_key: Some(policy::boundary_key(
+            spec.rule_id,
+            spec.subkind,
+            spec.rel_path,
+        )),
     });
 }
 
@@ -128,7 +133,16 @@ fn push_arch_diag(
     message: String,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    push_diag("ARCH-001", rel_path, line, subkind, message, diagnostics);
+    push_diag(
+        ArchDiag {
+            rule_id: "ARCH-001",
+            rel_path,
+            line,
+            subkind,
+            message,
+        },
+        diagnostics,
+    );
 }
 
 fn check_file_hygiene(
@@ -201,23 +215,33 @@ fn check_file_hygiene(
                 }
             }
             if z.profile == ZoneProfile::DomainModel {
-                for f in &analyzed.summary.pub_struct_pub_fields {
-                    push_diag(
-                        "DDD-001",
-                        rel_path,
-                        f.line,
-                        &format!("pub_field:{}.{}", f.struct_name, f.field_name),
-                        format!(
-                            "domain_model pub struct `{}` exposes pub field `{}`",
-                            f.struct_name, f.field_name
-                        ),
-                        diagnostics,
-                    );
-                }
+                check_domain_model_pub_fields(rel_path, analyzed, diagnostics);
             }
         }
     }
     check_use_globs_and_ironclad(rel_path, analyzed, policy, diagnostics);
+}
+
+fn check_domain_model_pub_fields(
+    rel_path: &str,
+    analyzed: &AnalyzedFile,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for f in &analyzed.summary.pub_struct_pub_fields {
+        push_diag(
+            ArchDiag {
+                rule_id: "DDD-001",
+                rel_path,
+                line: f.line,
+                subkind: &format!("pub_field:{}.{}", f.struct_name, f.field_name),
+                message: format!(
+                    "domain_model pub struct `{}` exposes pub field `{}`",
+                    f.struct_name, f.field_name
+                ),
+            },
+            diagnostics,
+        );
+    }
 }
 
 fn check_use_globs_and_ironclad(

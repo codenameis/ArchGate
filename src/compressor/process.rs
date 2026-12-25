@@ -239,22 +239,32 @@ pub(super) fn run_optional_ast_grep_failed(
     Ok(None)
 }
 
+pub(super) struct MutantsRunCtx<'a> {
+    pub(super) paths: &'a WorkspacePaths,
+    pub(super) diff_path: &'a Path,
+    pub(super) opts: &'a MutantsOptions,
+    pub(super) packages: &'a [String],
+}
+
 pub(super) fn execute_mutants_cmd(
-    paths: &WorkspacePaths,
-    diff_path: &Path,
+    ctx: &MutantsRunCtx<'_>,
     out_dir: &Path,
-    opts: &MutantsOptions,
     retry_filter: Option<&str>,
-    packages: &[String],
 ) -> Result<Vec<MutantOutcome>, CompressorError> {
-    execute_mutants_with(diff_path, out_dir, opts, retry_filter, |base_args| {
-        if packages.is_empty() {
-            return run_cmd_owned(paths, "cargo", base_args, None);
-        }
-        let mut args = base_args.to_vec();
-        append_mutants_package_args(&mut args, packages);
-        run_cmd_owned(paths, "cargo", &args, None)
-    })
+    execute_mutants_with(
+        ctx.diff_path,
+        out_dir,
+        ctx.opts,
+        retry_filter,
+        |base_args| {
+            if ctx.packages.is_empty() {
+                return run_cmd_owned(ctx.paths, "cargo", base_args, None);
+            }
+            let mut args = base_args.to_vec();
+            append_mutants_package_args(&mut args, ctx.packages);
+            run_cmd_owned(ctx.paths, "cargo", &args, None)
+        },
+    )
 }
 
 fn execute_mutants_with<F>(
@@ -368,26 +378,16 @@ fn build_mutants_cmd_args(
 }
 
 pub(super) fn retry_timed_out_mutants(
-    paths: &WorkspacePaths,
-    diff_path: &Path,
+    ctx: &MutantsRunCtx<'_>,
     tmp_root: &Path,
-    opts: &MutantsOptions,
     outcomes: &mut [MutantOutcome],
-    packages: &[String],
 ) -> Result<(), CompressorError> {
     for (idx, item) in outcomes.iter_mut().enumerate() {
         if item.status != MutantStatus::Timeout {
             continue;
         }
         let retry_dir = tmp_root.join(format!("retry_{idx}"));
-        let retried = execute_mutants_cmd(
-            paths,
-            diff_path,
-            &retry_dir,
-            opts,
-            Some(&item.function),
-            packages,
-        )?;
+        let retried = execute_mutants_cmd(ctx, &retry_dir, Some(&item.function))?;
         if let Some(updated) = retried.into_iter().find(|r| {
             r.file == item.file && r.function == item.function && r.replacement == item.replacement
         }) {

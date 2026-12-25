@@ -72,7 +72,16 @@ fn walk_items(
                 .visit_expr(&s.expr);
             }
             Item::Fn(f) if is_prod_fn(&f.attrs) => {
-                inspect_fn(rel_path, None, &f.sig, &f.block, str_fields, findings);
+                inspect_fn(
+                    &RmFnInput {
+                        rel_path,
+                        owner: None,
+                        sig: &f.sig,
+                        block: &f.block,
+                    },
+                    str_fields,
+                    findings,
+                );
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let owner = match &*imp.self_ty {
@@ -96,10 +105,12 @@ fn walk_items(
                         && is_prod_fn(&f.attrs)
                     {
                         inspect_fn(
-                            rel_path,
-                            Some(&owner),
-                            &f.sig,
-                            &f.block,
+                            &RmFnInput {
+                                rel_path,
+                                owner: Some(&owner),
+                                sig: &f.sig,
+                                block: &f.block,
+                            },
                             str_fields,
                             findings,
                         );
@@ -115,14 +126,24 @@ fn is_prod_fn(attrs: &[syn::Attribute]) -> bool {
     !attrs_have_cfg_test(attrs) && !attrs.iter().any(is_test_fn_attr)
 }
 
+struct RmFnInput<'a> {
+    rel_path: &'a str,
+    owner: Option<&'a str>,
+    sig: &'a syn::Signature,
+    block: &'a Block,
+}
+
 fn inspect_fn(
-    rel_path: &str,
-    owner: Option<&str>,
-    sig: &syn::Signature,
-    block: &Block,
+    input: &RmFnInput<'_>,
     str_fields: &BTreeMap<(String, String), bool>,
     findings: &mut Vec<SignalFinding>,
 ) {
+    let RmFnInput {
+        rel_path,
+        owner,
+        sig,
+        block,
+    } = *input;
     let mut sets = RmSets::default();
     for arg in &sig.inputs {
         if let FnArg::Typed(pt) = arg

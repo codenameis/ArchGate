@@ -32,22 +32,26 @@ where
 
     if ctx.c_ah.line < ctx.c_ab.line {
         if has_mut_in_window(
-            ctx.a_fact,
-            ctx.a_calls,
-            ctx.c_ah.line,
-            ctx.c_ab.line,
-            &a_read_targets,
+            &MutWindowQuery {
+                caller: ctx.a_fact,
+                caller_calls: ctx.a_calls,
+                after_line: ctx.c_ah.line,
+                before_line: ctx.c_ab.line,
+                read_targets: &a_read_targets,
+            },
             &lookup_fn,
         ) {
             return true;
         }
         let b_read_targets = call_read_targets(ctx.c_bh);
         if has_mut_in_window(
-            ctx.b_fact,
-            ctx.b_calls,
-            0,
-            ctx.c_bh.line,
-            &b_read_targets,
+            &MutWindowQuery {
+                caller: ctx.b_fact,
+                caller_calls: ctx.b_calls,
+                after_line: 0,
+                before_line: ctx.c_bh.line,
+                read_targets: &b_read_targets,
+            },
             &lookup_fn,
         ) {
             return true;
@@ -106,17 +110,25 @@ fn callee_mutates_targets(
     })
 }
 
-fn has_mut_in_window<'a, F>(
-    caller: &ProdFnFact,
-    caller_calls: &[(usize, &DirectCallFact)],
+struct MutWindowQuery<'a> {
+    caller: &'a ProdFnFact,
+    caller_calls: &'a [(usize, &'a DirectCallFact)],
     after_line: usize,
     before_line: usize,
-    read_targets: &BTreeSet<String>,
-    lookup_fn: &F,
-) -> bool
+    read_targets: &'a BTreeSet<String>,
+}
+
+fn has_mut_in_window<'a, F>(q: &MutWindowQuery<'_>, lookup_fn: &F) -> bool
 where
     F: Fn(usize) -> Option<&'a ProdFnFact>,
 {
+    let MutWindowQuery {
+        caller,
+        caller_calls,
+        after_line,
+        before_line,
+        read_targets,
+    } = *q;
     let direct_hit = caller.mut_profile.mut_events.iter().any(|ev| {
         ev.line > after_line
             && ev.line < before_line

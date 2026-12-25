@@ -35,11 +35,13 @@ pub(super) fn append_v61_hygiene(
             continue;
         }
         append_file_v61_hygiene(
-            rel_path,
-            analyzed,
-            &known_crates,
-            ctx.mod_idx,
-            ctx.scip_lookup,
+            &FileHygieneInput {
+                rel_path,
+                analyzed,
+                known_crates: &known_crates,
+                mod_idx: ctx.mod_idx,
+                scip_lookup: ctx.scip_lookup,
+            },
             findings,
         );
     }
@@ -50,14 +52,22 @@ pub(super) fn append_v61_hygiene(
     Ok(())
 }
 
-fn append_file_v61_hygiene(
-    rel_path: &str,
-    analyzed: &AnalyzedFile,
-    known_crates: &BTreeSet<String>,
-    mod_idx: &WorkspaceModIndex<'_>,
-    scip_lookup: Option<&ScipSymbolLookup<'_>>,
-    findings: &mut Vec<HygieneFinding>,
-) {
+struct FileHygieneInput<'a> {
+    rel_path: &'a str,
+    analyzed: &'a AnalyzedFile,
+    known_crates: &'a BTreeSet<String>,
+    mod_idx: &'a WorkspaceModIndex<'a>,
+    scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
+}
+
+fn append_file_v61_hygiene(input: &FileHygieneInput<'_>, findings: &mut Vec<HygieneFinding>) {
+    let FileHygieneInput {
+        rel_path,
+        analyzed,
+        known_crates,
+        mod_idx,
+        scip_lookup,
+    } = *input;
     for imp in &analyzed.summary.test_only_imports {
         let msg = if imp.is_late_use {
             format!(
@@ -264,7 +274,16 @@ fn append_duplicate_target_mods(
         }
         let lib_owned = collect_owned_mod_files(paths, ctx.graph, &lib_root);
         for bin_root in bin_roots {
-            scan_bin_duplicate_mods(paths, ctx, &lib_root, &lib_owned, &bin_root, findings);
+            scan_bin_duplicate_mods(
+                paths,
+                ctx,
+                &DupModRoots {
+                    lib_root: &lib_root,
+                    lib_owned: &lib_owned,
+                    bin_root: &bin_root,
+                },
+                findings,
+            );
         }
     }
 }
@@ -287,14 +306,23 @@ fn collect_owned_mod_files(
     owned
 }
 
+struct DupModRoots<'a> {
+    lib_root: &'a str,
+    lib_owned: &'a BTreeSet<String>,
+    bin_root: &'a str,
+}
+
 fn scan_bin_duplicate_mods(
     paths: &WorkspacePaths,
     ctx: &V61HygieneCtx<'_>,
-    lib_root: &str,
-    lib_owned: &BTreeSet<String>,
-    bin_root: &str,
+    roots: &DupModRoots<'_>,
     findings: &mut Vec<HygieneFinding>,
 ) {
+    let DupModRoots {
+        lib_root,
+        lib_owned,
+        bin_root,
+    } = *roots;
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::from([(bin_root.to_owned(), TargetModOrigin::CrateRoot)]);
     while let Some((rel, origin)) = queue.pop_front() {

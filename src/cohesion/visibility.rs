@@ -105,11 +105,13 @@ impl<'a> VisibilityStream<'a> {
         for (rel_path, candidates) in self.candidates_by_file {
             if let Some(doc_defs) = indexed.defs.get(&rel_path) {
                 score_file_candidates(
-                    &rel_path,
-                    candidates,
-                    &self.cfg_guarded_idents,
-                    doc_defs,
-                    &indexed,
+                    ScoreFileInput {
+                        rel_path: &rel_path,
+                        candidates,
+                        cfg_guarded_idents: &self.cfg_guarded_idents,
+                        doc_defs,
+                        consumers: &indexed,
+                    },
                     &mut out,
                 );
             }
@@ -138,14 +140,22 @@ fn extract_file_candidates(ast: &File) -> Vec<RestrictedCandidate> {
     candidates
 }
 
-fn score_file_candidates(
-    rel_path: &str,
+struct ScoreFileInput<'a> {
+    rel_path: &'a str,
     candidates: Vec<RestrictedCandidate>,
-    cfg_guarded_idents: &BTreeSet<String>,
-    doc_defs: &[(usize, String, ScipSymbolKey)],
-    consumers: &ScipConsumerIndex,
-    out: &mut VisibilityAnalysis,
-) {
+    cfg_guarded_idents: &'a BTreeSet<String>,
+    doc_defs: &'a [(usize, String, ScipSymbolKey)],
+    consumers: &'a ScipConsumerIndex,
+}
+
+fn score_file_candidates(input: ScoreFileInput<'_>, out: &mut VisibilityAnalysis) {
+    let ScoreFileInput {
+        rel_path,
+        candidates,
+        cfg_guarded_idents,
+        doc_defs,
+        consumers,
+    } = input;
     for cand in candidates {
         if cfg_guarded_idents.contains(&cand.name) {
             continue;

@@ -67,14 +67,13 @@ pub(super) fn extract_evasion_facts(ast: &syn::File, summary: &mut LocalAstSumma
             .or_insert(0) += 1;
     }
     let mut discards = DiscardList::new();
-    walk_prod_items(
-        &ast.items,
-        false,
-        &aliases,
-        &overloads,
+    let mut env = ProdWalkEnv {
+        aliases: &aliases,
+        overloads: &overloads,
         summary,
-        &mut discards,
-    );
+        discards: &mut discards,
+    };
+    walk_prod_items(&ast.items, false, &mut env);
     for (owner, fn_name, fact) in discards {
         if let Some(pf) = summary
             .prod_fns
@@ -90,20 +89,20 @@ pub(super) fn extract_evasion_facts(ast: &syn::File, summary: &mut LocalAstSumma
     }
 }
 
-fn walk_prod_items(
-    items: &[Item],
-    in_cfg: bool,
-    aliases: &AliasMap,
-    overloads: &OverloadMap,
-    summary: &mut LocalAstSummary,
-    discards: &mut DiscardList,
-) {
+struct ProdWalkEnv<'a> {
+    aliases: &'a AliasMap,
+    overloads: &'a OverloadMap,
+    summary: &'a mut LocalAstSummary,
+    discards: &'a mut DiscardList,
+}
+
+fn walk_prod_items(items: &[Item], in_cfg: bool, env: &mut ProdWalkEnv<'_>) {
     for item in items {
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
                     let next_cfg = in_cfg || attrs_have_non_test_cfg(&m.attrs);
-                    walk_prod_items(inner, next_cfg, aliases, overloads, summary, discards);
+                    walk_prod_items(inner, next_cfg, env);
                 }
             }
             Item::Struct(s) if !attrs_have_cfg_test(&s.attrs) => {
@@ -113,7 +112,7 @@ fn walk_prod_items(
                         if let Some(id) = &f.ident
                             && let Some(reason) = super::test_evasion::tuple_reason(&f.ty)
                         {
-                            summary.tuple_smuggles.push(TupleSmuggleFact {
+                            env.summary.tuple_smuggles.push(TupleSmuggleFact {
                                 symbol: format!("{sname}.{id}"),
                                 line: id.span().start().line,
                                 reason,
@@ -127,10 +126,10 @@ fn walk_prod_items(
                     owner: None,
                     is_trait: false,
                     in_cfg: in_cfg || attrs_have_non_test_cfg(&f.attrs),
-                    aliases,
-                    overloads,
+                    aliases: env.aliases,
+                    overloads: env.overloads,
                 };
-                inspect_fn(&ctx, &f.vis, &f.sig, &f.block, summary, discards);
+                inspect_fn(&ctx, &f.vis, &f.sig, &f.block, env);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let owner = type_leaf_ident(&imp.self_ty);
@@ -144,10 +143,10 @@ fn walk_prod_items(
                             owner: Some(&owner),
                             is_trait,
                             in_cfg: imp_cfg || attrs_have_non_test_cfg(&f.attrs),
-                            aliases,
-                            overloads,
+                            aliases: env.aliases,
+                            overloads: env.overloads,
                         };
-                        inspect_fn(&ctx, &f.vis, &f.sig, &f.block, summary, discards);
+                        inspect_fn(&ctx, &f.vis, &f.sig, &f.block, env);
                     }
                 }
             }
@@ -161,9 +160,10 @@ fn inspect_fn(
     vis: &Visibility,
     sig: &syn::Signature,
     block: &Block,
-    summary: &mut LocalAstSummary,
-    discards: &mut DiscardList,
+    env: &mut ProdWalkEnv<'_>,
 ) {
+    let summary = &mut *env.summary;
+    let discards = &mut *env.discards;
     let name = sig.ident.to_string();
     let line = sig.ident.span().start().line;
     let is_trait = ctx.is_trait;

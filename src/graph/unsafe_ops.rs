@@ -94,35 +94,47 @@ fn collect_items_unsafe_symbols(items: &[Item], out: &mut FileUnsafeSymbols) {
                 out.mut_statics.insert(s.ident.to_string());
             }
             Item::ForeignMod(fm) if !attrs_have_cfg_test(&fm.attrs) => {
-                for fi in &fm.items {
-                    if let ForeignItem::Fn(f) = fi {
-                        out.unsafe_free_fns.insert(f.sig.ident.to_string());
-                    } else if let ForeignItem::Static(s) = fi
-                        && matches!(s.mutability, StaticMutability::Mut(_))
-                    {
-                        out.mut_statics.insert(s.ident.to_string());
-                    }
-                }
+                collect_foreign_mod_symbols(&fm.items, out);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
-                for ii in &imp.items {
-                    if let ImplItem::Fn(f) = ii
-                        && f.sig.unsafety.is_some()
-                    {
-                        out.unsafe_methods.insert(f.sig.ident.to_string());
-                    }
-                }
+                collect_impl_unsafe_methods(&imp.items, out);
             }
             Item::Trait(tr) if !attrs_have_cfg_test(&tr.attrs) => {
-                for ti in &tr.items {
-                    if let TraitItem::Fn(f) = ti
-                        && f.sig.unsafety.is_some()
-                    {
-                        out.unsafe_methods.insert(f.sig.ident.to_string());
-                    }
-                }
+                collect_trait_unsafe_methods(&tr.items, out);
             }
             _ => {}
+        }
+    }
+}
+
+fn collect_foreign_mod_symbols(items: &[ForeignItem], out: &mut FileUnsafeSymbols) {
+    for fi in items {
+        if let ForeignItem::Fn(f) = fi {
+            out.unsafe_free_fns.insert(f.sig.ident.to_string());
+        } else if let ForeignItem::Static(s) = fi
+            && matches!(s.mutability, StaticMutability::Mut(_))
+        {
+            out.mut_statics.insert(s.ident.to_string());
+        }
+    }
+}
+
+fn collect_impl_unsafe_methods(items: &[ImplItem], out: &mut FileUnsafeSymbols) {
+    for ii in items {
+        if let ImplItem::Fn(f) = ii
+            && f.sig.unsafety.is_some()
+        {
+            out.unsafe_methods.insert(f.sig.ident.to_string());
+        }
+    }
+}
+
+fn collect_trait_unsafe_methods(items: &[TraitItem], out: &mut FileUnsafeSymbols) {
+    for ti in items {
+        if let TraitItem::Fn(f) = ti
+            && f.sig.unsafety.is_some()
+        {
+            out.unsafe_methods.insert(f.sig.ident.to_string());
         }
     }
 }

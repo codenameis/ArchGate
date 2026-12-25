@@ -28,14 +28,19 @@ pub(super) struct TruncateFileCtx<'a> {
     pub(super) struct_fields: &'a BTreeMap<(String, String), LocalType>,
 }
 
+pub(super) struct TruncateFnInput<'a> {
+    pub(super) owner: Option<&'a str>,
+    pub(super) sig: &'a syn::Signature,
+    pub(super) block: &'a Block,
+}
+
 pub(super) fn analyze_fn_truncate(
-    owner: Option<&str>,
-    sig: &syn::Signature,
-    block: &Block,
+    input: &TruncateFnInput<'_>,
     ctx: &TruncateFileCtx<'_>,
     findings: &mut Vec<SignalFinding>,
     skipped: &mut BTreeSet<String>,
 ) {
+    let TruncateFnInput { owner, sig, block } = *input;
     let mut vars = BTreeMap::new();
     for arg in &sig.inputs {
         if let FnArg::Typed(pt) = arg

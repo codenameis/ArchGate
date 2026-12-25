@@ -48,7 +48,16 @@ fn inspect_items(
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                analyze_fn_exprs(None, &f.sig, &f.block, ctx, findings, skipped);
+                analyze_fn_exprs(
+                    &super::truncate_signal::TruncateFnInput {
+                        owner: None,
+                        sig: &f.sig,
+                        block: &f.block,
+                    },
+                    ctx,
+                    findings,
+                    skipped,
+                );
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let owner = type_name_last(&imp.self_ty);
@@ -57,7 +66,16 @@ fn inspect_items(
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
-                        analyze_fn_exprs(Some(&owner), &f.sig, &f.block, ctx, findings, skipped);
+                        analyze_fn_exprs(
+                            &super::truncate_signal::TruncateFnInput {
+                                owner: Some(&owner),
+                                sig: &f.sig,
+                                block: &f.block,
+                            },
+                            ctx,
+                            findings,
+                            skipped,
+                        );
                     }
                 }
             }
@@ -68,7 +86,16 @@ fn inspect_items(
                         && !f.attrs.iter().any(is_test_fn_attr)
                         && let Some(blk) = &f.default
                     {
-                        analyze_fn_exprs(None, &f.sig, blk, ctx, findings, skipped);
+                        analyze_fn_exprs(
+                            &super::truncate_signal::TruncateFnInput {
+                                owner: None,
+                                sig: &f.sig,
+                                block: blk,
+                            },
+                            ctx,
+                            findings,
+                            skipped,
+                        );
                     }
                 }
             }
@@ -78,9 +105,7 @@ fn inspect_items(
 }
 
 fn analyze_fn_exprs(
-    owner: Option<&str>,
-    sig: &syn::Signature,
-    block: &Block,
+    input: &super::truncate_signal::TruncateFnInput<'_>,
     ctx: &TruncateFileCtx<'_>,
     findings: &mut Vec<SignalFinding>,
     skipped: &mut BTreeSet<String>,
@@ -90,8 +115,8 @@ fn analyze_fn_exprs(
         safe_early_return_lines: BTreeSet::new(),
         findings,
     }
-    .visit_block(block);
-    analyze_fn_truncate(owner, sig, block, ctx, findings, skipped);
+    .visit_block(input.block);
+    analyze_fn_truncate(input, ctx, findings, skipped);
 }
 
 struct CmdSwallowVisitor<'a> {

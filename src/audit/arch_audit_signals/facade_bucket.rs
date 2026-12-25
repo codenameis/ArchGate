@@ -236,40 +236,54 @@ fn collect_facade_items(
                 }
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
-                if let Some((_, tpath, _)) = &imp.trait_
-                    && let Some(tname) = tpath.segments.last().map(|s| s.ident.to_string())
-                {
-                    let self_name = type_leaf_name(&imp.self_ty);
-                    trait_impls.entry(tname).or_default().push(self_name);
-                }
+                record_trait_impl(imp, trait_impls);
             }
             Item::Struct(st) if !attrs_have_cfg_test(&st.attrs) => {
-                if let Fields::Named(named) = &st.fields {
-                    let mut exposed = 0_usize;
-                    let mut children = Vec::new();
-                    for f in &named.named {
-                        if !matches!(f.vis, Visibility::Inherited) {
-                            exposed += 1;
-                            let ty_name = type_leaf_name(&f.ty);
-                            if !ty_name.is_empty() {
-                                children.push(ty_name);
-                            }
-                        }
-                    }
-                    struct_defs.insert(
-                        st.ident.to_string(),
-                        StructBucketInfo {
-                            file: rel_path.to_owned(),
-                            line: st.ident.span().start().line,
-                            exposed_fields: exposed,
-                            child_types: children,
-                        },
-                    );
-                }
+                record_struct_bucket(rel_path, st, struct_defs);
             }
             _ => {}
         }
     }
+}
+
+fn record_trait_impl(imp: &syn::ItemImpl, trait_impls: &mut BTreeMap<String, Vec<String>>) {
+    if let Some((_, tpath, _)) = &imp.trait_
+        && let Some(tname) = tpath.segments.last().map(|s| s.ident.to_string())
+    {
+        let self_name = type_leaf_name(&imp.self_ty);
+        trait_impls.entry(tname).or_default().push(self_name);
+    }
+}
+
+fn record_struct_bucket(
+    rel_path: &str,
+    st: &syn::ItemStruct,
+    struct_defs: &mut BTreeMap<String, StructBucketInfo>,
+) {
+    let Fields::Named(named) = &st.fields else {
+        return;
+    };
+    let mut exposed = 0_usize;
+    let mut children = Vec::new();
+    for f in &named.named {
+        if matches!(f.vis, Visibility::Inherited) {
+            continue;
+        }
+        exposed += 1;
+        let ty_name = type_leaf_name(&f.ty);
+        if !ty_name.is_empty() {
+            children.push(ty_name);
+        }
+    }
+    struct_defs.insert(
+        st.ident.to_string(),
+        StructBucketInfo {
+            file: rel_path.to_owned(),
+            line: st.ident.span().start().line,
+            exposed_fields: exposed,
+            child_types: children,
+        },
+    );
 }
 
 pub(super) fn emit_facade_trait_signals(

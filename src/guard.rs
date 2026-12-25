@@ -161,11 +161,13 @@ pub fn run_pre_edit(
     });
     match pre_edit_rules::validate_edit_policies(
         paths,
-        &rel_key,
-        before_opt.as_deref(),
-        &after_content,
-        &current_head,
-        locks,
+        &pre_edit_rules::EditPolicyInput {
+            rel_key: &rel_key,
+            before_opt: before_opt.as_deref(),
+            after: &after_content,
+            current_head: &current_head,
+            locks,
+        },
     ) {
         Ok(()) => HookOutcome::allow(),
         Err(b) => HookOutcome::block(

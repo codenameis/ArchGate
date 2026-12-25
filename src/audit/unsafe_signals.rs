@@ -28,11 +28,13 @@ pub(super) fn collect_unsafe_signals(
         Some(ctx.vcs.changed_lines_by_file(paths, &target_unsafe_files)?)
     };
     append_unsafe_surface_signals(
-        graph,
-        mod_idx,
-        policy,
-        scope_files,
-        changed_lines.as_ref(),
+        &UnsafeSignalInput {
+            graph,
+            mod_idx,
+            policy,
+            scope_files,
+            changed_lines: changed_lines.as_ref(),
+        },
         findings,
     );
     Ok(unsafe_count)
@@ -71,14 +73,25 @@ fn collect_scoped_unsafe_files(
         .collect()
 }
 
+pub(super) struct UnsafeSignalInput<'a> {
+    pub(super) graph: &'a WorkspaceGraph,
+    pub(super) mod_idx: &'a WorkspaceModIndex<'a>,
+    pub(super) policy: &'a BoundariesPolicy,
+    pub(super) scope_files: Option<&'a BTreeSet<String>>,
+    pub(super) changed_lines: Option<&'a BTreeMap<String, BTreeSet<usize>>>,
+}
+
 pub(super) fn append_unsafe_surface_signals(
-    graph: &WorkspaceGraph,
-    mod_idx: &WorkspaceModIndex<'_>,
-    policy: &BoundariesPolicy,
-    scope_files: Option<&BTreeSet<String>>,
-    changed_lines: Option<&BTreeMap<String, BTreeSet<usize>>>,
+    input: &UnsafeSignalInput<'_>,
     findings: &mut Vec<SignalFinding>,
 ) {
+    let UnsafeSignalInput {
+        graph,
+        mod_idx,
+        policy,
+        scope_files,
+        changed_lines,
+    } = *input;
     if let Some(scope) = scope_files {
         append_diff_unsafe_signals(graph, scope, changed_lines, findings);
         return;

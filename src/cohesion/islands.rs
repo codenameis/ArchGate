@@ -276,25 +276,7 @@ fn collect_item_facts(item: &Item, facts: &mut ModuleAstFacts) {
             }
         }
         Item::Struct(s) if !attrs_have_cfg_test(&s.attrs) => {
-            if let Fields::Named(named) = &s.fields {
-                let mut has_priv = false;
-                for f in &named.named {
-                    if matches!(f.vis, Visibility::Inherited)
-                        && let Some(ident) = &f.ident
-                    {
-                        has_priv = true;
-                        facts.private_state_lines.insert(ident.span().start().line);
-                        facts.private_state_names.insert(ident.to_string());
-                    }
-                }
-                if has_priv {
-                    facts
-                        .private_state_lines
-                        .insert(s.ident.span().start().line);
-                    facts.private_state_names.insert(s.ident.to_string());
-                    facts.item_spans.push(span_lines(s));
-                }
-            }
+            collect_struct_state_facts(s, facts);
         }
         Item::Enum(e) if !attrs_have_cfg_test(&e.attrs) => {
             facts.item_spans.push(span_lines(e));
@@ -303,17 +285,44 @@ fn collect_item_facts(item: &Item, facts: &mut ModuleAstFacts) {
             facts.item_spans.push(span_lines(f));
         }
         Item::Impl(imp) => {
-            if attrs_have_cfg_test(&imp.attrs) || is_orphan_trait_impl(imp) {
-                facts.excluded_spans.push(span_lines(imp));
-            } else {
-                for ii in &imp.items {
-                    if let ImplItem::Fn(f) = ii {
-                        facts.item_spans.push(span_lines(f));
-                    }
-                }
-            }
+            collect_impl_state_facts(imp, facts);
         }
         _ => {}
+    }
+}
+
+fn collect_struct_state_facts(s: &syn::ItemStruct, facts: &mut ModuleAstFacts) {
+    let Fields::Named(named) = &s.fields else {
+        return;
+    };
+    let mut has_priv = false;
+    for f in &named.named {
+        if matches!(f.vis, Visibility::Inherited)
+            && let Some(ident) = &f.ident
+        {
+            has_priv = true;
+            facts.private_state_lines.insert(ident.span().start().line);
+            facts.private_state_names.insert(ident.to_string());
+        }
+    }
+    if has_priv {
+        facts
+            .private_state_lines
+            .insert(s.ident.span().start().line);
+        facts.private_state_names.insert(s.ident.to_string());
+        facts.item_spans.push(span_lines(s));
+    }
+}
+
+fn collect_impl_state_facts(imp: &syn::ItemImpl, facts: &mut ModuleAstFacts) {
+    if attrs_have_cfg_test(&imp.attrs) || is_orphan_trait_impl(imp) {
+        facts.excluded_spans.push(span_lines(imp));
+        return;
+    }
+    for ii in &imp.items {
+        if let ImplItem::Fn(f) = ii {
+            facts.item_spans.push(span_lines(f));
+        }
     }
 }
 

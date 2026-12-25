@@ -150,14 +150,25 @@ fn validate_escalation_edit(
     }
 }
 
+pub(super) struct EditPolicyInput<'a> {
+    pub(super) rel_key: &'a str,
+    pub(super) before_opt: Option<&'a str>,
+    pub(super) after: &'a str,
+    pub(super) current_head: &'a str,
+    pub(super) locks: LockPolicyFlags,
+}
+
 pub(super) fn validate_edit_policies(
     paths: &WorkspacePaths,
-    rel_key: &str,
-    before_opt: Option<&str>,
-    after: &str,
-    current_head: &str,
-    locks: LockPolicyFlags,
+    input: &EditPolicyInput<'_>,
 ) -> Result<(), PreEditBlock> {
+    let EditPolicyInput {
+        rel_key,
+        before_opt,
+        after,
+        current_head,
+        locks,
+    } = *input;
     if policy::classify_protected_path(rel_key) == ProtectedPathKind::Protected {
         return Err(block(
             "SCOPE-003",

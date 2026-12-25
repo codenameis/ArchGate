@@ -5,7 +5,8 @@ use crate::policy::{LayerRole, RattleDiagnostic, RattleExitCode, RattleGateConfi
 
 use super::super::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use super::body_antipattern_visitor::{
-    FLAG_ALLOW_PARSE, FLAG_IN_INIT_TCB, FLAG_IN_TCB, check_block_body_antipatterns,
+    BodyAntipatternInput, FLAG_ALLOW_PARSE, FLAG_IN_INIT_TCB, FLAG_IN_TCB,
+    check_block_body_antipatterns,
 };
 use super::{DiagMeta, RattleFileInput, RattleWorkspaceFacts, push_diag};
 
@@ -96,7 +97,7 @@ fn check_items(items: &[Item], ctx: &AntipatternCtx<'_>, out: &mut Vec<RattleDia
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                check_fn_antipatterns(&f.sig, &f.block, &f.vis, false, ctx, out);
+                ctx.check_fn(&f.sig, &f.block, &f.vis, false, out);
             }
             _ => {}
         }
@@ -179,7 +180,7 @@ fn check_impl_item(imp: &syn::ItemImpl, ctx: &AntipatternCtx<'_>, out: &mut Vec<
             && !attrs_have_cfg_test(&f.attrs)
             && !f.attrs.iter().any(is_test_fn_attr)
         {
-            check_fn_antipatterns(&f.sig, &f.block, &f.vis, is_parse_trait, ctx, out);
+            ctx.check_fn(&f.sig, &f.block, &f.vis, is_parse_trait, out);
         }
     }
 }
@@ -233,35 +234,39 @@ fn check_struct_antipatterns(
     }
 }
 
-fn check_fn_antipatterns(
-    sig: &syn::Signature,
-    block: &syn::Block,
-    vis: &Visibility,
-    is_parse_trait: bool,
-    ctx: &AntipatternCtx<'_>,
-    out: &mut Vec<RattleDiagnostic>,
-) {
-    let line = sig.span().start().line;
-    check_generic_bloat(sig, block, vis, ctx, out);
-    check_god_lock_params(sig, vis, ctx, out);
-    let mut mode_flags = 0u8;
-    if is_parse_trait || ctx.role == LayerRole::IngressParser {
-        mode_flags |= FLAG_ALLOW_PARSE;
+impl AntipatternCtx<'_> {
+    fn check_fn(
+        &self,
+        sig: &syn::Signature,
+        block: &syn::Block,
+        vis: &Visibility,
+        is_parse_trait: bool,
+        out: &mut Vec<RattleDiagnostic>,
+    ) {
+        let line = sig.span().start().line;
+        check_generic_bloat(sig, block, vis, self, out);
+        check_god_lock_params(sig, vis, self, out);
+        let mut mode_flags = 0u8;
+        if is_parse_trait || self.role == LayerRole::IngressParser {
+            mode_flags |= FLAG_ALLOW_PARSE;
+        }
+        if self.in_tcb {
+            mode_flags |= FLAG_IN_TCB;
+        }
+        if self.in_init_tcb {
+            mode_flags |= FLAG_IN_INIT_TCB;
+        }
+        check_block_body_antipatterns(
+            &BodyAntipatternInput {
+                rel_path: self.rel_path,
+                block,
+                line,
+                max_cap_hint: self.cfg.rust_antipatterns().max_capacity_hint_literal,
+                mode_flags,
+            },
+            out,
+        );
     }
-    if ctx.in_tcb {
-        mode_flags |= FLAG_IN_TCB;
-    }
-    if ctx.in_init_tcb {
-        mode_flags |= FLAG_IN_INIT_TCB;
-    }
-    check_block_body_antipatterns(
-        ctx.rel_path,
-        block,
-        line,
-        ctx.cfg.rust_antipatterns().max_capacity_hint_literal,
-        mode_flags,
-        out,
-    );
 }
 
 fn check_generic_bloat(

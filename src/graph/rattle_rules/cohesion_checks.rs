@@ -196,22 +196,42 @@ pub(super) fn check_banned_module_name(
     }
 }
 
-pub(super) fn check_file_cohesion(
-    file: &RattleFileInput<'_>,
-    ast: &File,
-    cfg: &RattleGateConfig,
-    facts: &RattleWorkspaceFacts,
-    (in_tcb, role): (bool, LayerRole),
-    out: &mut Vec<RattleDiagnostic>,
-) {
-    lint_attr_checks::check_lint_attributes(file.rel_path, ast, cfg, in_tcb, out);
-    if file.is_dedicated_test {
+pub(super) struct CohesionCheckCtx<'a> {
+    pub(super) file: &'a RattleFileInput<'a>,
+    pub(super) ast: &'a File,
+    pub(super) cfg: &'a RattleGateConfig,
+    pub(super) facts: &'a RattleWorkspaceFacts,
+    pub(super) in_tcb: bool,
+    pub(super) role: LayerRole,
+}
+
+pub(super) fn check_file_cohesion(ctx: &CohesionCheckCtx<'_>, out: &mut Vec<RattleDiagnostic>) {
+    lint_attr_checks::check_lint_attributes(ctx.file.rel_path, ctx.ast, ctx.cfg, ctx.in_tcb, out);
+    if ctx.file.is_dedicated_test {
         return;
     }
-    check_loc_and_fanout(file, ast, cfg, out);
-    tcb_lint_checks::check_tcb_and_unsafe(file.rel_path, file.source, ast, cfg, in_tcb, out);
-    encapsulation_checks::check_struct_fields_and_enums(file, ast, cfg, facts, role, out);
-    nesting_checks::check_nesting(file.rel_path, ast, cfg, out);
+    check_loc_and_fanout(ctx.file, ctx.ast, ctx.cfg, out);
+    tcb_lint_checks::check_tcb_and_unsafe(
+        &tcb_lint_checks::TcbCheckInput {
+            rel_path: ctx.file.rel_path,
+            source: ctx.file.source,
+            ast: ctx.ast,
+            cfg: ctx.cfg,
+            in_tcb: ctx.in_tcb,
+        },
+        out,
+    );
+    encapsulation_checks::check_struct_fields_and_enums(
+        &encapsulation_checks::EncapCheckInput {
+            file: ctx.file,
+            ast: ctx.ast,
+            cfg: ctx.cfg,
+            facts: ctx.facts,
+            role: ctx.role,
+        },
+        out,
+    );
+    nesting_checks::check_nesting(ctx.file.rel_path, ctx.ast, ctx.cfg, out);
 }
 
 fn check_loc_and_fanout(

@@ -14,22 +14,26 @@ const FLAG_ARITH: u8 = 1 << 4;
 const FLAG_CAP_HINT: u8 = 1 << 5;
 const FLAG_SEEN_MD_NEW: u8 = 1 << 7;
 
+pub(super) struct BodyAntipatternInput<'a> {
+    pub(super) rel_path: &'a str,
+    pub(super) block: &'a Block,
+    pub(super) line: usize,
+    pub(super) max_cap_hint: u64,
+    pub(super) mode_flags: u8,
+}
+
 pub(super) fn check_block_body_antipatterns(
-    rel_path: &str,
-    block: &Block,
-    line: usize,
-    max_cap_hint: u64,
-    mode_flags: u8,
+    input: &BodyAntipatternInput<'_>,
     out: &mut Vec<RattleDiagnostic>,
 ) {
     let mut visitor = BodyAntipatternVisitor {
-        rel_path,
-        max_cap_hint,
-        flags: mode_flags,
+        rel_path: input.rel_path,
+        max_cap_hint: input.max_cap_hint,
+        flags: input.mode_flags,
         seen_md_restore: false,
         out,
     };
-    visitor.visit_block(block);
+    visitor.visit_block(input.block);
     let dropped = (visitor.flags & FLAG_SEEN_MD_NEW) != 0;
     let in_init_tcb = (visitor.flags & FLAG_IN_INIT_TCB) != 0;
     if dropped && !visitor.seen_md_restore && !in_init_tcb {
@@ -38,8 +42,8 @@ pub(super) fn check_block_body_antipatterns(
             DiagMeta {
                 rule_id: "RG-RUST-005",
                 exit_code: RattleExitCode::ArchOrAntipattern.code(),
-                file: rel_path,
-                line,
+                file: input.rel_path,
+                line: input.line,
                 col: 1,
             },
             "ManuallyDrop::new without matching drop/into_inner outside init TCB",
@@ -86,7 +90,7 @@ impl BodyAntipatternVisitor<'_> {
                 {
                     return;
                 }
-                if val == 2 && self.has(FLAG_ARITH) {
+                if val == 2 && (self.has(FLAG_ARITH) || self.has(FLAG_COND)) {
                     return;
                 }
                 if self.has(FLAG_COND) || self.has(FLAG_ARITH) {
@@ -181,7 +185,7 @@ impl<'ast> Visit<'ast> for BodyAntipatternVisitor<'_> {
         self.set(FLAG_COND, true);
         self.visit_expr(&node.expr);
         for arm in &node.arms {
-            self.set(FLAG_COND, true);
+            self.set(FLAG_COND, !self.has(FLAG_ALLOW_PARSE));
             self.visit_pat(&arm.pat);
             if let Some((_, guard)) = &arm.guard {
                 self.visit_expr(guard);

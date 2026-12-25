@@ -95,7 +95,14 @@ fn collect_prod_fn_items(
             {
                 let fn_cfg = in_cfg || attrs_have_non_test_cfg(&f.attrs);
                 out.push(analyze_prod_fn(
-                    None, &f.vis, &f.sig, &f.block, aliases, fn_cfg,
+                    ProdFnNode {
+                        impl_ctx: None,
+                        vis: &f.vis,
+                        sig: &f.sig,
+                        block: &f.block,
+                        has_cfg_attr: fn_cfg,
+                    },
+                    aliases,
                 ));
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
@@ -109,12 +116,14 @@ fn collect_prod_fn_items(
                     {
                         let fn_cfg = imp_cfg || attrs_have_non_test_cfg(&f.attrs);
                         out.push(analyze_prod_fn(
-                            Some((owner.clone(), is_trait_impl)),
-                            &f.vis,
-                            &f.sig,
-                            &f.block,
+                            ProdFnNode {
+                                impl_ctx: Some((owner.clone(), is_trait_impl)),
+                                vis: &f.vis,
+                                sig: &f.sig,
+                                block: &f.block,
+                                has_cfg_attr: fn_cfg,
+                            },
                             aliases,
-                            fn_cfg,
                         ));
                     }
                 }
@@ -124,14 +133,22 @@ fn collect_prod_fn_items(
     }
 }
 
-fn analyze_prod_fn(
+struct ProdFnNode<'a> {
     impl_ctx: Option<(String, bool)>,
-    vis: &Visibility,
-    sig: &Signature,
-    block: &Block,
-    aliases: &FsImportAliases,
+    vis: &'a Visibility,
+    sig: &'a Signature,
+    block: &'a Block,
     has_cfg_attr: bool,
-) -> ProdFnFact {
+}
+
+fn analyze_prod_fn(node: ProdFnNode<'_>, aliases: &FsImportAliases) -> ProdFnFact {
+    let ProdFnNode {
+        impl_ctx,
+        vis,
+        sig,
+        block,
+        has_cfg_attr,
+    } = node;
     let (owner_type, is_trait_impl) = impl_ctx.map_or((None, false), |(o, t)| (Some(o), t));
     let is_pub = matches!(vis, Visibility::Public(_));
     let mut params = Vec::new();

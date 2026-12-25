@@ -137,29 +137,7 @@ fn collect_items_facts(
                 }
             }
             Item::Struct(s) if !attrs_have_cfg_test(&s.attrs) => {
-                if let Fields::Named(named) = &s.fields {
-                    let mut priv_f = BTreeSet::new();
-                    let mut all_f = BTreeSet::new();
-                    for field in &named.named {
-                        if let Some(id) = &field.ident {
-                            let name = id.to_string();
-                            all_f.insert(name.clone());
-                            if !matches!(field.vis, Visibility::Public(_)) {
-                                priv_f.insert(name);
-                            }
-                        }
-                    }
-                    if !priv_f.is_empty() {
-                        structs.insert(
-                            s.ident.to_string(),
-                            StructDefInfo {
-                                line: s.ident.span().start().line,
-                                private_fields: priv_f,
-                                all_fields: all_f,
-                            },
-                        );
-                    }
-                }
+                collect_struct_def_info(s, &mut structs);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) && imp.trait_.is_none() => {
                 if let Some(name) = impl_type_name(&imp.self_ty) {
@@ -174,22 +152,7 @@ fn collect_items_facts(
         let Some(impls) = impl_groups.get(&struct_name) else {
             continue;
         };
-        let mut methods = BTreeMap::new();
-        for imp in impls {
-            for ii in &imp.items {
-                let ImplItem::Fn(f) = ii else { continue };
-                let Some(rec) = f.sig.receiver() else {
-                    continue;
-                };
-                if rec.mutability.is_none()
-                    || is_simple_setter_or_builder(&f.sig, &f.block, &struct_name)
-                {
-                    continue;
-                }
-                let eff = collect_method_effects(&f.block, &def_info, idx, scip_doc);
-                methods.insert(f.sig.ident.to_string(), eff);
-            }
-        }
+        let methods = collect_struct_methods(&struct_name, &def_info, impls, idx, scip_doc);
         if methods.len() >= 2 {
             out.push(StructWriteFacts {
                 file: rel_path.to_owned(),
@@ -200,6 +163,59 @@ fn collect_items_facts(
             });
         }
     }
+}
+
+fn collect_struct_def_info(s: &syn::ItemStruct, structs: &mut BTreeMap<String, StructDefInfo>) {
+    let Fields::Named(named) = &s.fields else {
+        return;
+    };
+    let mut priv_f = BTreeSet::new();
+    let mut all_f = BTreeSet::new();
+    for field in &named.named {
+        if let Some(id) = &field.ident {
+            let name = id.to_string();
+            all_f.insert(name.clone());
+            if !matches!(field.vis, Visibility::Public(_)) {
+                priv_f.insert(name);
+            }
+        }
+    }
+    if !priv_f.is_empty() {
+        structs.insert(
+            s.ident.to_string(),
+            StructDefInfo {
+                line: s.ident.span().start().line,
+                private_fields: priv_f,
+                all_fields: all_f,
+            },
+        );
+    }
+}
+
+fn collect_struct_methods(
+    struct_name: &str,
+    def_info: &StructDefInfo,
+    impls: &[&syn::ItemImpl],
+    idx: &WritePartitionIndex<'_>,
+    scip_doc: Option<&ScipDocument>,
+) -> BTreeMap<String, MutMethodEffects> {
+    let mut methods = BTreeMap::new();
+    for imp in impls {
+        for ii in &imp.items {
+            let ImplItem::Fn(f) = ii else { continue };
+            let Some(rec) = f.sig.receiver() else {
+                continue;
+            };
+            if rec.mutability.is_none()
+                || is_simple_setter_or_builder(&f.sig, &f.block, struct_name)
+            {
+                continue;
+            }
+            let eff = collect_method_effects(&f.block, def_info, idx, scip_doc);
+            methods.insert(f.sig.ident.to_string(), eff);
+        }
+    }
+    methods
 }
 
 fn collect_method_effects(

@@ -191,14 +191,14 @@ pub fn run_rattle_review_with_base(
         Err(early_out) => return Ok(early_out),
     };
     let any_escalated = slm_records.iter().any(|r| r.escalated);
-    let packet = assemble_review_packet(
+    let packet = assemble_review_packet(&ReviewPacketInput {
         paths,
-        &cfg,
+        cfg: &cfg,
         base_ref_override,
         target_files,
         specs_checked,
-        (slm_status, slm_records, mut_summary, sig_dict, biz_units),
-    );
+        payload: (slm_status, slm_records, mut_summary, sig_dict, biz_units),
+    });
     if let Some(dir) = &opts.emit_packet_dir {
         write_packet_bundle(dir, &packet)?;
     }
@@ -219,15 +219,22 @@ type PacketPayload = (
     Vec<BusinessLogicUnit>,
 );
 
-fn assemble_review_packet(
-    paths: &WorkspacePaths,
-    cfg: &RattleGateConfig,
-    base_ref_override: Option<&str>,
+struct ReviewPacketInput<'a> {
+    paths: &'a WorkspacePaths,
+    cfg: &'a RattleGateConfig,
+    base_ref_override: Option<&'a str>,
     target_files: BTreeSet<String>,
     specs_checked: Vec<String>,
     payload: PacketPayload,
-) -> FrontierReviewPacket {
-    let (slm_status, slm_records, mut_summary, sig_dict, biz_units) = payload;
+}
+
+fn assemble_review_packet(input: &ReviewPacketInput<'_>) -> FrontierReviewPacket {
+    let paths = input.paths;
+    let cfg = input.cfg;
+    let base_ref_override = input.base_ref_override;
+    let target_files = input.target_files.clone();
+    let specs_checked = input.specs_checked.clone();
+    let (slm_status, slm_records, mut_summary, sig_dict, biz_units) = input.payload.clone();
     let head_oid = paths.read_head_oid().unwrap_or_else(|_| "nogit".to_owned());
     let lock_sha = trust_lock::load_trust_lock(&paths.root, cfg)
         .ok()

@@ -318,11 +318,13 @@ fn inspect_ironclad_attrs(
             );
         } else if path_str == "expect" || path_str.ends_with("::expect") {
             validate_expect_meta(
-                style,
-                line,
-                meta,
-                scope,
-                allow_router_too_many_lines,
+                &ExpectMetaInput {
+                    style,
+                    line,
+                    meta,
+                    scope,
+                    allow_router_too_many_lines,
+                },
                 violations,
             );
         }
@@ -368,14 +370,22 @@ fn parse_lint_list(meta: &Meta, check_reason: bool) -> Option<(bool, Vec<String>
     ok.is_ok().then_some((has_reason, lint_paths))
 }
 
-fn validate_expect_meta(
+struct ExpectMetaInput<'a> {
     style: AttrStyle,
     line: usize,
-    meta: &Meta,
+    meta: &'a Meta,
     scope: ExpectScope,
     allow_router_too_many_lines: bool,
-    violations: &mut Vec<RuleViolation>,
-) {
+}
+
+fn validate_expect_meta(input: &ExpectMetaInput<'_>, violations: &mut Vec<RuleViolation>) {
+    let ExpectMetaInput {
+        style,
+        line,
+        meta,
+        scope,
+        allow_router_too_many_lines,
+    } = *input;
     if matches!(style, AttrStyle::Inner(_)) {
         push_rule(
             violations,

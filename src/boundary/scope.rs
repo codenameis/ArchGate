@@ -8,14 +8,26 @@ use crate::policy::{self, Diagnostic, FileRole, Severity};
 use crate::vcs::{VcsBackend, VcsError};
 use crate::workspace::{LockPolicyFlags, WorkspacePaths};
 
+pub(super) struct ScopeIntegrityInput<'a> {
+    pub(super) paths: &'a WorkspacePaths,
+    pub(super) vcs: &'a VcsBackend,
+    pub(super) graph: &'a WorkspaceGraph,
+    pub(super) dirty_files: &'a BTreeSet<String>,
+    pub(super) effective_locks: LockPolicyFlags,
+    pub(super) check_all_ast_rules: bool,
+}
+
 pub(super) fn check_scope_and_integrity(
-    paths: &WorkspacePaths,
-    vcs: &VcsBackend,
-    graph: &WorkspaceGraph,
-    dirty_files: &BTreeSet<String>,
-    effective_locks: LockPolicyFlags,
-    check_all_ast_rules: bool,
+    input: &ScopeIntegrityInput<'_>,
 ) -> Result<Vec<Diagnostic>, VcsError> {
+    let ScopeIntegrityInput {
+        paths,
+        vcs,
+        graph,
+        dirty_files,
+        effective_locks,
+        check_all_ast_rules,
+    } = *input;
     let mut diagnostics = Vec::new();
 
     for (rel_path, analyzed) in &graph.files {

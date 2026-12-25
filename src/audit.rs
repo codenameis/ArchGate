@@ -232,10 +232,12 @@ pub(crate) fn run_audit_with_ctx(
         },
     };
     execute_audit_core(
-        paths,
-        opts,
-        ctx,
-        &graph,
+        &AuditCoreEnv {
+            paths,
+            opts,
+            ctx,
+            graph: &graph,
+        },
         &AuditScope {
             prod: dirty_prod.as_ref(),
             all: dirty_all.as_ref(),
@@ -259,10 +261,12 @@ pub fn run_audit_with_scip(
         return report::build_zero_touched_result(opts.format);
     };
     execute_audit_core(
-        paths,
-        opts,
-        &ctx,
-        &graph,
+        &AuditCoreEnv {
+            paths,
+            opts,
+            ctx: &ctx,
+            graph: &graph,
+        },
         &AuditScope {
             prod: dirty_prod.as_ref(),
             all: dirty_all.as_ref(),
@@ -292,33 +296,98 @@ struct AuditScipExec<'a> {
 
 pub(in crate::audit) use prod_stream::stream_prod_files;
 
+struct AuditCoreEnv<'a> {
+    paths: &'a WorkspacePaths,
+    opts: &'a AuditOptions,
+    ctx: &'a WorkspaceContext,
+    graph: &'a WorkspaceGraph,
+}
+
+struct HygieneCollectCtx<'a> {
+    env: &'a AuditCoreEnv<'a>,
+    policy: &'a policy::BoundariesPolicy,
+    mod_idx: &'a mod_index::WorkspaceModIndex<'a>,
+    scip_lookup: Option<&'a scip::ScipSymbolLookup<'a>>,
+    vis_leaks: &'a [crate::cohesion::VisibilityLeakFinding],
+    restricted_mods: &'a std::collections::BTreeMap<String, String>,
+    scope: &'a AuditScope<'a>,
+}
+
+fn collect_hygiene_findings(
+    c: &HygieneCollectCtx<'_>,
+) -> Result<Vec<hygiene::HygieneFinding>, AuditError> {
+    let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
+        paths: c.env.paths,
+        vcs: &c.env.ctx.vcs,
+        graph: c.env.graph,
+        visibility_leaks: c.vis_leaks,
+        restricted_mods: c.restricted_mods,
+        scope_files: c.scope.prod,
+        now_unix_secs: c
+            .env
+            .opts
+            .now_unix_secs
+            .unwrap_or_else(report::current_unix_seconds),
+        git_mode: c.env.opts.git_mode,
+        policy_mode: c.policy.policy_mode,
+    })?;
+    hygiene_rules::append_v61_hygiene(
+        c.env.paths,
+        &hygiene_rules::V61HygieneCtx {
+            graph: c.env.graph,
+            metadata: &c.env.ctx.metadata,
+            mod_idx: c.mod_idx,
+            scip_lookup: c.scip_lookup,
+            scope_files: c.scope.prod,
+        },
+        &mut hygiene,
+    )?;
+    report::append_v03_hygiene(
+        c.env.paths,
+        &c.env.ctx.metadata,
+        c.env.graph,
+        c.scope.all,
+        &mut hygiene,
+    );
+    hygiene.sort_by(|a, b| {
+        (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
+    });
+    Ok(hygiene)
+}
+
 fn execute_audit_core(
-    paths: &WorkspacePaths,
-    opts: &AuditOptions,
-    ctx: &WorkspaceContext,
-    graph: &WorkspaceGraph,
+    env: &AuditCoreEnv<'_>,
     scope: &AuditScope<'_>,
     scip_exec: AuditScipExec<'_>,
 ) -> Result<AuditResult, AuditError> {
-    let (scope_files, all_dirty) = (scope.prod, scope.all);
+    let AuditCoreEnv {
+        paths,
+        opts,
+        ctx,
+        graph,
+    } = *env;
     let policy = baseline::load_policy_with_metadata(paths, &ctx.metadata)?;
     let mod_idx = mod_index::WorkspaceModIndex::new(paths, graph, &ctx.metadata);
     let scip_lookup = scip_exec.index.map(scip::ScipSymbolLookup::new);
     let scip_pair = scip_exec.index.zip(scip_lookup.as_ref());
     let (cohesion_rep, restricted_mods, mut signals, extra_skipped) =
-        stream_prod_files(paths, graph, &mod_idx, scope_files, scip_pair);
-    graph_signals::append_graph_signals(graph, &mod_idx, scope_files, &mut signals);
-    report::append_graph_cqs_and_test_locks(graph, scope_files, &mut signals);
+        stream_prod_files(paths, graph, &mod_idx, scope.prod, scip_pair);
+    graph_signals::append_graph_signals(graph, &mod_idx, scope.prod, &mut signals);
+    report::append_graph_cqs_and_test_locks(graph, scope.prod, &mut signals);
     arch_audit_signals::append_workspace_audit_signals(
         paths,
         &ctx.metadata,
         graph,
-        all_dirty,
+        scope.all,
         &mut signals,
     );
-    let sig_scope = (&mod_idx, &policy, scope_files);
-    let unsafe_count =
-        unsafe_signals::collect_unsafe_signals(paths, ctx, graph, sig_scope, &mut signals)?;
+    let unsafe_count = unsafe_signals::collect_unsafe_signals(
+        paths,
+        ctx,
+        graph,
+        (&mod_idx, &policy, scope.prod),
+        &mut signals,
+    )?;
     signals::sort_signals(&mut signals);
     signals.dedup();
     let hist_opts = GitHistoryOptions {
@@ -329,56 +398,36 @@ fn execute_audit_core(
     let history = git_history::collect_git_history_with_vcs(paths, &ctx.vcs, &hist_opts)?;
     let coh003 = baseline::extract_coh003_pairs(&cohesion_rep.findings);
     let shotgun =
-        shotgun::analyze_shotgun(paths, &ctx.metadata, graph, &history, &coh003, scope_files);
-    let mut hygiene = hygiene::analyze_hygiene(&hygiene::HygieneInput {
-        paths,
-        vcs: &ctx.vcs,
-        graph,
-        visibility_leaks: &cohesion_rep.visibility_leaks,
+        shotgun::analyze_shotgun(paths, &ctx.metadata, graph, &history, &coh003, scope.prod);
+    let hygiene = collect_hygiene_findings(&HygieneCollectCtx {
+        env,
+        policy: &policy,
+        mod_idx: &mod_idx,
+        scip_lookup: scip_lookup.as_ref(),
+        vis_leaks: &cohesion_rep.visibility_leaks,
         restricted_mods: &restricted_mods,
-        scope_files,
-        now_unix_secs: opts
-            .now_unix_secs
-            .unwrap_or_else(report::current_unix_seconds),
-        git_mode: opts.git_mode,
-        policy_mode: policy.policy_mode,
+        scope,
     })?;
-    hygiene_rules::append_v61_hygiene(
+    let collected = report::CollectedAuditFindings {
+        cohesion: cohesion_rep.findings,
+        shotgun,
+        hygiene,
+        signals,
+        unsafe_count,
+        skipped: report::merge_skipped(scip_exec.skipped, extra_skipped),
+        policy_mode: policy.policy_mode,
+        git_status: history.status,
+    };
+    let fin = report::FinalizeCtx {
         paths,
-        &hygiene_rules::V61HygieneCtx {
-            graph,
-            metadata: &ctx.metadata,
-            mod_idx: &mod_idx,
-            scip_lookup: scip_lookup.as_ref(),
-            scope_files,
-        },
-        &mut hygiene,
-    )?;
-    report::append_v03_hygiene(paths, &ctx.metadata, graph, all_dirty, &mut hygiene);
-    hygiene.sort_by(|a, b| {
-        (&a.kind, &a.file, a.line, &a.symbol).cmp(&(&b.kind, &b.file, b.line, &b.symbol))
-    });
-    report::finalize_audit_report(
-        &report::FinalizeCtx {
-            paths,
-            opts,
-            vcs: &ctx.vcs,
-            hist_opts: &hist_opts,
-            scip_label: scip_exec.label,
-            policy: &policy,
-            today: policy::today_ymd_utc(),
-        },
-        report::CollectedAuditFindings {
-            cohesion: cohesion_rep.findings,
-            shotgun,
-            hygiene,
-            signals,
-            unsafe_count,
-            skipped: report::merge_skipped(scip_exec.skipped, extra_skipped),
-            policy_mode: policy.policy_mode,
-            git_status: history.status,
-        },
-    )
+        opts,
+        vcs: &ctx.vcs,
+        hist_opts: &hist_opts,
+        scip_label: scip_exec.label,
+        policy: &policy,
+        today: policy::today_ymd_utc(),
+    };
+    report::finalize_audit_report(&fin, collected)
 }
 
 #[cfg(test)]

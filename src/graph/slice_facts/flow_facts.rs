@@ -262,14 +262,25 @@ fn collect_returns_idents(block: &Block, out: &mut BTreeSet<String>) {
     RetIdV(out).visit_block(block);
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SliceWindow {
+    pub(super) fn_start: usize,
+    pub(super) fn_end: usize,
+    pub(super) target_line: usize,
+    pub(super) max_lines: usize,
+}
+
 pub(super) fn build_centered_slice(
     rel_path: &str,
     lines: &[&str],
-    fn_start: usize,
-    fn_end: usize,
-    target_line: usize,
-    max_lines: usize,
+    win: SliceWindow,
 ) -> NumberedCodeSlice {
+    let SliceWindow {
+        fn_start,
+        fn_end,
+        target_line,
+        max_lines,
+    } = win;
     let total = lines.len().max(1);
     let s = fn_start.max(1).min(total);
     let e = fn_end.min(total).max(s);
@@ -298,7 +309,7 @@ fn build_slice_range(rel_path: &str, lines: &[&str], s: usize, e: usize) -> Numb
     }
 }
 
-pub(super) fn is_mutating_method(m: &str) -> bool {
+pub(in crate::graph) fn is_mutating_method(m: &str) -> bool {
     matches!(
         m,
         "push" | "pop" | "insert" | "remove" | "clear" | "retain" | "extend" | "swap"

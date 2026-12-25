@@ -658,3 +658,70 @@ fn rattle_reg_mermaid_layer_dag_review_gate_and_deep_flow_timeout() {
         FlowError::Timeout(150)
     ));
 }
+
+#[test]
+fn rattle_reg_precision_tuning_zero_false_positives() {
+    use archgate::compressor::clippy_force::parse_clippy_json_to_rattle;
+    use archgate::graph::rattle_rules::{
+        RattleFileInput, check_file_rattle_rules_with_context, check_workspace_data_clumps,
+        collect_workspace_facts,
+    };
+    use archgate::policy::parse_rattle_gate_toml;
+    use std::collections::BTreeSet;
+
+    let dup_jsonl = concat!(
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"code\":{\"code\":\"clippy::too_many_arguments\"},\"message\":\"too many (6/5)\",\"spans\":[{\"file_name\":\"src/a.rs\",\"line_start\":10,\"column_start\":1,\"is_primary\":true}]}}\n",
+        "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"code\":{\"code\":\"clippy::too_many_arguments\"},\"message\":\"too many (6/5)\",\"spans\":[{\"file_name\":\"src/a.rs\",\"line_start\":10,\"column_start\":1,\"is_primary\":true}]}}\n",
+    );
+    assert_eq!(parse_clippy_json_to_rattle(dup_jsonl).len(), 1);
+
+    let cfg = parse_rattle_gate_toml(
+        "[[layers]]\nname = \"parsers\"\nmodules = [\"ingress\"]\nrole = \"ingress_parser\"\n",
+    )
+    .unwrap();
+    let sub_parser = RattleFileInput {
+        rel_path: "src/ingress/decoder.rs",
+        crate_name: "demo",
+        source: concat!(
+            "const PROTO_TAG: &str = \"MAGIC_HDR\";\n",
+            "pub fn decode(code: u8) -> bool { match code { 10 | 11 | 12 => true, _ => false } }\n",
+            "pub fn has_pair(items: &[u8]) -> bool { items.len() >= 2 }\n",
+            "pub fn is_magic(s: &str) -> bool { s == \"MAGIC_HDR\" }\n",
+            "pub fn sniff_bad(s: &str) -> bool { s == \"secret_case\" }\n",
+            "pub fn loop_pred(items: &[u8]) -> bool { for &x in items { if x == 1 { return true; } } false }\n",
+            "pub fn real_stub(x: u32) -> u32 { let _y = x + 1; 0 }\n",
+            "pub fn sink_pass(v: u32, out: &mut Vec<u32>) { sink_mid(v, out); }\n",
+            "fn sink_mid(v: u32, out: &mut Vec<u32>) { out.push(v); }\n",
+            "pub fn hop0(raw: u32) { hop1(raw); }\n",
+            "fn hop1(raw: u32) { hop2(raw); }\n",
+            "fn hop2(raw: u32) { let _ = raw + 1; }\n",
+            "pub fn cross0(a: u32, b: u32) { cross1(a, b); }\n",
+            "fn cross1(x: u32, y: u32) { cross2(y, 0); let _ = x + 1; }\n",
+            "fn cross2(p: u32, q: u32) { let _ = p + q; }\n",
+            "#[cfg(test)]\nmod tests {\n",
+            "#[test]\nfn t() { let inp = \"secret_case\"; assert!(!super::is_magic(\"not_expected_err\")); assert!(super::sniff_bad(inp)); }\n",
+            "}\n",
+        ),
+        is_dedicated_test: false,
+        is_workspace_lib_or_mod: true,
+    };
+    let facts = collect_workspace_facts(std::slice::from_ref(&sub_parser), &cfg);
+    let added: BTreeSet<usize> = (1..=30).collect();
+    let diags = check_file_rattle_rules_with_context(&sub_parser, &cfg, &facts, Some(&added), None);
+    let clumps = check_workspace_data_clumps(&cfg, &facts);
+
+    let has = |list: &[archgate::policy::RattleDiagnostic], r: &str, s: &str| {
+        list.iter()
+            .any(|d| d.rule_id == r && (s.is_empty() || d.message.contains(s)))
+    };
+    assert!(!has(&diags, "RG-RUST-004", ""));
+    assert!(!has(&diags, "RG-RUST-001", ""));
+    assert!(has(&diags, "RG-HACK-004", "real_stub"));
+    assert!(!has(&diags, "RG-HACK-004", "loop_pred"));
+    assert!(has(&diags, "RG-HACK-003", "secret_case"));
+    assert!(!has(&diags, "RG-HACK-003", "MAGIC_HDR"));
+    assert!(has(&clumps, "RG-COH-005", "hop0"));
+    assert!(!has(&clumps, "RG-COH-005", "sink_pass"));
+    assert!(has(&clumps, "RG-COH-005", "'b'"));
+    assert!(!has(&clumps, "RG-COH-005", "'a'"));
+}

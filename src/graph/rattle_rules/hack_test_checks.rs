@@ -29,7 +29,9 @@ pub(super) fn check_file_hacks_and_tests(ctx: &HackCheckCtx<'_>, out: &mut Vec<R
         check_prod_items_stubs(ctx, &ctx.ast.items, out);
         if let Some(lines) = ctx.diff_added_lines {
             for (lit, line, col) in collect_diff_prod_branch_literals(ctx.file.source, lines) {
-                if let Some((tf, tl)) = ctx.facts.test_literals.get(&lit) {
+                if !ctx.facts.prod_const_literals.contains(&lit)
+                    && let Some((tf, tl)) = ctx.facts.test_literals.get(&lit)
+                {
                     push_diag(
                         out,
                         DiagMeta {
@@ -175,6 +177,15 @@ fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
     if returns.is_empty() {
         return false;
     }
+    let mut ctrl_and_mut_ids = BTreeSet::new();
+    collect_control_and_mut_idents(block, &mut ctrl_and_mut_ids);
+    let expanded_ctrl = expand_deps(&ctrl_and_mut_ids, &local_deps);
+    if expanded_ctrl
+        .iter()
+        .any(|id| param_set.contains(id.as_str()))
+    {
+        return false;
+    }
     returns.iter().all(|expr| {
         if !expr_is_default_or_const(expr) {
             return false;
@@ -186,14 +197,65 @@ fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
     })
 }
 
+fn collect_control_and_mut_idents(block: &Block, out: &mut BTreeSet<String>) {
+    struct ControlAndMutVisitor<'a>(&'a mut BTreeSet<String>);
+    impl<'ast> Visit<'ast> for ControlAndMutVisitor<'_> {
+        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+            collect_expr_idents(&node.cond, self.0);
+            visit::visit_expr_if(self, node);
+        }
+        fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+            collect_expr_idents(&node.cond, self.0);
+            visit::visit_expr_while(self, node);
+        }
+        fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+            collect_expr_idents(&node.expr, self.0);
+            visit::visit_expr_match(self, node);
+        }
+        fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+            collect_expr_idents(&node.expr, self.0);
+            visit::visit_expr_for_loop(self, node);
+        }
+        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+            collect_expr_idents(&node.left, self.0);
+            visit::visit_expr_assign(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let m = node.method.to_string();
+            if crate::graph::slice_facts::is_mutating_method(&m) {
+                collect_expr_idents(&node.receiver, self.0);
+            }
+            visit::visit_expr_method_call(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            for arg in &node.args {
+                if let Expr::Reference(r) = arg
+                    && r.mutability.is_some()
+                {
+                    collect_expr_idents(&r.expr, self.0);
+                }
+            }
+            visit::visit_expr_call(self, node);
+        }
+    }
+    ControlAndMutVisitor(out).visit_block(block);
+}
+
 fn expand_deps(
     direct: &BTreeSet<String>,
     local_deps: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeSet<String> {
     let mut out = direct.clone();
-    for id in direct {
-        if let Some(sub) = local_deps.get(id) {
-            out.extend(sub.iter().cloned());
+    loop {
+        let prev = out.len();
+        let snapshot: Vec<String> = out.iter().cloned().collect();
+        for id in snapshot {
+            if let Some(sub) = local_deps.get(&id) {
+                out.extend(sub.iter().cloned());
+            }
+        }
+        if out.len() == prev {
+            break;
         }
     }
     out

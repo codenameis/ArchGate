@@ -112,11 +112,13 @@ pub fn verify_trust_substrate(
         Err(msg) => {
             push_trust(
                 &mut out,
-                "RG-TRUST-001",
-                &cfg.workspace().lock_file,
-                1,
-                msg,
-                "re-seal trust substrate via human operator 'rattle-gate trust-lock'",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: &cfg.workspace().lock_file,
+                    line: 1,
+                    message: msg,
+                    fix: "re-seal trust substrate via human operator 'rattle-gate trust-lock'",
+                },
             );
             return out;
         }
@@ -137,12 +139,15 @@ pub fn verify_trust_substrate(
         if head_had_lock || has_specs {
             push_trust(
                 &mut out,
-                "RG-TRUST-001",
-                &cfg.workspace().lock_file,
-                1,
-                "trust lock missing or deleted while protected specs or baseline lock exist"
-                    .to_owned(),
-                "restore .rattle-gate/trust.lock or re-seal via human operator 'archgate trust-lock'",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: &cfg.workspace().lock_file,
+                    line: 1,
+                    message:
+                        "trust lock missing or deleted while protected specs or baseline lock exist"
+                            .to_owned(),
+                    fix: "restore .rattle-gate/trust.lock or re-seal via human operator 'archgate trust-lock'",
+                },
             );
         }
     }
@@ -164,11 +169,13 @@ pub fn verify_trust_substrate(
                 Err(err) => {
                     push_trust(
                         &mut out,
-                        "RG-TRUST-001",
-                        rel,
-                        1,
-                        format!("failed to read baseline test file from VCS: {err}"),
-                        "ensure VCS baseline is readable before running verification",
+                        TrustDiag {
+                            rule_id: "RG-TRUST-001",
+                            file: rel,
+                            line: 1,
+                            message: format!("failed to read baseline test file from VCS: {err}"),
+                            fix: "ensure VCS baseline is readable before running verification",
+                        },
                     );
                     continue;
                 }
@@ -186,19 +193,25 @@ fn verify_locked_hashes(root: &Path, lock: &TrustLockDoc, out: &mut Vec<RattleDi
             Ok(actual) if actual == *expected_hash => {}
             Ok(_) => push_trust(
                 out,
-                "RG-TRUST-001",
-                rel,
-                1,
-                format!("locked trust substrate modified (sha256 mismatch on '{rel}')"),
-                "revert protected file to locked baseline",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: rel,
+                    line: 1,
+                    message: format!(
+                        "locked trust substrate modified (sha256 mismatch on '{rel}')"
+                    ),
+                    fix: "revert protected file to locked baseline",
+                },
             ),
             Err(_) => push_trust(
                 out,
-                "RG-TRUST-001",
-                rel,
-                1,
-                format!("locked trust substrate file deleted or unreadable: '{rel}'"),
-                "restore protected file from baseline",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: rel,
+                    line: 1,
+                    message: format!("locked trust substrate file deleted or unreadable: '{rel}'"),
+                    fix: "restore protected file from baseline",
+                },
             ),
         }
     }
@@ -207,11 +220,13 @@ fn verify_locked_hashes(root: &Path, lock: &TrustLockDoc, out: &mut Vec<RattleDi
             Ok(actual) if actual == *expected_hash => {}
             _ => push_trust(
                 out,
-                "RG-TRUST-001",
-                spec_rel,
-                1,
-                format!("locked Mermaid spec modified or deleted: '{spec_rel}'"),
-                "revert spec or re-verify via human 'spec-lock'",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: spec_rel,
+                    line: 1,
+                    message: format!("locked Mermaid spec modified or deleted: '{spec_rel}'"),
+                    fix: "revert spec or re-verify via human 'spec-lock'",
+                },
             ),
         }
     }
@@ -235,11 +250,13 @@ fn verify_dirty_cargo_manifests(
         {
             push_trust(
                 out,
-                "RG-TRUST-001",
-                rel,
-                1,
-                format!("locked Cargo.toml sections changed: {err}"),
-                "revert Cargo.toml [lints]/[profile]/target flags",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: rel,
+                    line: 1,
+                    message: format!("locked Cargo.toml sections changed: {err}"),
+                    fix: "revert Cargo.toml [lints]/[profile]/target flags",
+                },
             );
         }
     }
@@ -259,11 +276,13 @@ fn check_hostile_env(out: &mut Vec<RattleDiagnostic>) {
             if tokens.iter().any(|t| is_lint_relaxing_flag(t)) {
                 push_trust(
                     out,
-                    "RG-TRUST-001",
-                    "<env>",
-                    1,
-                    format!("hostile lint-relaxing flag detected in {key}"),
-                    "unset relaxing RUSTFLAGS before running verification",
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: "<env>",
+                        line: 1,
+                        message: format!("hostile lint-relaxing flag detected in {key}"),
+                        fix: "unset relaxing RUSTFLAGS before running verification",
+                    },
                 );
             }
         }
@@ -272,11 +291,13 @@ fn check_hostile_env(out: &mut Vec<RattleDiagnostic>) {
         if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
             push_trust(
                 out,
-                "RG-TRUST-001",
-                "<env>",
-                1,
-                format!("unauthorized compiler wrapper set in {key}"),
-                "unset compiler wrapper environment variable",
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: "<env>",
+                    line: 1,
+                    message: format!("unauthorized compiler wrapper set in {key}"),
+                    fix: "unset compiler wrapper environment variable",
+                },
             );
         }
     }
@@ -363,22 +384,23 @@ pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
     Ok(encode_hex(&hasher.finalize()))
 }
 
-fn push_trust(
-    out: &mut Vec<RattleDiagnostic>,
-    rule_id: &str,
-    file: &str,
+struct TrustDiag<'a> {
+    rule_id: &'a str,
+    file: &'a str,
     line: usize,
     message: String,
-    fix: &str,
-) {
+    fix: &'a str,
+}
+
+fn push_trust(out: &mut Vec<RattleDiagnostic>, diag: TrustDiag<'_>) {
     out.push(RattleDiagnostic {
-        rule_id: rule_id.to_owned(),
+        rule_id: diag.rule_id.to_owned(),
         exit_code: RattleExitCode::TrustViolation.code(),
-        file: file.to_owned(),
-        line: line.max(1),
+        file: diag.file.to_owned(),
+        line: diag.line.max(1),
         col: 1,
-        message,
-        fix: fix.to_owned(),
+        message: diag.message,
+        fix: diag.fix.to_owned(),
     });
 }
 

@@ -75,8 +75,19 @@ pub fn check_single_file_edit(
     let Ok(summary) = graph::parse_local_ast_summary(after_content) else {
         return Ok(None);
     };
-    Ok(check_file_guards(&policy, &info, zone, &summary, &active)
-        .or_else(|| check_ast_uses(&policy, paths, &info, zone, &summary, &active)))
+    Ok(
+        check_file_guards(&policy, &info, zone, &summary, &active).or_else(|| {
+            SingleFileUseCtx {
+                policy: &policy,
+                paths,
+                info: &info,
+                src_zone: zone,
+                summary: &summary,
+                active_waivers: &active,
+            }
+            .check()
+        }),
+    )
 }
 
 fn precheck(
@@ -157,140 +168,152 @@ fn check_file_guards(
     })
 }
 
-fn check_ast_uses(
-    policy: &BoundariesPolicy,
-    paths: &WorkspacePaths,
-    info: &FilePkgInfo,
-    src_zone: Option<&ZoneConfig>,
-    summary: &LocalAstSummary,
-    active_waivers: &[&policy::WaiverConfig],
-) -> Option<SingleFilePreCheck> {
-    let sz = src_zone?;
-    let sibling_crates = collect_sibling_crates(&paths.root);
-    let direct_mods: BTreeSet<&str> = summary
-        .mod_decls
-        .iter()
-        .filter(|d| !d.is_cfg_test)
-        .map(|d| d.name.as_str())
-        .collect();
-
-    for edge in &summary.use_edges {
-        if edge.in_test_context || edge.segments.is_empty() {
-            continue;
-        }
-        if let Some((hit, subkind)) =
-            check_single_use_edge(policy, info, sz, &sibling_crates, &direct_mods, edge)
-            && !active_waivers.iter().any(|w| {
-                policy::waiver_matches_target(w, hit.rule_id, Some(&subkind), &info.rel_path)
-            })
-        {
-            return Some(hit);
-        }
-    }
-    None
+struct SingleFileUseCtx<'a> {
+    policy: &'a BoundariesPolicy,
+    paths: &'a WorkspacePaths,
+    info: &'a FilePkgInfo,
+    src_zone: Option<&'a ZoneConfig>,
+    summary: &'a LocalAstSummary,
+    active_waivers: &'a [&'a policy::WaiverConfig],
 }
 
-fn check_single_use_edge(
-    policy: &BoundariesPolicy,
-    info: &FilePkgInfo,
-    sz: &ZoneConfig,
-    sibling_crates: &BTreeMap<String, String>,
-    direct_mods: &BTreeSet<&str>,
-    edge: &UseEdge,
-) -> Option<(SingleFilePreCheck, String)> {
-    let line = edge.line.max(1);
-    let first = edge.segments.first().map(String::as_str)?;
-    if let Some(dst_comp) = resolve_internal_target_comp(info, direct_mods, &edge.segments) {
-        if info.top_component == "lib" || info.top_component == "main" {
+impl SingleFileUseCtx<'_> {
+    fn check(&self) -> Option<SingleFilePreCheck> {
+        let sz = self.src_zone?;
+        let sibling_crates = collect_sibling_crates(&self.paths.root);
+        let direct_mods: BTreeSet<&str> = self
+            .summary
+            .mod_decls
+            .iter()
+            .filter(|d| !d.is_cfg_test)
+            .map(|d| d.name.as_str())
+            .collect();
+
+        for edge in &self.summary.use_edges {
+            if edge.in_test_context || edge.segments.is_empty() {
+                continue;
+            }
+            if let Some((hit, subkind)) =
+                self.check_single_use_edge(sz, &sibling_crates, &direct_mods, edge)
+                && !self.active_waivers.iter().any(|w| {
+                    policy::waiver_matches_target(
+                        w,
+                        hit.rule_id,
+                        Some(&subkind),
+                        &self.info.rel_path,
+                    )
+                })
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn check_single_use_edge(
+        &self,
+        sz: &ZoneConfig,
+        sibling_crates: &BTreeMap<String, String>,
+        direct_mods: &BTreeSet<&str>,
+        edge: &UseEdge,
+    ) -> Option<(SingleFilePreCheck, String)> {
+        let line = edge.line.max(1);
+        let first = edge.segments.first().map(String::as_str)?;
+        if let Some(dst_comp) = resolve_internal_target_comp(self.info, direct_mods, &edge.segments)
+        {
+            if self.info.top_component == "lib" || self.info.top_component == "main" {
+                return None;
+            }
+            let dz = self.policy.resolve_zone(&self.info.pkg_name, &dst_comp)?;
+            return self.check_zone_pair(sz, dz, &self.info.top_component, &dst_comp, line);
+        }
+
+        let root_dashed = first.replace('_', "-");
+        if sz
+            .forbid_crates
+            .iter()
+            .any(|c| c == first || c == &root_dashed)
+        {
+            let why = policy::format_zone_why(self.policy, sz, Some(first))
+                .unwrap_or_else(|| format!("crate `{first}` is listed in forbid_crates"));
+            return Some((
+                precheck(
+                    "ARCH-001",
+                    line,
+                    format!("zone `{}` forbids crate `{first}`", sz.name),
+                    format!("why: {why}"),
+                    format!("remove `use {first}::...` from zone `{}`", sz.name),
+                ),
+                format!("forbid_crate:{first}"),
+            ));
+        }
+
+        if let Some(other_pkg) = sibling_crates.get(first)
+            && other_pkg != &self.info.pkg_name
+            && let Some(dz) = self.policy.resolve_zone(other_pkg, "lib")
+        {
+            return self.check_zone_pair(sz, dz, &self.info.pkg_name, other_pkg, line);
+        }
+        None
+    }
+
+    fn check_zone_pair(
+        &self,
+        sz: &ZoneConfig,
+        dz: &ZoneConfig,
+        src_comp: &str,
+        dst_comp: &str,
+        line: usize,
+    ) -> Option<(SingleFilePreCheck, String)> {
+        if sz.name == dz.name {
+            if !sz.allow_intra_zone && src_comp != dst_comp {
+                let why = policy::format_zone_why(self.policy, sz, None).unwrap_or_else(|| {
+                    "allow_intra_zone = false forbids sibling dependencies".to_owned()
+                });
+                return Some((
+                    precheck(
+                        "ARCH-001",
+                        line,
+                        format!(
+                            "intra-zone dependency `{src_comp} -> {dst_comp}` forbidden in `{}`",
+                            sz.name
+                        ),
+                        format!("why: {why}"),
+                        format!(
+                            "coordinate `{src_comp}` and `{dst_comp}` from a higher zone instead"
+                        ),
+                    ),
+                    format!("intra_zone:{src_comp}->{dst_comp}"),
+                ));
+            }
             return None;
         }
-        let dz = policy.resolve_zone(&info.pkg_name, &dst_comp)?;
-        return check_zone_pair(policy, sz, dz, &info.top_component, &dst_comp, line);
-    }
-
-    let root_dashed = first.replace('_', "-");
-    if sz
-        .forbid_crates
-        .iter()
-        .any(|c| c == first || c == &root_dashed)
-    {
-        let why = policy::format_zone_why(policy, sz, Some(first))
-            .unwrap_or_else(|| format!("crate `{first}` is listed in forbid_crates"));
-        return Some((
-            precheck(
-                "ARCH-001",
-                line,
-                format!("zone `{}` forbids crate `{first}`", sz.name),
-                format!("why: {why}"),
-                format!("remove `use {first}::...` from zone `{}`", sz.name),
-            ),
-            format!("forbid_crate:{first}"),
-        ));
-    }
-
-    if let Some(other_pkg) = sibling_crates.get(first)
-        && other_pkg != &info.pkg_name
-        && let Some(dz) = policy.resolve_zone(other_pkg, "lib")
-    {
-        return check_zone_pair(policy, sz, dz, &info.pkg_name, other_pkg, line);
-    }
-    None
-}
-
-fn check_zone_pair(
-    policy: &BoundariesPolicy,
-    sz: &ZoneConfig,
-    dz: &ZoneConfig,
-    src_comp: &str,
-    dst_comp: &str,
-    line: usize,
-) -> Option<(SingleFilePreCheck, String)> {
-    if sz.name == dz.name {
-        if !sz.allow_intra_zone && src_comp != dst_comp {
-            let why = policy::format_zone_why(policy, sz, None).unwrap_or_else(|| {
-                "allow_intra_zone = false forbids sibling dependencies".to_owned()
+        if !sz.allow_depends_on.iter().any(|z| z == &dz.name) {
+            let why = policy::format_zone_why(self.policy, sz, None).unwrap_or_else(|| {
+                format!(
+                    "zone `{}` may only depend on {:?}",
+                    sz.name, sz.allow_depends_on
+                )
             });
             return Some((
                 precheck(
                     "ARCH-001",
                     line,
                     format!(
-                        "intra-zone dependency `{src_comp} -> {dst_comp}` forbidden in `{}`",
-                        sz.name
+                        "zone `{}` (`{src_comp}`) cannot depend on zone `{}` (`{dst_comp}`)",
+                        sz.name, dz.name
                     ),
                     format!("why: {why}"),
-                    format!("coordinate `{src_comp}` and `{dst_comp}` from a higher zone instead"),
+                    format!(
+                        "remove dependency on `{dst_comp}` or invert via a trait in zone `{}`",
+                        sz.name
+                    ),
                 ),
-                format!("intra_zone:{src_comp}->{dst_comp}"),
+                format!("zone_dep:{src_comp}->{dst_comp}"),
             ));
         }
-        return None;
+        None
     }
-    if !sz.allow_depends_on.iter().any(|z| z == &dz.name) {
-        let why = policy::format_zone_why(policy, sz, None).unwrap_or_else(|| {
-            format!(
-                "zone `{}` may only depend on {:?}",
-                sz.name, sz.allow_depends_on
-            )
-        });
-        return Some((
-            precheck(
-                "ARCH-001",
-                line,
-                format!(
-                    "zone `{}` (`{src_comp}`) cannot depend on zone `{}` (`{dst_comp}`)",
-                    sz.name, dz.name
-                ),
-                format!("why: {why}"),
-                format!(
-                    "remove dependency on `{dst_comp}` or invert via a trait in zone `{}`",
-                    sz.name
-                ),
-            ),
-            format!("zone_dep:{src_comp}->{dst_comp}"),
-        ));
-    }
-    None
 }
 
 fn resolve_internal_target_comp(

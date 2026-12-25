@@ -50,6 +50,14 @@ struct CollectedUnsafe {
     documented_expect_unsafe_lines: BTreeSet<usize>,
 }
 
+struct FnVisitItem<'a> {
+    attrs: &'a [Attribute],
+    sig: &'a Signature,
+    body: Option<&'a Block>,
+    is_pub: bool,
+    symbol: &'a str,
+}
+
 struct UnsafeFactVisitor<'a> {
     lines: Vec<&'a str>,
     file_syms: FileUnsafeSymbols,
@@ -108,27 +116,20 @@ impl UnsafeFactVisitor<'_> {
         self.out.usages.push(usage);
     }
 
-    fn visit_fn_like(
-        &mut self,
-        attrs: &[Attribute],
-        sig: &Signature,
-        body: Option<&Block>,
-        is_pub: bool,
-        symbol: String,
-    ) -> bool {
+    fn visit_fn_like(&mut self, item: &FnVisitItem<'_>) -> bool {
         let before = self.out.usages.len();
         if !self.in_test {
-            self.record_fn_unsafe(attrs, sig, body, is_pub, &symbol);
+            self.record_fn_unsafe(item);
         }
         let sig_doc = self.out.usages.get(before).is_some_and(usage_is_documented);
-        let fn_line = sig.fn_token.span.start().line;
+        let fn_line = item.sig.fn_token.span.start().line;
         let non_unsafe_doc = self.out.usages.len() == before
-            && self.doc_and_start(attrs, fn_line).1 != UnsafeDocStatus::Missing;
+            && self.doc_and_start(item.attrs, fn_line).1 != UnsafeDocStatus::Missing;
 
-        let prev_fn = self.current_fn.replace(symbol);
-        let prev_ptrs = std::mem::replace(&mut self.raw_ptrs, raw_ptr_params_from_sig(sig));
+        let prev_fn = self.current_fn.replace(item.symbol.to_owned());
+        let prev_ptrs = std::mem::replace(&mut self.raw_ptrs, raw_ptr_params_from_sig(item.sig));
         let prev_stmt = self.current_stmt_start.take();
-        if let Some(block) = body {
+        if let Some(block) = item.body {
             self.visit_block(block);
         }
         self.current_stmt_start = prev_stmt;
@@ -137,14 +138,14 @@ impl UnsafeFactVisitor<'_> {
         sig_doc || non_unsafe_doc
     }
 
-    fn record_fn_unsafe(
-        &mut self,
-        attrs: &[Attribute],
-        sig: &Signature,
-        body: Option<&Block>,
-        is_pub: bool,
-        symbol: &str,
-    ) {
+    fn record_fn_unsafe(&mut self, item: &FnVisitItem<'_>) {
+        let FnVisitItem {
+            attrs,
+            sig,
+            body,
+            is_pub,
+            symbol,
+        } = *item;
         let ident_line = sig.ident.span().start().line;
         let sig_start = sig.fn_token.span.start().line;
         let (attr_start, doc_status) = self.doc_and_start(attrs, sig_start);
@@ -255,13 +256,13 @@ impl<'ast> Visit<'ast> for UnsafeFactVisitor<'_> {
 
         let span = (node.span().start().line, node.span().end().line);
         self.with_expect_scope(attrs, span, |s| match node {
-            Item::Fn(f) => s.visit_fn_like(
-                &f.attrs,
-                &f.sig,
-                Some(&f.block),
-                matches!(f.vis, Visibility::Public(_)),
-                f.sig.ident.to_string(),
-            ),
+            Item::Fn(f) => s.visit_fn_like(&FnVisitItem {
+                attrs: &f.attrs,
+                sig: &f.sig,
+                body: Some(&f.block),
+                is_pub: matches!(f.vis, Visibility::Public(_)),
+                symbol: &f.sig.ident.to_string(),
+            }),
             Item::Trait(tr) => {
                 let mut td = false;
                 if !s.in_test
@@ -312,13 +313,13 @@ impl<'ast> Visit<'ast> for UnsafeFactVisitor<'_> {
                 .current_impl
                 .as_deref()
                 .map_or_else(|| name.clone(), |o| format!("{o}::{name}"));
-            s.visit_fn_like(
-                &f.attrs,
-                &f.sig,
-                Some(&f.block),
-                matches!(f.vis, Visibility::Public(_)),
-                sym,
-            )
+            s.visit_fn_like(&FnVisitItem {
+                attrs: &f.attrs,
+                sig: &f.sig,
+                body: Some(&f.block),
+                is_pub: matches!(f.vis, Visibility::Public(_)),
+                symbol: &sym,
+            })
         });
         self.in_test = prev_test;
     }
@@ -332,13 +333,13 @@ impl<'ast> Visit<'ast> for UnsafeFactVisitor<'_> {
         self.in_test |= attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr);
         let span = (node.span().start().line, node.span().end().line);
         self.with_expect_scope(&f.attrs, span, |s| {
-            s.visit_fn_like(
-                &f.attrs,
-                &f.sig,
-                f.default.as_ref(),
-                s.in_pub_trait,
-                f.sig.ident.to_string(),
-            )
+            s.visit_fn_like(&FnVisitItem {
+                attrs: &f.attrs,
+                sig: &f.sig,
+                body: f.default.as_ref(),
+                is_pub: s.in_pub_trait,
+                symbol: &f.sig.ident.to_string(),
+            })
         });
         self.in_test = prev_test;
     }

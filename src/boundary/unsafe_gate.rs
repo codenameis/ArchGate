@@ -103,88 +103,85 @@ fn check_pkg_unsafe_lints(
                 continue;
             }
         };
-        validate_pkg_lints(
-            &pkg.name,
-            &manifest_rel,
-            &table,
-            root_manifest,
-            input.policy,
-            diagnostics,
-        );
+        PkgLintCtx {
+            pkg_name: &pkg.name,
+            manifest_rel: &manifest_rel,
+            pkg_toml: &table,
+            root_toml: root_manifest,
+            policy: input.policy,
+        }
+        .validate(diagnostics);
     }
 }
 
-fn validate_pkg_lints(
-    pkg_name: &str,
-    manifest_rel: &str,
-    pkg_toml: &Table,
-    root_toml: Option<&Table>,
-    policy: &BoundariesPolicy,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let allow_unsafe = policy.crate_allows_unsafe(pkg_name);
-    let (rust_tbl, clippy_tbl) = resolve_lint_tables(pkg_toml, root_toml);
-    if !allow_unsafe {
-        if let Some(lvl) = rust_tbl.and_then(|t| lint_level(t, "unsafe_code"))
-            && matches!(lvl, "allow" | "warn")
-        {
+struct PkgLintCtx<'a> {
+    pkg_name: &'a str,
+    manifest_rel: &'a str,
+    pkg_toml: &'a Table,
+    root_toml: Option<&'a Table>,
+    policy: &'a BoundariesPolicy,
+}
+
+impl PkgLintCtx<'_> {
+    fn validate(&self, diagnostics: &mut Vec<Diagnostic>) {
+        let allow_unsafe = self.policy.crate_allows_unsafe(self.pkg_name);
+        let (rust_tbl, clippy_tbl) = resolve_lint_tables(self.pkg_toml, self.root_toml);
+        if !allow_unsafe {
+            if let Some(lvl) = rust_tbl.and_then(|t| lint_level(t, "unsafe_code"))
+                && matches!(lvl, "allow" | "warn")
+            {
+                push_unsafe_diag(
+                    self.manifest_rel,
+                    1,
+                    "relaxed_unsafe_code_lint",
+                    format!(
+                        "crate `{}` is not in an `allow_unsafe = true` zone and cannot set `lints.rust.unsafe_code = \"{lvl}\"`",
+                        self.pkg_name
+                    ),
+                    diagnostics,
+                );
+            }
+            if self.policy.policy_mode == PolicyMode::ZeroConfig {
+                check_standalone_relaxed_lints(
+                    self.pkg_name,
+                    self.manifest_rel,
+                    (rust_tbl, clippy_tbl),
+                    diagnostics,
+                );
+            }
+            return;
+        }
+
+        for lint in REQUIRED_RUST_LINTS {
+            self.check_required_deny("rust", lint, rust_tbl, diagnostics);
+        }
+        for lint in REQUIRED_CLIPPY_LINTS {
+            self.check_required_deny("clippy", lint, clippy_tbl, diagnostics);
+        }
+    }
+
+    fn check_required_deny(
+        &self,
+        section: &str,
+        lint: &str,
+        tbl: Option<&Table>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let is_denied = tbl
+            .and_then(|t| lint_level(t, lint))
+            .is_some_and(|lvl| matches!(lvl, "deny" | "forbid"));
+        if !is_denied {
             push_unsafe_diag(
-                manifest_rel,
+                self.manifest_rel,
                 1,
-                "relaxed_unsafe_code_lint",
+                &format!("missing_lint:{section}.{lint}"),
                 format!(
-                    "crate `{pkg_name}` is not in an `allow_unsafe = true` zone and cannot set `lints.rust.unsafe_code = \"{lvl}\"`"
+                    "`allow_unsafe = true` crate `{}` must declare `[lints.{section}] {lint} = \"deny\"`",
+                    self.pkg_name
                 ),
                 diagnostics,
             );
         }
-        if policy.policy_mode == PolicyMode::ZeroConfig {
-            check_standalone_relaxed_lints(
-                pkg_name,
-                manifest_rel,
-                (rust_tbl, clippy_tbl),
-                diagnostics,
-            );
-        }
-        return;
-    }
-
-    for lint in REQUIRED_RUST_LINTS {
-        check_required_deny(pkg_name, manifest_rel, "rust", lint, rust_tbl, diagnostics);
-    }
-    for lint in REQUIRED_CLIPPY_LINTS {
-        check_required_deny(
-            pkg_name,
-            manifest_rel,
-            "clippy",
-            lint,
-            clippy_tbl,
-            diagnostics,
-        );
-    }
-}
-
-fn check_required_deny(
-    pkg_name: &str,
-    manifest_rel: &str,
-    section: &str,
-    lint: &str,
-    tbl: Option<&Table>,
-    diagnostics: &mut Vec<Diagnostic>,
-) {
-    let is_denied = tbl
-        .and_then(|t| lint_level(t, lint))
-        .is_some_and(|lvl| matches!(lvl, "deny" | "forbid"));
-    if !is_denied {
-        push_unsafe_diag(
-            manifest_rel,
-            1,
-            &format!("missing_lint:{section}.{lint}"),
-            format!(
-                "`allow_unsafe = true` crate `{pkg_name}` must declare `[lints.{section}] {lint} = \"deny\"`"
-            ),
-            diagnostics,
-        );
     }
 }
 

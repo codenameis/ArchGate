@@ -6,120 +6,117 @@
 
 **English** | [한국어](README.ko.md)
 
-**A zero-LLM, zero-network, fail-closed verification harness and static architecture orchestrator for Rust Edition 2024 workspaces.**
+**A deterministic static architecture harness, trust-boundary gate, and context slicer for Rust Edition 2024 workspaces, with an optional local 3B SLM triage sidecar.**
 
-ArchGate moves structural architecture enforcement, dependency-layer checks, hook-based edit/command guards, and compiler/test diagnostics out of probabilistic LLM context windows into a single native binary (`6.65 MB` stripped release build). Its core design eliminates mechanical antipatterns and AI agent slop upfront to slash code-review cost while keeping human-written Rust clean, linear, and idiomatic.
+ArchGate enforces repository integrity, compiler lints, layer DAGs, anti-evasion AST rules, and Mermaid design alignment inside a single native binary (`13.34 MB` stripped release build). Mechanical defects and reward-hacking attempts are rejected locally before any frontier LLM review runs. Every deterministic check executes without a language model or network connection; local semantic triage activates only when you pass `--with-local-slm` (or `--require-slm`) against a loopback OpenAI-compatible server.
 
 - **Edition:** Rust 2024 (`rustc >= 1.100.1`)
-- **Runtime:** Zero LLM calls, zero network access, zero `build.rs`
+- **Runtime:** Deterministic static core; optional loopback 3B SLM sidecar via `--with-local-slm`; no `build.rs`
 - **License:** `MIT OR Apache-2.0`
 
 ---
 
-## Why ArchGate
+## Pipeline Architecture
 
-LLM coding agents typically verify Rust repositories in one of two ways: reading full source trees under prose review skills, or ingesting verbose JSON streams from Cargo tools. Both burn tens of thousands of tokens per iteration and still miss structural drift, test tampering, or fake assertions.
+ArchGate routes changes through five ordered tiers so syntax, policy, and structural violations terminate early with 1-to-3-line diagnostics instead of flooding an agent context window.
 
-ArchGate compiles those checks into deterministic AST (`syn`), graph (`petgraph`), SCIP (`rust-analyzer`), VCS, and 1-shot diagnostic compression pipelines:
-
-1. **Pre-execution containment:** `pre-edit` and `pre-cmd` hooks validate edits in memory before files or repository state change.
-2. **Causal signal compression:** Passing gates emit `OK\n` (`3 bytes`); failing runs spill full raw logs to `.archgate/last_fail.log` and print capped 1-shot diagnostics.
-3. **Honest degradation:** Missing optional binaries (`ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`) are explicitly recorded in `skipped` instead of guessed with heuristics.
-4. **Targeted FFI/SIMD `unsafe` isolation (`v6.2`):** Normal crates keep `unsafe_code = "deny"` (`ARCH-UNSAFE-001`), while dedicated Leaf FFI/SIMD crates can opt into `allow_unsafe = true` under mandatory safety-lint enforcement and non-blocking `SIG-UNSAFE-SURFACE-001` audit coordinates.
-5. **Standalone zero-footprint mode (`archgate scan`):** Run `archgate scan [PATH]` like Clippy on any Rust workspace without writing `.archgate/`, `boundaries.toml`, `justfile`, or hooks into the target repository. Multi-crate workspaces without `boundaries.toml` automatically synthesize sibling workspace crate dependencies.
-6. **Architecture Inference, Drift Vetting & Decision Contracts (`v0.2.0`):** Infer starter `boundaries.toml` DAGs (`infer` / `init --infer`), audit spec-to-code drift (`vet`), inject `map` / `contract <FILE>` context at `SessionStart`, bind `[[decisions]]` / `rationale` / `frozen = true` / time-bounded `[[waivers]]` directly into `[why: ...]` errors and `pre-edit` in-memory checks (`ARCH-FROZEN-001`).
-
----
-
-## Token & Context Benchmark
-
-Measured directly on the ArchGate codebase itself (`53` source files / `15,210` LOC / `473,758 B` in `src/`; `67` files / `18,689` LOC / `593,484 B` across `src/` + `tests/`) with all external tools active (`rustc 1.100.1`, `clippy`, `rust-analyzer 1.100.1`, `cargo-nextest 0.9.152`, `ast-grep 0.51.4`, `cargo-deny 0.22.3`).
-
-> **Token Estimation:** Using standard code tokenizer heuristics (~4 UTF-8 bytes/token), `Est. Tokens = ceil(Bytes / 4)`. All byte counts measure combined UTF-8 `stdout + stderr`.
-
-### Clean-Run Verification
-
-| Workflow | Baseline (`Bytes / Est. Tok`) | ArchGate (`Bytes / Est. Tok`) | Reduction |
-| :--- | ---: | ---: | ---: |
-| **Src Architecture & Cohesion** (`53` files) | `473,758 B` (`~118,440`) | `130 B` (`~33`) | **99.97%** |
-| **Full Src + Tests Audit** (`67` files) | `593,484 B` (`~148,371`) | `130 B` (`~33`) | **99.98%** |
-| **Fast Feedback Gate** (`clippy` JSON) | `89,384 B` (`~22,346`) | `3 B` (`~1`) | **>99.99%** |
-| **Full Test & Doc Gate** (`clippy`+`nextest`+`doc`) | `186,078 B` (`~46,520`) | `3 B` (`~1`) | **>99.99%** |
-| **Full Review + Verify Cycle** | `659,836 B` (`~164,959`) | `133 B` (`~34`) | **99.98%** |
-
-### Failure-Path Compression (Pre-Remediation Dogfooding)
-
-When issues exist, ArchGate caps terminal output and writes full raw diagnostics to `.archgate/last_fail.log`:
-
-| Observed Scenario | Raw Output | ArchGate Output | Reduction |
-| :--- | ---: | ---: | ---: |
-| **Supply-Chain License Failure** (`cargo deny`) | `79,926 B` (`~19,982 tok`) | `55 B` (`~14 tok`) | **99.93%** |
-| **27 SCIP Audit Findings** (`17` cohesion, `10` hygiene) | `473,758 B` (`~118,440 tok`) | `5,727 B` (`~1,432 tok`) | **98.79%** |
-
-<details>
-<summary>Reproducible Benchmark Commands (PowerShell)</summary>
-
-```powershell
-# Baseline raw Cargo outputs
-cargo clippy --workspace --all-targets --message-format=json -- -D warnings
-cargo nextest run --workspace --no-fail-fast
-cargo doc --no-deps --message-format=json -p archgate
-
-# ArchGate release pipeline
-.\target\release\archgate.exe --root . boundary --full
-.\target\release\archgate.exe --root . fast --workspace
-.\target\release\archgate.exe --root . verify --workspace
-.\target\release\archgate.exe --root . audit --full-repo --scip on --format agent
+```mermaid
+flowchart LR
+    Diff["Workspace Diff / Full Repo"] --> T0["Tier 0: Trust Lock<br/>RG-TRUST-001..004<br/>(exit 10)"]
+    T0 --> T1["Tier 1: Forced Clippy<br/>RG-CLIPPY-001..008<br/>(exit 11)"]
+    T1 --> T2["Tier 2-A/B/C/D: Static Graph<br/>DAG, TCB, COH, RUST, HACK, TEST, MMD<br/>(exit 12 / 13 / 15)"]
+    T2 -->|violation| Reject["Tier 4: Inline Rejection<br/>1-3 lines, cap 10 + last_fail.log"]
+    T2 -->|pass, deterministic| Pass["OK (3 bytes) / Optional Mutants (exit 14)"]
+    T2 -->|pass, --with-local-slm| T3["Tier 3: Local 3B SLM Sidecar<br/>RG-SLM-001..004, 40-80 line slices<br/>loopback 127.0.0.1:8091"]
+    T3 -->|escalated or TCB fail-closed| Packet["Tier 4: FrontierReviewPacket<br/>JSON + Markdown, <= 12,000 tok<br/>(exit 16 w/ --fail-on-escalation)"]
+    T3 -->|all benign| Pass
 ```
 
-</details>
+- **Fail-closed ordering:** Tier 0 failures stop the pipeline before Clippy or static AST analysis runs.
+- **Zero-trust verification substrate:** Protected configs, baseline `#[test]` functions, and assertion counts are verified against committed Git state and `.rattle-gate/trust.lock`.
+- **Single-shot context slicing:** When `--with-local-slm` is enabled, only flagged 40-to-80-line code slices paired with compiler-extracted `[STATIC_FACTS]` reach the local 3B model, and only escalated items plus callee signatures enter `FrontierReviewPacket`.
 
 ---
 
-## Architecture
+## Measured Benchmarks
 
-ArchGate enforces its own **5-Zone unidirectional DAG** declared in [boundaries.toml](boundaries.toml), with Edition 2024 parent-child submodules (every `.rs` file `<= 450` LOC, zero `mod.rs`, zero horizontal utility dumps).
+Measured on the ArchGate repository itself (`144` `.rs` files / `47,699` LOC / `1,551,756 B` in `src/`; `161` files / `58,255` LOC / `1,934,682 B` across `src/` and `tests/`) with `rustc 1.100.1`, `rust-analyzer 1.100.1`, `cargo-nextest 0.9.152`, `ast-grep 0.51.4`, `cargo-deny 0.22.3`, and `cargo-mutants 27.1.0`.
 
-| Zone | Modules | Dependencies | Intra-Zone |
-| :--- | :--- | :--- | :---: |
-| **L0_core** | `policy`, `workspace` | None | Allowed |
-| **L1_syntax_vcs** | `vcs`, `graph` | `L0_core` | Forbidden |
-| **L2_engines** | `guard`, `boundary`, `compressor`, `scip`, `git_history`, `scaffold` | `L0_core`, `L1_syntax_vcs` | Forbidden |
-| **L3a_analysis** | `cohesion`, `audit` | `L0_core` .. `L2_engines` | `audit -> cohesion` |
-| **L3b_shell** | `cli`, `main` | `L0_core` .. `L3a_analysis` | Allowed |
+> Token estimates use `ceil(bytes / 4)` over combined UTF-8 `stdout + stderr`.
 
-- **L0_core:** Policy parsing, zero-config synthesis, pre-edit reconstruction, canonical path jail, processless Git OID and `tree_sha256`.
-- **L1_syntax_vcs:** Isolated temp-index Git/No-Git diffs, dynamic `FileRole` graph, AST test-lock, Ironclad, and shattering rules.
-- **L2_engines:** Hook gates, architecture/cycle/DDD checks, 1-shot diagnostic compressor, pure-Rust SCIP decoder, Git history, template bundler.
-- **L3a_analysis:** `COH-001..004` cohesion engines, shotgun-surgery churn/hot-function correlation, hygiene, and unidirectional baseline ratcheting.
-- **L3b_shell:** CLI parsing (`clap`), `BufWriter` I/O, fast-path hook routing, and composite command pipelines.
+### Gate Output Compression
 
-### Architectural Governance (`boundaries.toml`, `v0.2.0`)
+| Workflow | Baseline (`Bytes / Est. Tok`) | ArchGate (`Bytes / Est. Tok`) | Reduction | Elapsed |
+| :--- | ---: | ---: | ---: | ---: |
+| **Source + Tests Context** (`161` files) | `1,934,682 B` (`~483,671`) | `157 B` (``~40``) | **99.99%** | `40.96s` |
+| **Fast Gate** (`cargo clippy --message-format=json`) | `91,676 B` (`~22,919`) | `3 B` (``~1``) | **>99.99%** | `10.32s` |
+| **Full Verify Gate** (`fast` + tests + `--doc` + `cargo doc`) | `1,551,756 B` (`src/` raw) | `3 B` (``~1``) | **>99.99%** | `72.27s` |
 
-`boundaries.toml` supports backward-compatible architectural rationale and lock governance:
-- **`frozen = true`:** Freezes stable zones (`ARCH-FROZEN-001` blocks edits in `pre-edit` and `boundary`).
-- **`rationale`, `forbid_reasons`, `[[decisions]]`:** Explains *why* a boundary exists, appended as `[why: ...]` on `ARCH-001`, `ARCH-UNSAFE-001`, and `ARCH-FROZEN-001` diagnostics and surfaced by `contract`/`map`.
-- **`[[waivers]]`:** Scoped temporary exceptions (`rule`, `scope` glob, `reason`, optional `expires = "YYYY-MM-DD"` UTC enforced via `WAIVER-EXPIRED` and tracked by `vet`).
+### Self-Audit Precision (Before vs. After Phase 1 & Phase 2 Tuning)
+
+Evaluated with `archgate check --full` against `ArchGate` using the standalone Rattle configuration (`fn_args_max = 6` aligned to repository `clippy.toml`, `max_prod_loc = 800`, `max_total_loc = 800`).
+
+| Check / Rule ID | Before (`629bbe2`) | After (`0ae3b5e`) | Current (Phase 1+2) | Note |
+| :--- | ---: | ---: | ---: | :--- |
+| `E0453` (`RG-CLIPPY-008`) | `1,680` | `0` | `0` | `-D` lint enforcement + Tier 0 `RG-TRUST-004` |
+| `RG-CLIPPY-007` | masked | `106` | `0` in `src/` (`4` in `tests/`) | 6 complexity + 42 in-scope 6-arg refactors; `fn_args_max = 6` |
+| `RG-COH-005` (Tramp Data / Clumps) | `49` | `582` | `139` | Module-qualified keys, `&mut` sinks, opaque handle filter |
+| `RG-HACK-005` (Silent swallow) | `319` | `82` | `82` | `Option` fallbacks excluded from `Result` swallow gate |
+| `RG-HACK-004` (Hollow stub) | `0` | `15` | `0` | Control-flow & mutation visitor added |
+| `RG-HACK-003` (Test literal cross-match) | `0` | `4` | `0` | Production `const` literals and assert helpers excluded |
+| `RG-COH-004` (External enum match) | `51` | `16` | `0` | `open_enums` DTO/error enums declared |
+| `RG-COH-003` (Pub struct field) | `797` | `299` | `142` | `public_value_structs` registered |
+| `RG-COH-002` (LOC / nesting / fan-out) | `39` | `25` | `21` | Unified `800 LOC` hard cap (`450 LOC` soft target) |
+| `RG-RUST-001` (Magic literal) | `147` | `122` | `87` | Submodule role resolution fixed |
+| `RG-RUST-004` (Stringly-typed) | `18` | `17` | `8` | `ingress_parser` submodule role fixed |
+| `RG-TEST-002` (Orphan test) | `14` | `0` | `0` | `Stmt::Macro` false positives cleared |
+| `RG-COH-001` (Banned module name) | `1` | `0` | `0` | Zero horizontal dump filenames |
+
+### Live RTX 3060 Mobile SLM Verification (`Nanbeige4.3-3B-Q4_K_M`)
+
+Measured on `NVIDIA GeForce RTX 3060 Laptop GPU` (`6,144 MiB` total VRAM) with `-c 8192 -fa on -ctk q8_0 -ctv q8_0` against an intentional bug fixture (`run_live_slm_bug_fixture.ps1`):
+
+| Metric | Measured Result |
+| :--- | :--- |
+| Exit code & runtime | `16` (`SlmEscalation`) / `37.83s` |
+| Packet token estimate | `988` (budget `<= 12,000`) |
+| Benign `Option::unwrap_or(0)` (`first_byte_or_zero`) | Omitted from `slm_audit.jsonl` (0 false positives) |
+| `Result::unwrap_or_default()` (`parse_payment_cents`) | `VIOLATION`, `conf=0.95`, `esc=True`, `cited=8` |
+| TCB off-by-one `read_unaligned` (`read_u16_le_buggy`) | `VIOLATION`, `conf=0.00` (fail-closed), `esc=True`, `cited=2,5,6` |
+| Orphan `llama-server.exe` processes after exit | `0` |
+| Self-review (`review --with-local-slm` on `ArchGate`) | `EXIT=11` (`37.28s`): `0` hits in `src/`, blocked honestly on `4` locked `tests/integration/*.rs` `cognitive_complexity` hits; no packet emitted; `ORPHAN_LLAMA=0` |
 
 ---
 
-## Quick Start
+## Verification Tiers (Tier 0 to Tier 4)
 
-### Installation
+The file-length hard cap is unified at **`<= 800` lines** (both production and total LOC) across `RG-COH-002`, `pre-edit`, and `audit` `file_bloat`. **`450` production LOC** remains the soft modularity target surfaced in `contract` guidance.
 
-#### Prebuilt Release Binary (Recommended)
+| Tier | Exit | Rule IDs | Scope |
+| :--- | :---: | :--- | :--- |
+| **Tier 0** | `10` | `RG-TRUST-001..004` | Trust substrate hashes, `Cargo.toml` lint locks, protected configs, baseline `#[test]` append-only lock, assertion monotonicity, forbidden inline `#[allow]` / `#[expect]` outside `[tcb]` |
+| **Tier 1** | `11` | `RG-CLIPPY-001..008` | Forced `-D` flags injected via `CARGO_ENCODED_RUSTFLAGS` (paired with Tier 0 `RG-TRUST-004` blocking user-authored `#[allow]`/`#[expect]`, while permitting proc-macro internal lints): `unwrap_used`/`expect_used`, `panic`/`todo`/`unimplemented`/`unreachable`/`exit`, `indexing_slicing`/`string_slice`, `ptr_arg`, `needless_range_loop`, excessive bools, complexity/lines/args, `unused_must_use`/`let_underscore_drop`/`map_err_ignore`/`dbg_macro`/`unsafe_op_in_unsafe_fn` |
+| **Tier 2-A** | `12` | `RG-DAG-001..002`, `RG-TCB-001`, `RG-COH-001..005` | Layer DAG and `tarjan_scc` cycles, `unsafe`/FFI/`asm!`/`static mut` TCB isolation with `// SAFETY:`, banned filenames (`utils`, `helpers`, `common`, `types`, `misc`, `manager`, `shared`, `mod`), `800 LOC` / nesting `<= 4` / fan-out `<= 12`, private fields, enum delegation, tramp data and data clumps |
+| **Tier 2-B** | `12` | `RG-RUST-001..008` | Undeclared magic literals and hardcoded paths/URLs, noise constants (`ONE = 1`), multi-field `Deref`/`DerefMut`, stringly-typed state branches, `Box::leak`/`mem::forget`, `RefCell` misuse, wide `Arc<Mutex<T>>`, generic monomorphization bloat |
+| **Tier 2-C** | `13` / `14` | `RG-HACK-001..005`, `RG-TEST-001..004` | `#[cfg(test)]` in prod bodies, `process::exit(0)` in test paths, test-fixture literal overfitting, hollow stubs, silent `Result::Err` swallowing, vacuous assertions, orphan tests, weak `.is_ok()`/`.is_some()` oracles, optional `cargo-mutants --in-diff` (`exit 14`) |
+| **Tier 2-D** | `15` | `RG-MMD-001..006` | Two-phase Mermaid (`specs/*.mmd`) validation: pre-lock syntax/mapping/reachability/dead-end/edge-budget checks, followed by bidirectional `Spec \ Code` and `Code \ Spec` graph diff |
+| **Tier 3** | `16` | `RG-SLM-001..004` | Optional local 3B SLM triage on 40-to-80-line slices with `[STATIC_FACTS]`, strict JSON schema, and fail-closed TCB escalation |
+| **Tier 4** | `0` / `16` | Output layer | Inline 1-to-3-line rejections (cap `10`, full log in `.rattle-gate/last_fail.log`) and self-contained `FrontierReviewPacket` (`.json` + `.md`, budget `<= 12,000` tokens) |
 
-Prebuilt stripped binaries (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`) and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/codenameis/ArchGate/releases).
+---
+
+## Quick Start and Installation
+
+### Prebuilt Binary (Recommended)
+
+Release archives and `SHA256SUMS.txt` are published on [GitHub Releases](https://github.com/codenameis/ArchGate/releases) for `x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, and `x86_64-apple-darwin`.
 
 **Windows (PowerShell):**
 
 ```powershell
 irm https://raw.githubusercontent.com/codenameis/ArchGate/main/scripts/install.ps1 | iex
-```
 
-With companion tools (`just`, `ast-grep`, `cargo-nextest`, `cargo-mutants`, `cargo-deny`, `rust-analyzer`):
-
-```powershell
+# Include companion tools (just, ast-grep, cargo-nextest, cargo-mutants, cargo-deny, rust-analyzer)
 .\scripts\install.ps1 -WithTools
 ```
 
@@ -127,176 +124,215 @@ With companion tools (`just`, `ast-grep`, `cargo-nextest`, `cargo-mutants`, `car
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/codenameis/ArchGate/main/scripts/install.sh | sh
-```
 
-With companion tools:
-
-```bash
+# Include companion tools
 sh scripts/install.sh --with-tools
 ```
 
-#### Build from Source (Rust `>= 1.100.1`, Edition 2024)
+### Build from Source (Rust `>= 1.100.1`, Edition 2024)
 
 ```bash
-# Directly from GitHub
 cargo install --locked --git https://github.com/codenameis/ArchGate
-
-# Or from a local checkout
+# or from a local checkout
 cargo install --locked --path .
 ```
 
 ### Global Always-Full-Scan Mode (`ARCHGATE_FULL_SCAN=1`)
 
-To use ArchGate across any Rust repository on your machine with full-repository scans enabled by default:
+When `ARCHGATE_FULL_SCAN` is set to a truthy value (`1`, `true`, `yes`, `on`, `full`), default diff commands escalate to full-workspace scans unless overridden:
 
-**Windows (PowerShell):**
-
-```powershell
-# Install globally + configure User PATH & ARCHGATE_FULL_SCAN=1
-.\scripts\install.ps1 -FromSource -FullScan
-```
-
-Or configure the environment variable manually:
-
-```powershell
-[Environment]::SetEnvironmentVariable("ARCHGATE_FULL_SCAN", "1", "User")
-```
-
-**Linux / macOS:**
-
-```bash
-export ARCHGATE_FULL_SCAN=1
-```
-
-When `ARCHGATE_FULL_SCAN` is truthy (`1`, `true`, `yes`, `on`, `full`), bare commands automatically escalate:
-
-| Command | Default (`ARCHGATE_FULL_SCAN` unset) | With `ARCHGATE_FULL_SCAN=1` | Explicit Override |
+| Command | Default | With `ARCHGATE_FULL_SCAN=1` | Override |
 | :--- | :--- | :--- | :--- |
-| `archgate boundary` | `--diff` (dirty scope) | `--full` (entire repo) | `--diff` |
+| `archgate boundary` | `--diff` | `--full` | `--diff` |
 | `archgate fast` | dirty packages | `--workspace` | `-` |
 | `archgate verify` | dirty + rdeps | `--workspace` | `-` |
 | `archgate audit` | `--touched-only` | `--full-repo` | `--touched-only` |
 | `archgate hook stop` | diff boundary | full boundary | `-` |
 
-### Standalone Zero-Footprint Mode (`archgate scan`)
-
-Run ArchGate like Clippy against any target repository without writing configuration or state files inside it:
+### Core Workflow
 
 ```bash
-# Full-repo standalone scan (default scope: full; zero repo writes)
-archgate scan path/to/repo
-
-# Diff-only scan for dirty files, JSON output, and an external baseline
-archgate scan . --diff --format json --baseline ~/archgate-baseline.json
-```
-
-- **Zero repository footprint:** Writes no `.archgate/` directory or repository config; AST caches go to the user cache directory (`%LOCALAPPDATA%\archgate\cache\<hash>\ast_cache.json` on Windows, `$XDG_CACHE_HOME/archgate/cache/<hash>/ast_cache.json` on Linux/macOS) unless `--no-cache` or `--stateless` is passed.
-- **Default full scope:** Scans the entire workspace by default; pass `--diff` for changed files only. Hard boundary violations exit `1`, while advisory `audit` findings alone exit `0`.
-- **Zero-config multi-crate synthesis:** Workspaces without `boundaries.toml` automatically resolve sibling workspace crate dependencies without false cross-crate errors.
-
-### Typical Workflow
-
-```bash
-# 0. Infer a starter boundaries.toml DAG (or scaffold with `archgate init --infer`)
-archgate infer
-
-# 1. Inspect workspace zone map or per-file architectural contract
-archgate map --format text
-archgate contract src/lib.rs
-
-# 2. Scaffold 17 token-slim harness configs (preserves existing files)
+# 1. Infer a starter boundaries.toml DAG (or scaffold 17 harness templates with init --infer)
+archgate infer --write
 archgate init
 
-# 3. Enforce architecture, cycle, DDD, Ironclad AST, diff locks, and frozen zones
+# 2. Standalone zero-footprint scan on any Rust repo (no .archgate/ writes inside target)
+archgate scan path/to/repo --clippy on
+
+# 3. Legacy fast & verify gates (3-byte OK\n on pass, updates .archgate/verified_receipt.json)
 archgate boundary --full
-
-# 4. Run boundary + fmt + clippy JSON + ast-grep (3-byte OK\n on pass)
 archgate fast --workspace
-
-# 5. Run fast + nextest/test + doctests + cargo doc + write verified receipt
 archgate verify --workspace
 
-# 6. Audit spec drift (`vet`) and cohesion, shotgun-surgery, and visibility/hygiene
-archgate vet --format text
-archgate audit --full-repo --scip auto --format agent
+# 4. Rattle-Gate deterministic check (Tier 0-2D) and optional SLM review (Tier 3-4)
+archgate trust-lock
+archgate check --full
+archgate review --with-local-slm --skip-mutants --emit-packet .rattle-gate
 ```
-
-Zero-config fallback works automatically on Rust crates without `boundaries.toml` or `.git`. Explicit `--config <FILE>` fails closed immediately if missing.
 
 ---
 
-## Command Reference
+## Optional Local SLM Sidecar (Tier 3)
+
+The local SLM sidecar is loosely coupled and disabled by default. Without `--with-local-slm` or `--require-slm`, ArchGate never starts a model server and never makes HTTP calls.
+
+### Hardware Target and Runtime
+
+- **Validated model:** `Nanbeige4.3-3B-Q4_K_M.gguf` (`2,793,675,360 B`, `2.60 GiB`)
+- **Runtime:** `llama.cpp` `b13710` (`win-cuda-12.4-x64`, `models/llama-cpp/llama-server.exe`)
+- **VRAM profile:** Fits inside a `6 GB` RTX 3060 Mobile GPU using `-c 8192 -fa on -ctk q8_0 -ctv q8_0` (`+3,193 MiB` delta measured during live 8K context runs)
+- **Integrity check:** Before autostart, ArchGate verifies the GGUF SHA-256 against `slm_sidecar.expected_model_sha256` or `models/SHA256SUMS.txt` and refuses to load unverified weights.
+- **Loopback enforcement:** The client permits loopback endpoints only (`http://127.0.0.1:8091/v1/chat/completions` by default).
+
+### Model Search Order
+
+ArchGate locates `llama-cpp/llama-server.exe` and `Nanbeige4.3-3B-Q4_K_M.gguf` in this order:
+
+1. `[slm_sidecar].models_dir` in `rattle-gate.toml` (relative to `--root` or absolute)
+2. `ARCHGATE_MODELS_DIR` environment variable
+3. `<root>/models`
+4. `~/.archgate/models` (`%USERPROFILE%\.archgate\models` on Windows)
+5. `<ancestor>/models` up to 8 ancestors above the `archgate` executable
+
+### Manual Sidecar Lifecycle (`models/start-sidecar.ps1`)
+
+For repeated review runs, you can pre-warm the server instead of relying on per-command autostart and teardown:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action background -ContextSize 8192
+powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action status
+powershell -ExecutionPolicy Bypass -File "models\start-sidecar.ps1" -Action stop
+```
+
+Supported actions: `start` (foreground), `background` (waits up to 45s for `/health`), `status`, and `stop`.
+
+### Bounded Triage Tasks and Fail-Closed Rules
+
+| Rule ID | `task_kind` | Purpose | Default Token Cap | Escalation Rule |
+| :--- | :--- | :--- | :---: | :--- |
+| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | Error swallowing vs. legitimate fallback | `256` | `VIOLATION` and `confidence >= 0.78` |
+| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | Borrow-evasion `.clone()` vs. justified copy | `256` | `VIOLATION` and `confidence >= 0.78` |
+| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | Semantic hollow stub bypassing Def-Use | `256` | `VIOLATION` and `confidence >= 0.78` |
+| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `// SAFETY:` precondition vs. guard logic | `640` (`tcb_enable_thinking = true`) | Fail-closed: `verdict != BENIGN` or `confidence < 0.85` |
+
+Sampling is fixed at `temperature = 0.0`, `top_p = 1.0`, `repeat_penalty = 1.05`, `seed = 42`, with strict JSON schema output. Ambiguous non-TCB results (`UNCERTAIN` or low confidence) are recorded in `.rattle-gate/slm_audit.jsonl` rather than escalating to the frontier packet.
+
+---
+
+## Configuration
+
+ArchGate reads three complementary configuration files depending on the workflow:
+
+1. **`rattle-gate.toml`** (Tier 0 to Tier 4 policy, strict `deny_unknown_fields` validation; see [SPEC.md](SPEC.md) section 10.1):
+   - Core sections: `[workspace]`, `[trust_boundary]`, `[clippy_force]`, `[[layers]]`, `[tcb]`, `[cohesion]`, `[rust_antipatterns]`, `[reward_hacking]`, `[mutation]`, `[[mutant_exceptions]]`, `[mermaid]`, `[slm_sidecar]`, `[frontier_packet]`.
+   - Notable defaults in `src/policy/rattle_config/defaults.rs`: `max_prod_loc = 800`, `max_total_loc = 800`, `cognitive_complexity_max = 15`, `fn_lines_max = 80`, `fn_args_max = 5` (note: `clippy.toml` and `templates/clippy.toml` set `too-many-arguments-threshold = 6`), `context_size = 8192`, `max_input_tokens = 6144`, `max_completion_tokens = 256`, `tcb_max_completion_tokens = 640`, `max_packet_tokens = 12000`.
+   - When `rattle-gate.toml` is absent, ArchGate adapts `boundaries.toml` automatically.
+2. **`boundaries.toml`** (Zone DAG and governance contracts; see [boundaries.toml](boundaries.toml)):
+   - `[[zones]]` with `allow_depends_on`, `allow_intra_zone`, `allow_unsafe`, and `frozen = true` (`ARCH-FROZEN-001` blocks edits in `pre-edit` and `boundary`).
+   - `rationale`, `forbid_reasons`, and top-level `[[decisions]]` attach `[why: ...]` provenance to diagnostics and `contract` / `map` output.
+   - `[[waivers]]` declare scoped temporary exceptions (`rule`, `scope` glob, `reason`, optional UTC `expires = "YYYY-MM-DD"` enforced via `WAIVER-EXPIRED` and tracked by `vet`).
+3. **`.agents/.state/scope_contract.json`** (write-once per commit anti-shotgun contract):
+   - Requires exact current `head_oid` and concrete `allowed_files` paths (no `*` wildcards).
+   - Blocks edits outside the contract when touching more than 5 files.
+
+---
+
+## CLI Subcommands and Exit Codes
 
 ### Global Flags
 
 - `--root <DIR>`: Target workspace root (default: `.`)
-- `--config <FILE>`: Explicit `boundaries.toml` path (exits `1` if absent)
-- `--baseline <FILE>`: External `baseline.json` path (keeps target repository untouched in standalone scans)
-- `--offline`: Injects `--offline --locked` into Cargo tools and `CARGO_NET_OFFLINE=true` into `rust-analyzer`
+- `--config <FILE>`: Explicit `boundaries.toml` or `rattle-gate.toml` path (fails closed if missing)
+- `--baseline <FILE>`: External baseline JSON path
+- `--offline`: Passes `--offline --locked` to Cargo tools and `CARGO_NET_OFFLINE=true` to `rust-analyzer`
 - `--stateless`: Disables on-disk AST caches and `.archgate/` log or receipt writes
 
-### Subcommands
+### Subcommands (All 17)
 
-| Command | Primary Role | Pass Output |
+| Subcommand | Purpose | Key Flags |
 | :--- | :--- | :--- |
-| `scan` | Run standalone zero-footprint `boundary` + `audit` scan on `[PATH]` (`full` by default, `--diff` optional) | Summary + coordinates / JSON |
-| `infer` | Infer layered zone DAG (`L0_core`..`L{k}`, `unsafe` crate isolation) from Cargo/`use` graph | `boundaries.toml` (or write summary) |
-| `vet` | Audit `boundaries.toml` vs code/history drift (`VET-UNOWNED`, `VET-STALE-*`, `VET-ONE-WAY`, co-change, waivers) | Drift summary / JSON |
-| `contract` | Show per-file zone rules, decisions, Dual-LOC caps, `pub` symbols, downstream zones, and co-change partners | Compact contract / JSON |
-| `map` | Render workspace zone topology, lock/unsafe flags, rationale, and unowned units | Text / Mermaid / JSON |
-| `init` | Deploy or drift-check 17 embedded harness templates (`--infer` auto-generates `boundaries.toml`) | JSON summary |
-| `boundary` | Enforce crate/zone DAGs, `tarjan_scc` cycles, `DDD-001`, `ARCH-UNSAFE-001`, `ARCH-FROZEN-001`, Ironclad AST, diff locks | `OK\n` (3 B) |
-| `fast` | Run `boundary`, `cargo fmt --check`, `clippy` JSON, and `ast-grep` | `OK\n` (3 B) |
-| `verify` | Run `fast`, `nextest`/`test`, `--doc`, `cargo doc`, and issue receipt | `OK\n` (3 B) |
-| `mutants` | Run `cargo mutants --in-diff` with `MUT-001..003` checks | `OK\n` (3 B) |
-| `audit` | Run `COH-001..004`, `SHOTGUN-*`, hygiene, `SIG-*` (`SIG-UNSAFE-SURFACE-001`), and baseline ratcheting | 1-line JSON |
-| `deny` | Run `cargo deny check` and spill raw logs on failure | `OK\n` (3 B) |
-| `hook` | Fast-path `session-start`, in-memory arch `pre-edit`, `pre-cmd`, `post-audit`, and `stop` gates | `injectSteps` or 0 B |
-
-<details>
-<summary>Detailed Subcommand Flags</summary>
-
-- `scan`: `[PATH]`, `--diff`, `--no-cache`, `--format <text|json>`, `--checks <all|boundary|audit>`, `--scip <auto|on|off>`, `--git <auto|on|off>`
-- `infer`: `--write`, `--force`, `--by <auto|crate|module>`, `--git <auto|on|off>`
-- `vet`: `--format <text|json>`, `--window-days <DAYS>`, `--git <auto|on|off>`
-- `contract`: `<FILE>`, `--format <text|json>`, `--window-days <DAYS>`, `--git <auto|on|off>`
-- `map`: `--format <text|mermaid|json>`, `--git <auto|on|off>`
-- `init`: `--check`, `--dry-run`, `--force`, `--infer`, `--toolchain <VER>`
-- `boundary`: `--diff` | `--full`, `--max-issues <N>`, `--scope <FILE>`, `--lock-tests`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git <auto|on|off>`
-- `fast`: `--workspace`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
-- `verify`: `--workspace`, `--max-fail-lines <N>`, `--max-assert-chars <N>`, `--max-issues <N>`, `--strict-tools`, `--git <auto|on|off>`
-- `mutants`: `--mutants-jobs <N>`, `--mutants-timeout <S>`, `--max-mutants <N>`, `--strict-verify`, `--strict-tools`, `--git <auto|on|off>`
-- `audit`: `--touched-only` | `--full-repo`, `--top <N>`, `--max-hygiene <N>`, `--window-days <D>`, `--scip <auto|on|off>`, `--write-baseline` | `--diff-baseline`, `--unlock-config`, `--strict-tools`, `--git <auto|on|off>`, `--format <agent|human>`
-- `deny`: `--strict-tools`
-- `hook`: `<pre-edit|pre-cmd|post-audit|session-start|stop>`, `--block-exit-code <N>`, `--input <FILE>`
-
-</details>
+| `scan` | Zero-footprint standalone `boundary` + `audit` scan | `[PATH]`, `--diff`, `--no-cache`, `--format`, `--checks`, `--scip`, `--git`, `--clippy` |
+| `infer` | Infer layered zone DAG from Cargo/`use` graph | `--write`, `--force`, `--by <auto\|crate\|module>`, `--git` |
+| `vet` | Audit `boundaries.toml` vs. code/history drift | `--format`, `--window-days`, `--git` |
+| `contract` | Show per-file zone rules, decisions, LOC cap, symbols, co-change | `<FILE>`, `--format`, `--window-days`, `--git` |
+| `map` | Render workspace zone topology and unowned units | `--format <text\|mermaid\|json>`, `--git` |
+| `hook` | Fast-path agent hook gates | `<pre-edit\|pre-cmd\|post-audit\|session-start\|stop>`, `--block-exit-code`, `--input` |
+| `init` | Deploy or drift-check 17 embedded harness templates | `--check`, `--dry-run`, `--force`, `--infer`, `--toolchain` |
+| `boundary` | Enforce zone DAG, SCC cycles, DDD, unsafe, frozen, locks | `--diff` \| `--full`, `--max-issues`, `--scope`, `--lock-config`, `--unlock-config`, `--snapshot-update`, `--strict-tools`, `--git` |
+| `fast` | Run `boundary`, `fmt --check`, `clippy` JSON, `ast-grep` | `--workspace`, `--max-issues`, `--strict-tools`, `--git` |
+| `verify` | Run `fast`, tests, `--doc`, `cargo doc`, refresh receipt | `--workspace`, `--max-fail-lines`, `--max-assert-chars`, `--max-issues`, `--strict-tools`, `--git` |
+| `mutants` | Run `cargo mutants --in-diff` with `MUT-001..003` checks | `--mutants-jobs`, `--mutants-timeout`, `--max-mutants`, `--strict-verify`, `--strict-tools`, `--git` |
+| `audit` | Cohesion, shotgun-surgery, hygiene, signals, optional Rattle review | `--touched-only` \| `--full-repo`, `--top`, `--max-hygiene`, `--window-days`, `--scip`, `--write-baseline` \| `--diff-baseline`, `--format`, `--rattle`, `--with-local-slm`, `--require-slm`, `--fail-on-escalation`, `--emit-packet`, `--base-ref` |
+| `deny` | Run `cargo deny check` with compressed output | `--strict-tools` |
+| `check` | Tier 0 to Tier 2-D Rattle-Gate deterministic check | `--diff` \| `--staged` \| `--full`, `--fast-ast-only`, `--hook-exit-code` |
+| `spec-lock` | Validate and lock Mermaid specs (`specs/*.mmd`) | `[SPECS...]` |
+| `trust-lock` | Seal protected file hashes and baseline test lock | `--approve-test-removal <FILE::FN>` |
+| `review` | Full Tier 0 to Tier 4 pipeline + optional local SLM & packet | `--with-local-slm`, `--require-slm`, `--no-autostart-slm`, `--fail-on-escalation`, `--skip-mutants`, `--emit-packet <DIR>`, `--base-ref <REV>`, `--format <compact\|json\|markdown>` |
 
 ### Exit Codes
+
+**Rattle commands (`check`, `spec-lock`, `trust-lock`, `review`, and `audit --rattle`):**
+
+| Code | Enum Variant | Meaning |
+| :---: | :--- | :--- |
+| `0` | `Pass` | All executed gates passed |
+| `2` | `HookBlock` | Hook override block code (`--hook-exit-code`) |
+| `10` | `TrustViolation` | Tier 0 trust-boundary, test-lock, or lint-bypass violation |
+| `11` | `ClippyForbid` | Tier 1 forced Clippy or rustc violation |
+| `12` | `ArchOrAntipattern` | Tier 2-A/2-B DAG, TCB, cohesion, or Rust antipattern violation |
+| `13` | `HackOrWeakTest` | Tier 2-C reward-hacking trap or weak/orphan test |
+| `14` | `MutationFailure` | Tier 2-C mutation test failure (`cargo-mutants`) |
+| `15` | `MermaidMismatch` | Tier 2-D Mermaid pre-lock or graph-diff mismatch |
+| `16` | `SlmEscalation` | Tier 3 SLM escalation with `--fail-on-escalation` |
+| `64` | `ConfigOrCliError` | Invalid config schema or CLI argument error |
+| `65` | `ToolMissing` | Required external binary missing |
+| `66` | `SlmUnreachable` | Required local SLM server unreachable or SHA-256 verification failed |
+
+**Standard harness gates (`scan`, `infer`, `vet`, `contract`, `map`, `init`, `boundary`, `fast`, `verify`, `mutants`, `audit`, `deny`, `hook`):**
 
 | Code | Meaning |
 | :---: | :--- |
 | `0` | Gate passed, or `hook stop` approved via valid 3/3 `ESCALATION.json` |
-| `1` | Architecture, lint, test, config, or drift violation; rejected privileged action |
-| `2` | Hook block (`pre-edit`, `pre-cmd`, `stop`) or mutation failure (`MUT-001`/`MUT-002`) |
+| `1` | Architecture, lint, test, config, drift, or privileged-flag violation |
+| `2` | Hook block (`pre-edit`, `pre-cmd`, `stop`) or mutation failure (`MUT-001` / `MUT-002`) |
 
 ---
 
-## Security & Fail-Closed Guarantees
+## Self-Enforced Architecture, Security, Threat Model, and License
 
-- **Agent Lock Mode (`ARCHGATE_AGENT=1`):** Forces `lock_tests` and `lock_config` on and rejects `--unlock-config`, `--snapshot-update`, `--write-baseline`, and `init --force` with exit code `1`.
-- **Canonical Path Jail:** Resolves missing target paths against their deepest canonicalized ancestor on disk, blocking `..` escapes, symlinks, and Windows NTFS junctions targeting protected files.
-- **Write-Once Scope Contracts:** `.agents/.state/scope_contract.json` requires the exact current `head_oid`, rejects glob wildcards (`*`), forbids overwrites within the same commit, and ignores test-unlock flags.
-- **Processless Command Firewall:** Scans quoted/escaped segments, piped shells, `eval`, command substitutions, compiler bypass env vars (`RUSTFLAGS`, `RUSTC_WRAPPER`), file-pivot redirects, and recursive `-c`/`-e` strings up to depth 4.
-- **3/3 Stop Circuit Breaker:** Blocks unverified edits until `.archgate/verified_receipt.json` matches `tree_sha256`; allows escalation via `.agents/.state/ESCALATION.json` only after 3 consecutive failures with a matching `failed_rule`.
-- **Zero Repository Pollution:** Extracts untracked Git diffs via a temporary `GIT_INDEX_FILE` copy, keeping `.git/index` SHA-256 unchanged.
+### Self-Enforced 5-Zone DAG
 
----
+ArchGate enforces its own [boundaries.toml](boundaries.toml) with `[lints.rust] unsafe_code = "deny"` in `Cargo.toml` (not `#![forbid(unsafe_code)]`), Edition 2024 parent-child submodules, zero `mod.rs`, zero horizontal utility dumps, and every `src/*.rs` file kept under `800` lines (largest file: `src/boundary.rs`, `705` lines).
 
-## Contributing
+| Zone | Modules | Allowed Dependencies | Intra-Zone |
+| :--- | :--- | :--- | :---: |
+| `L0_core` | `policy`, `workspace` | None | Allowed |
+| `L1_syntax_vcs` | `vcs`, `graph` | `L0_core` | Forbidden |
+| `L2_engines` | `guard`, `boundary`, `compressor`, `scip`, `git_history`, `scaffold` | `L0_core`, `L1_syntax_vcs` | Forbidden |
+| `L3a_analysis` | `cohesion`, `audit` | `L0_core` to `L2_engines` | `audit -> cohesion` |
+| `L3b_shell` | `cli`, `main` | `L0_core` to `L3a_analysis` | Allowed |
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the 5-Zone architecture rules and pre-PR gates, [CHANGELOG.md](CHANGELOG.md) for release notes, and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+### Security Controls
 
-## License
+- **Agent lock mode (`ARCHGATE_AGENT=1`):** Locks tests and config and rejects `--unlock-config`, `--snapshot-update`, `--write-baseline`, and `init --force`.
+- **Canonical path jail:** Resolves uncreated targets against their deepest existing canonical ancestor, blocking `..` escapes, symlinks, and Windows NTFS junctions into protected files.
+- **Processless command firewall:** Scans quoted segments, piped shells, `eval`, command substitutions, compiler-bypass env vars (`RUSTFLAGS`, `RUSTC_WRAPPER`), redirections, and nested `-c`/`-e` scripts up to depth 4.
+- **3/3 stop circuit breaker:** Blocks termination until `.archgate/verified_receipt.json` matches current `HEAD` and `tree_sha256`; allows escalation only via valid `.agents/.state/ESCALATION.json` after 3 consecutive failures.
+- **Index-clean VCS diffs:** Uses a temporary `GIT_INDEX_FILE` copy so `.git/index` SHA-256 stays unchanged.
 
-Dual-licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+### Threat Model and Explicit Non-Goals
+
+The following areas sit outside deterministic static gates and the local 3B SLM, and are intentionally routed to a single frontier LLM review or human owner approval:
+
+| Non-Goal / Limit | Why Static + 3B SLM Cannot Decide | Owner |
+| :--- | :--- | :--- |
+| Business formula and specification correctness | Wrong tax/discount constants paired with matching mistaken tests pass AST and mutation gates | Frontier LLM review + human domain owner |
+| General loop halting and distributed liveness | Input-dependent termination and consensus progress outside finite `specs/*.mmd` graphs are undecidable | Frontier review / Kani or TLA+ |
+| External C/C++/GPU binaries and live DB schema drift | Memory corruption and external runtime drift outside Rust source cannot be observed statically | Integration tests and sanitizers (ASan/MSan) |
+| Pre-existing compromised trust substrate | Weak tests or faulty `[[mutant_exceptions]]` committed before `trust-lock` | Human CODEOWNERS audit |
+
+### Contributing and License
+
+See [SPEC.md](SPEC.md) for full rule specifications and schemas, [CONTRIBUTING.md](CONTRIBUTING.md) for contributor checks, [CHANGELOG.md](CHANGELOG.md) for release notes, and [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+
+Dual-licensed under [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.

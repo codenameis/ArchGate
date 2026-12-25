@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -155,6 +156,8 @@ pub fn run_forced_clippy(
 pub fn parse_clippy_json_to_rattle(raw_jsonl: &str) -> Vec<RattleDiagnostic> {
     let mut hard_errors = Vec::new();
     let mut lint_diags = Vec::new();
+    let mut seen_hard = BTreeSet::new();
+    let mut seen_lint = BTreeSet::new();
     for raw_line in raw_jsonl.lines() {
         let trimmed = raw_line.trim();
         if !trimmed.starts_with('{') {
@@ -199,9 +202,18 @@ pub fn parse_clippy_json_to_rattle(raw_jsonl: &str) -> Vec<RattleDiagnostic> {
             message: format!("forbidden lint '{code}' — {text}"),
             fix: "resolve root compiler/Clippy diagnostic without #[allow]".to_owned(),
         };
+        let dedup_key = (
+            diag.rule_id.clone(),
+            diag.file.clone(),
+            diag.line,
+            diag.col,
+            diag.message.clone(),
+        );
         if is_rustc_err {
-            hard_errors.push(diag);
-        } else {
+            if seen_hard.insert(dedup_key) {
+                hard_errors.push(diag);
+            }
+        } else if seen_lint.insert(dedup_key) {
             lint_diags.push(diag);
         }
     }

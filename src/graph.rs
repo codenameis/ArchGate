@@ -294,15 +294,28 @@ fn traverse_module_file(
     };
 
     for decl in &summary.mod_decls {
-        traverse_mod_decl(paths, &search_dir, parent_dir, decl, ctx, state)?;
+        traverse_mod_decl(
+            paths,
+            &ModWalkDirs {
+                default_search_dir: &search_dir,
+                path_attr_base_dir: parent_dir,
+            },
+            decl,
+            ctx,
+            state,
+        )?;
     }
     Ok(())
 }
 
+struct ModWalkDirs<'a> {
+    default_search_dir: &'a Path,
+    path_attr_base_dir: &'a Path,
+}
+
 fn traverse_mod_decl(
     paths: &WorkspacePaths,
-    default_search_dir: &Path,
-    path_attr_base_dir: &Path,
+    dirs: &ModWalkDirs<'_>,
     decl: &ModDecl,
     parent_ctx: TraversalContext,
     state: &mut GraphWalkState,
@@ -314,16 +327,21 @@ fn traverse_mod_decl(
     };
     if decl.is_inline {
         let child_dir = decl.path_attr.as_ref().map_or_else(
-            || default_search_dir.join(&decl.name),
-            |p| path_attr_base_dir.join(p),
+            || dirs.default_search_dir.join(&decl.name),
+            |p| dirs.path_attr_base_dir.join(p),
         );
+        let child_dirs = ModWalkDirs {
+            default_search_dir: &child_dir,
+            path_attr_base_dir: &child_dir,
+        };
         for child in &decl.children {
-            traverse_mod_decl(paths, &child_dir, &child_dir, child, child_ctx, state)?;
+            traverse_mod_decl(paths, &child_dirs, child, child_ctx, state)?;
         }
         return Ok(());
     }
 
-    let candidate = resolve_external_mod_file(default_search_dir, path_attr_base_dir, decl);
+    let candidate =
+        resolve_external_mod_file(dirs.default_search_dir, dirs.path_attr_base_dir, decl);
     let Some(abs_child) = candidate else {
         return Ok(());
     };

@@ -175,10 +175,12 @@ fn inspect_direct_tests(
         match item {
             Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
                 inspect_test_fn(
-                    &f.attrs,
-                    &f.sig.ident.to_string(),
-                    f.sig.ident.span().start().line,
-                    &f.block,
+                    &TestFnNode {
+                        attrs: &f.attrs,
+                        name: &f.sig.ident.to_string(),
+                        line: f.sig.ident.span().start().line,
+                        block: &f.block,
+                    },
                     local_helpers,
                     violations,
                 );
@@ -189,10 +191,12 @@ fn inspect_direct_tests(
                         && f.attrs.iter().any(is_test_fn_attr)
                     {
                         inspect_test_fn(
-                            &f.attrs,
-                            &f.sig.ident.to_string(),
-                            f.sig.ident.span().start().line,
-                            &f.block,
+                            &TestFnNode {
+                                attrs: &f.attrs,
+                                name: &f.sig.ident.to_string(),
+                                line: f.sig.ident.span().start().line,
+                                block: &f.block,
+                            },
                             local_helpers,
                             violations,
                         );
@@ -204,14 +208,24 @@ fn inspect_direct_tests(
     }
 }
 
-fn inspect_test_fn(
-    attrs: &[Attribute],
-    name: &str,
+struct TestFnNode<'a> {
+    attrs: &'a [Attribute],
+    name: &'a str,
     line: usize,
-    block: &Block,
+    block: &'a Block,
+}
+
+fn inspect_test_fn(
+    node: &TestFnNode<'_>,
     global_helpers: &BTreeMap<String, bool>,
     violations: &mut Vec<RuleViolation>,
 ) {
+    let TestFnNode {
+        attrs,
+        name,
+        line,
+        block,
+    } = *node;
     let mut local_helpers = global_helpers.clone();
     collect_helpers_in_block(block, &mut local_helpers);
 

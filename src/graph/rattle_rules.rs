@@ -36,6 +36,7 @@ pub struct RattleWorkspaceFacts {
     pub prod_fn_names: BTreeSet<String>,
     pub result_returning_fns: BTreeSet<String>,
     pub test_literals: BTreeMap<String, (String, usize)>,
+    prod_const_literals: BTreeSet<String>,
     pub(self) tramp: tramp_data_checks::TrampFacts,
 }
 
@@ -56,6 +57,7 @@ pub fn collect_workspace_facts(
             cohesion_checks::collect_file_facts(file.crate_name, file.rel_path, &ast, &mut facts);
             antipattern_checks::collect_struct_facts(&ast, &mut facts);
             tramp_data_checks::collect_tramp_and_call_facts(file.rel_path, &ast, &mut facts);
+            literal_oracle::collect_prod_const_literals(&ast, &mut facts.prod_const_literals);
         }
         literal_oracle::collect_test_fixture_literals(
             file.rel_path,
@@ -94,7 +96,17 @@ pub fn check_file_rattle_rules_with_context(
     let in_init_tcb = cfg.is_init_tcb_path(file.rel_path);
     let role = file_layer_role(file, cfg);
 
-    cohesion_checks::check_file_cohesion(file, &ast, cfg, facts, (in_tcb, role), &mut out);
+    cohesion_checks::check_file_cohesion(
+        &cohesion_checks::CohesionCheckCtx {
+            file,
+            ast: &ast,
+            cfg,
+            facts,
+            in_tcb,
+            role,
+        },
+        &mut out,
+    );
     if !file.is_dedicated_test {
         let anti_in = antipattern_checks::AntipatternInput {
             file,
@@ -162,12 +174,8 @@ fn file_layer_role(file: &RattleFileInput<'_>, cfg: &RattleGateConfig) -> crate:
     let tail = norm
         .split_once("/src/")
         .map_or_else(|| norm.strip_prefix("src/").unwrap_or(&norm), |(_, t)| t);
-    let stem = tail
-        .split('/')
-        .next()
-        .unwrap_or(tail)
-        .strip_suffix(".rs")
-        .unwrap_or(tail);
+    let first = tail.split('/').next().unwrap_or(tail);
+    let stem = first.strip_suffix(".rs").unwrap_or(first);
     cfg.layer_for_module(file.crate_name, stem)
         .map_or(crate::policy::LayerRole::Domain, |l| l.role)
 }

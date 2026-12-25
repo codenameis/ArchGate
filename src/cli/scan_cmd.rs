@@ -114,14 +114,14 @@ pub(super) fn run_scan(
         };
     let audit = if matches!(args.checks, ScanChecks::All | ScanChecks::Audit) {
         Some(
-            run_scan_audit(
+            run_scan_audit(&ScanAuditInput {
                 paths,
-                scope_mode,
-                args.scip.into(),
-                &ctx,
+                mode: scope_mode,
+                scip_mode: args.scip.into(),
+                ctx: &ctx,
                 git_mode,
                 net_mode,
-            )
+            })
             .map_err(|err| format!("error: {err}"))?,
         )
     } else {
@@ -200,35 +200,37 @@ fn run_scan_boundary(
     Ok((res.violations, res.skipped_tools))
 }
 
-fn run_scan_audit(
-    paths: &WorkspacePaths,
+struct ScanAuditInput<'a> {
+    paths: &'a WorkspacePaths,
     mode: BoundaryMode,
     scip_mode: crate::scip::ScipMode,
-    ctx: &vcs::WorkspaceContext,
+    ctx: &'a vcs::WorkspaceContext,
     git_mode: crate::vcs::GitMode,
     net_mode: crate::policy::NetworkMode,
-) -> Result<AuditReport, audit::AuditError> {
+}
+
+fn run_scan_audit(input: &ScanAuditInput<'_>) -> Result<AuditReport, audit::AuditError> {
     let a_opts = AuditOptions {
-        scope_mode: if mode == BoundaryMode::Diff {
+        scope_mode: if input.mode == BoundaryMode::Diff {
             AuditScopeMode::TouchedOnly
         } else {
             AuditScopeMode::FullRepo
         },
         top: 20,
         max_hygiene: 50,
-        scip_mode,
-        baseline_mode: if paths.baseline.is_file() {
+        scip_mode: input.scip_mode,
+        baseline_mode: if input.paths.baseline.is_file() {
             AuditBaselineMode::Diff
         } else {
             AuditBaselineMode::None
         },
-        git_mode,
-        network: net_mode,
+        git_mode: input.git_mode,
+        network: input.net_mode,
         format: AuditFormat::Agent,
         agent_env: AgentEnv::new(false),
         ..AuditOptions::default()
     };
-    let res = audit::run_audit_with_ctx(paths, &a_opts, ctx)?;
+    let res = audit::run_audit_with_ctx(input.paths, &a_opts, input.ctx)?;
     Ok(res.report)
 }
 

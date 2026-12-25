@@ -352,12 +352,14 @@ fn collect_boundary_diagnostics(
         },
     };
     violations.extend(scope::check_scope_and_integrity(
-        paths,
-        &input.ctx.vcs,
-        input.graph,
-        input.dirty_files,
-        effective_locks,
-        input.full,
+        &scope::ScopeIntegrityInput {
+            paths,
+            vcs: &input.ctx.vcs,
+            graph: input.graph,
+            dirty_files: input.dirty_files,
+            effective_locks,
+            check_all_ast_rules: input.full,
+        },
     )?);
     if matches!(input.locks, LockEnforcement::Harness) && input.opts.scope == ScopeEnforce::On {
         scope::enforce_scope_contract_or_cap(paths, input.dirty_files, &mut violations)?;

@@ -94,14 +94,19 @@ impl FnRmVisitor<'_> {
         }
     }
 
+    fn is_tracked_str_var(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Path(ep) if ep.path.get_ident().is_some_and(|i| self.sets.string_vars.contains(&i.to_string())))
+    }
+
     fn expr_is_str_like(&self, expr: &Expr) -> bool {
         let e = unwrap_expr(expr);
-        matches!(e, Expr::Lit(l) if matches!(l.lit, Lit::Str(_)))
-            || matches!(e, Expr::Path(ep) if ep.path.get_ident().is_some_and(|i| self.sets.string_vars.contains(&i.to_string())))
-            || matches!(e, Expr::Macro(m) if m.mac.path.segments.last().is_some_and(|s| s.ident == "format"))
-            || matches!(e, Expr::Index(idx) if matches!(unwrap_expr(&idx.expr), Expr::Path(ep) if ep.path.get_ident().is_some_and(|i| self.sets.string_vars.contains(&i.to_string()))))
-            || matches!(e, Expr::MethodCall(mc) if matches!(mc.method.to_string().as_str(), "as_str" | "trim" | "trim_start" | "trim_end" | "to_string"))
-            || matches!(e, Expr::Call(c) if matches!(&*c.func, Expr::Path(ep) if ep.path.segments.first().is_some_and(|s| s.ident == "String")))
+        if matches!(e, Expr::Lit(l) if matches!(l.lit, Lit::Str(_)))
+            || self.is_tracked_str_var(e)
+            || matches!(e, Expr::Index(idx) if self.is_tracked_str_var(unwrap_expr(&idx.expr)))
+        {
+            return true;
+        }
+        is_str_ctor_or_format(e)
     }
 
     fn collect_tuple_strs(
@@ -184,10 +189,8 @@ impl FnRmVisitor<'_> {
         }
         shadow_rm_pat(&mut self.sets, &local.pat, true);
         self.sets.string_vars.extend(tuple_str_ids);
-        let guard_call = |x: &Expr| matches!(unwrap_expr(x), Expr::MethodCall(mc) if GUARD_METHODS.contains(&mc.method.to_string().as_str()) && mc.args.is_empty());
-        let is_guard = guard_call(e) || matches!(e, Expr::Try(t) if guard_call(&t.expr));
-        let is_clone = matches!(e, Expr::MethodCall(mc) if mc.method == "clone" && mc.args.is_empty() && matches!(unwrap_expr(&mc.receiver), Expr::Path(p) if p.path.is_ident("self")))
-            || matches!(e, Expr::Call(c) if matches!(&*c.func, Expr::Path(ep) if path_is(&ep.path, &[&["Rc", "clone"], &["Arc", "clone"], &["std", "rc", "Rc", "clone"], &["std", "sync", "Arc", "clone"]])));
+        let is_guard = is_guard_expr(e);
+        let is_clone = is_strong_clone_expr(e);
         for (name, is_typed_str) in top_ids {
             if is_typed_str || rhs_is_str {
                 self.sets.string_vars.insert(name.clone());
@@ -202,6 +205,53 @@ impl FnRmVisitor<'_> {
             }
         }
     }
+}
+
+fn is_str_ctor_or_format(e: &Expr) -> bool {
+    match e {
+        Expr::Macro(m) => m
+            .mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "format"),
+        Expr::MethodCall(mc) => matches!(
+            mc.method.to_string().as_str(),
+            "as_str" | "trim" | "trim_start" | "trim_end" | "to_string"
+        ),
+        Expr::Call(c) => matches!(
+            &*c.func,
+            Expr::Path(ep) if ep.path.segments.first().is_some_and(|s| s.ident == "String")
+        ),
+        _ => false,
+    }
+}
+
+fn is_guard_expr(e: &Expr) -> bool {
+    let inner = match e {
+        Expr::Try(t) => unwrap_expr(&t.expr),
+        other => other,
+    };
+    matches!(
+        inner,
+        Expr::MethodCall(mc)
+            if GUARD_METHODS.contains(&mc.method.to_string().as_str()) && mc.args.is_empty()
+    )
+}
+
+fn is_strong_clone_expr(e: &Expr) -> bool {
+    let is_self_clone = matches!(
+        e,
+        Expr::MethodCall(mc)
+            if mc.method == "clone"
+                && mc.args.is_empty()
+                && matches!(unwrap_expr(&mc.receiver), Expr::Path(p) if p.path.is_ident("self"))
+    );
+    is_self_clone
+        || matches!(
+            e,
+            Expr::Call(c) if matches!(&*c.func, Expr::Path(ep) if path_is(&ep.path, &[&["Rc", "clone"], &["Arc", "clone"], &["std", "rc", "Rc", "clone"], &["std", "sync", "Arc", "clone"]]))
+        )
 }
 
 impl<'ast> Visit<'ast> for FnRmVisitor<'_> {

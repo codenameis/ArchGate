@@ -7,23 +7,24 @@ use crate::policy::{RattleDiagnostic, RattleExitCode, RattleGateConfig};
 use super::super::rules::attrs_have_cfg_test;
 use super::{DiagMeta, push_diag};
 
-pub(super) fn check_tcb_and_unsafe(
-    rel_path: &str,
-    source: &str,
-    ast: &File,
-    cfg: &RattleGateConfig,
-    in_tcb: bool,
-    out: &mut Vec<RattleDiagnostic>,
-) {
-    let lines: Vec<&str> = source.lines().collect();
+pub(super) struct TcbCheckInput<'a> {
+    pub(super) rel_path: &'a str,
+    pub(super) source: &'a str,
+    pub(super) ast: &'a File,
+    pub(super) cfg: &'a RattleGateConfig,
+    pub(super) in_tcb: bool,
+}
+
+pub(super) fn check_tcb_and_unsafe(input: &TcbCheckInput<'_>, out: &mut Vec<RattleDiagnostic>) {
+    let lines: Vec<&str> = input.source.lines().collect();
     let mut visitor = TcbVisitor {
-        rel_path,
+        rel_path: input.rel_path,
         lines: &lines,
-        cfg,
-        in_tcb,
+        cfg: input.cfg,
+        in_tcb: input.in_tcb,
         out,
     };
-    visitor.visit_file(ast);
+    visitor.visit_file(input.ast);
 }
 
 struct TcbVisitor<'a> {

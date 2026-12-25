@@ -2,22 +2,26 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Block, Expr, File, ImplItem, Item};
+use syn::{Block, Expr, File, ImplItem, Item, Type};
 
 use crate::policy::{RattleDiagnostic, RattleExitCode, RattleGateConfig};
 
 use super::super::rules::{attrs_have_cfg_test, is_test_fn_attr};
-use super::{DiagMeta, RattleWorkspaceFacts, push_diag};
+use super::{DiagMeta, RattleWorkspaceFacts, file_mod_stem, push_diag};
 
 #[derive(Default)]
 pub(in crate::graph::rattle_rules) struct TrampFacts {
     edges_by_fn: BTreeMap<String, Vec<TrampEdge>>,
+    fn_params: BTreeMap<String, Vec<String>>,
+    fn_keys_by_short: BTreeMap<String, Option<String>>,
     pub(super) call_sites: BTreeMap<String, usize>,
 }
 
 struct TrampEdge {
     param: String,
     callee: String,
+    caller_mod: String,
+    arg_idx: usize,
     file: String,
     line: usize,
 }
@@ -27,26 +31,37 @@ pub(super) fn collect_tramp_and_call_facts(
     ast: &File,
     facts: &mut RattleWorkspaceFacts,
 ) {
-    walk_items(rel_path, &ast.items, facts);
+    let mod_stem = file_mod_stem(rel_path);
+    walk_items(rel_path, &mod_stem, &ast.items, facts);
 }
 
-fn walk_items(rel_path: &str, items: &[Item], facts: &mut RattleWorkspaceFacts) {
+fn walk_items(rel_path: &str, mod_stem: &str, items: &[Item], facts: &mut RattleWorkspaceFacts) {
     for item in items {
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    walk_items(rel_path, inner, facts);
+                    let sub_mod = format!("{mod_stem}::{}", m.ident);
+                    walk_items(rel_path, &sub_mod, inner, facts);
                 }
             }
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                let key = f.sig.ident.to_string();
-                inspect_fn_passthrough(rel_path, &key, &f.sig, &f.block, &mut facts.tramp);
+                let short = f.sig.ident.to_string();
+                let key = format!("{mod_stem}::{short}");
+                register_short_key(&mut facts.tramp.fn_keys_by_short, &short, &key);
+                inspect_fn_passthrough(
+                    rel_path,
+                    mod_stem,
+                    &key,
+                    &f.sig,
+                    &f.block,
+                    &mut facts.tramp,
+                );
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let ty_name = match &*imp.self_ty {
-                    syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                    Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
                     _ => None,
                 };
                 for ii in &imp.items {
@@ -54,11 +69,20 @@ fn walk_items(rel_path: &str, items: &[Item], facts: &mut RattleWorkspaceFacts) 
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
+                        let short = f.sig.ident.to_string();
                         let key = ty_name.as_deref().map_or_else(
-                            || f.sig.ident.to_string(),
-                            |t| format!("{t}::{}", f.sig.ident),
+                            || format!("{mod_stem}::{short}"),
+                            |t| format!("{mod_stem}::{t}::{short}"),
                         );
-                        inspect_fn_passthrough(rel_path, &key, &f.sig, &f.block, &mut facts.tramp);
+                        register_short_key(&mut facts.tramp.fn_keys_by_short, &short, &key);
+                        inspect_fn_passthrough(
+                            rel_path,
+                            mod_stem,
+                            &key,
+                            &f.sig,
+                            &f.block,
+                            &mut facts.tramp,
+                        );
                     }
                 }
             }
@@ -67,26 +91,46 @@ fn walk_items(rel_path: &str, items: &[Item], facts: &mut RattleWorkspaceFacts) 
     }
 }
 
+fn register_short_key(map: &mut BTreeMap<String, Option<String>>, short: &str, key: &str) {
+    match map.get(short) {
+        None => {
+            map.insert(short.to_owned(), Some(key.to_owned()));
+        }
+        Some(Some(existing)) if existing != key => {
+            map.insert(short.to_owned(), None);
+        }
+        _ => {}
+    }
+}
+
 fn inspect_fn_passthrough(
     rel_path: &str,
+    mod_stem: &str,
     fn_key: &str,
     sig: &syn::Signature,
     block: &Block,
     tramp: &mut TrampFacts,
 ) {
-    let params: Vec<String> = sig
-        .inputs
-        .iter()
-        .filter_map(|arg| match arg {
-            syn::FnArg::Typed(pt) => match &*pt.pat {
-                syn::Pat::Ident(pi) => Some(pi.ident.to_string()),
-                _ => None,
-            },
-            syn::FnArg::Receiver(_) => None,
-        })
-        .collect();
+    let mut all_params = Vec::new();
+    let mut tracked_params = BTreeSet::new();
+    for arg in &sig.inputs {
+        let syn::FnArg::Typed(pt) = arg else {
+            continue;
+        };
+        let name = if let syn::Pat::Ident(pi) = &*pt.pat {
+            pi.ident.to_string()
+        } else {
+            all_params.push(String::new());
+            continue;
+        };
+        all_params.push(name.clone());
+        if !is_exempt_tramp_param_type(&pt.ty) {
+            tracked_params.insert(name);
+        }
+    }
+    tramp.fn_params.insert(fn_key.to_owned(), all_params);
     let mut visitor = BodyUsageVisitor {
-        params: params.iter().cloned().collect(),
+        params: tracked_params,
         consumed_params: BTreeSet::new(),
         forwarded: Vec::new(),
         seen_calls: Vec::new(),
@@ -96,11 +140,13 @@ fn inspect_fn_passthrough(
         *tramp.call_sites.entry(callee).or_insert(0) += 1;
     }
     let mut edges = Vec::new();
-    for (param, callee, _arg_idx, line) in visitor.forwarded {
+    for (param, callee, arg_idx, line) in visitor.forwarded {
         if !visitor.consumed_params.contains(&param) {
             edges.push(TrampEdge {
                 param,
                 callee,
+                caller_mod: mod_stem.to_owned(),
+                arg_idx,
                 file: rel_path.to_owned(),
                 line,
             });
@@ -109,6 +155,46 @@ fn inspect_fn_passthrough(
     if !edges.is_empty() {
         tramp.edges_by_fn.insert(fn_key.to_owned(), edges);
     }
+}
+
+fn is_exempt_tramp_param_type(ty: &Type) -> bool {
+    if let Type::Reference(r) = ty {
+        if r.mutability.is_some() && is_output_sink_type(&r.elem) {
+            return true;
+        }
+        return is_exempt_tramp_param_type(&r.elem);
+    }
+    if let Type::Path(p) = ty
+        && let Some(seg) = p.path.segments.last()
+    {
+        let name = seg.ident.to_string();
+        return is_opaque_di_type_name(&name);
+    }
+    false
+}
+
+fn is_output_sink_type(ty: &Type) -> bool {
+    if let Type::Path(p) = ty
+        && let Some(seg) = p.path.segments.last()
+    {
+        let name = seg.ident.to_string();
+        return matches!(
+            name.as_str(),
+            "Vec" | "BTreeSet" | "BTreeMap" | "HashSet" | "HashMap" | "String"
+        );
+    }
+    false
+}
+
+fn is_opaque_di_type_name(name: &str) -> bool {
+    const CONTAINS_TOKENS: [&str; 13] = [
+        "Context", "Ctx", "Config", "Cfg", "Paths", "Policy", "Options", "Opts", "Metadata",
+        "Graph", "Facts", "Cancel", "Span",
+    ];
+    CONTAINS_TOKENS.iter().any(|tok| name.contains(tok))
+        || name.ends_with("Path")
+        || name.ends_with("Input")
+        || name.ends_with("Lookup")
 }
 
 struct BodyUsageVisitor {
@@ -120,6 +206,10 @@ struct BodyUsageVisitor {
 
 impl BodyUsageVisitor {
     fn mark_consumed_expr(&mut self, expr: &Expr) {
+        if let Expr::Reference(r) = expr {
+            self.mark_consumed_expr(&r.expr);
+            return;
+        }
         if let Expr::Path(ep) = expr
             && ep.path.segments.len() == 1
             && let Some(seg) = ep.path.segments.first()
@@ -177,7 +267,54 @@ impl<'ast> Visit<'ast> for BodyUsageVisitor {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         self.mark_consumed_expr(&node.receiver);
+        for arg in &node.args {
+            self.mark_consumed_expr(arg);
+        }
         visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        for field in &node.fields {
+            self.mark_consumed_expr(&field.expr);
+        }
+        visit::visit_expr_struct(self, node);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        self.mark_consumed_expr(&node.left);
+        self.mark_consumed_expr(&node.right);
+        visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_index(&mut self, node: &'ast syn::ExprIndex) {
+        self.mark_consumed_expr(&node.expr);
+        self.mark_consumed_expr(&node.index);
+        visit::visit_expr_index(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        struct CaptureScan<'a> {
+            params: &'a BTreeSet<String>,
+            consumed: &'a mut BTreeSet<String>,
+        }
+        impl<'a> Visit<'a> for CaptureScan<'_> {
+            fn visit_expr_path(&mut self, node: &'a syn::ExprPath) {
+                if node.path.segments.len() == 1
+                    && let Some(seg) = node.path.segments.first()
+                {
+                    let name = seg.ident.to_string();
+                    if self.params.contains(&name) {
+                        self.consumed.insert(name);
+                    }
+                }
+            }
+        }
+        CaptureScan {
+            params: &self.params,
+            consumed: &mut self.consumed_params,
+        }
+        .visit_expr(&node.body);
+        visit::visit_expr_closure(self, node);
     }
 
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
@@ -214,8 +351,9 @@ pub(super) fn emit_tramp_data_diagnostics(
         for edge in edges {
             let mut visited = BTreeSet::new();
             visited.insert(fn_key.clone());
-            let hops = measure_hops(&edge.callee, &facts.tramp.edges_by_fn, &mut visited, 1);
+            let hops = measure_hops(edge, &facts.tramp, &mut visited, 1);
             if hops > max_depth {
+                let short_fn = fn_key.rsplit("::").next().unwrap_or(fn_key);
                 push_diag(
                     out,
                     DiagMeta {
@@ -226,7 +364,7 @@ pub(super) fn emit_tramp_data_diagnostics(
                         col: 1,
                     },
                     format!(
-                        "tramp data '{}' passed unused across {hops} hops starting at '{fn_key}' (max={max_depth})",
+                        "tramp data '{}' passed unused across {hops} hops starting at '{short_fn}' (max={max_depth})",
                         edge.param
                     ),
                     "bundle repeated parameters into a domain struct or inject at consumer",
@@ -236,24 +374,51 @@ pub(super) fn emit_tramp_data_diagnostics(
     }
 }
 
+fn resolve_callee_key(edge: &TrampEdge, tramp: &TrampFacts) -> Option<String> {
+    let local_key = format!("{}::{}", edge.caller_mod, edge.callee);
+    if tramp.fn_params.contains_key(&local_key) {
+        return Some(local_key);
+    }
+    tramp
+        .fn_keys_by_short
+        .get(&edge.callee)
+        .and_then(Clone::clone)
+}
+
 fn measure_hops(
-    callee: &str,
-    edges_by_fn: &BTreeMap<String, Vec<TrampEdge>>,
+    edge: &TrampEdge,
+    tramp: &TrampFacts,
     visited: &mut BTreeSet<String>,
     depth: usize,
 ) -> usize {
-    if depth > 8 || visited.contains(callee) {
+    if depth > 8 {
         return depth;
     }
-    let Some(next_edges) = edges_by_fn.get(callee) else {
+    let Some(callee_key) = resolve_callee_key(edge, tramp) else {
         return depth;
     };
-    visited.insert(callee.to_owned());
+    if visited.contains(&callee_key) {
+        return depth;
+    }
+    let Some(target_param) = tramp
+        .fn_params
+        .get(&callee_key)
+        .and_then(|ps| ps.get(edge.arg_idx))
+        .filter(|p| !p.is_empty())
+    else {
+        return depth;
+    };
+    let Some(next_edges) = tramp.edges_by_fn.get(&callee_key) else {
+        return depth;
+    };
+    visited.insert(callee_key.clone());
     let mut best = depth;
     for ne in next_edges {
-        let sub = measure_hops(&ne.callee, edges_by_fn, visited, depth + 1);
-        best = best.max(sub);
+        if ne.param == *target_param {
+            let sub = measure_hops(ne, tramp, visited, depth + 1);
+            best = best.max(sub);
+        }
     }
-    visited.remove(callee);
+    visited.remove(&callee_key);
     best
 }

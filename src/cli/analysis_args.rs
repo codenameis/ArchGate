@@ -80,14 +80,14 @@ impl FastArgs {
         offline: bool,
     ) -> BoundaryOptions {
         let full = self.workspace || agent_env.is_full_scan();
-        composite_boundary_options(
-            boundary_mode_from_flag(full),
-            self.max_issues,
-            tool_strictness(self.strict_tools),
-            self.git,
+        composite_boundary_options(CompositeBoundarySpec {
+            mode: boundary_mode_from_flag(full),
+            max_issues: self.max_issues,
+            strict_tools: tool_strictness(self.strict_tools),
+            git: self.git,
             agent_env,
-            network_mode(offline),
-        )
+            network: network_mode(offline),
+        })
     }
 
     pub(super) fn to_fast_options(&self, agent_env: AgentEnv, offline: bool) -> FastOptions {
@@ -126,14 +126,14 @@ impl VerifyArgs {
         offline: bool,
     ) -> BoundaryOptions {
         let full = self.workspace || agent_env.is_full_scan();
-        composite_boundary_options(
-            boundary_mode_from_flag(full),
-            self.max_issues,
-            tool_strictness(self.strict_tools),
-            self.git,
+        composite_boundary_options(CompositeBoundarySpec {
+            mode: boundary_mode_from_flag(full),
+            max_issues: self.max_issues,
+            strict_tools: tool_strictness(self.strict_tools),
+            git: self.git,
             agent_env,
-            network_mode(offline),
-        )
+            network: network_mode(offline),
+        })
     }
 
     pub(super) fn to_fast_options(&self, agent_env: AgentEnv, offline: bool) -> FastOptions {
@@ -393,25 +393,28 @@ const fn boundary_mode_from_flag(workspace: bool) -> BoundaryMode {
     }
 }
 
-const fn composite_boundary_options(
+#[derive(Clone, Copy)]
+struct CompositeBoundarySpec {
     mode: BoundaryMode,
     max_issues: usize,
     strict_tools: ToolStrictness,
     git: CliGitMode,
     agent_env: AgentEnv,
     network: NetworkMode,
-) -> BoundaryOptions {
+}
+
+const fn composite_boundary_options(spec: CompositeBoundarySpec) -> BoundaryOptions {
     BoundaryOptions {
-        mode,
-        max_issues,
+        mode: spec.mode,
+        max_issues: spec.max_issues,
         scope: ScopeEnforce::Off,
         lock_tests: true,
         config_lock: ConfigLockRequest::DefaultLocked,
         snapshot: SnapshotAction::Keep,
-        strict_tools,
-        network,
-        git_mode: cli_git_to_git(git),
-        agent_env,
+        strict_tools: spec.strict_tools,
+        network: spec.network,
+        git_mode: cli_git_to_git(spec.git),
+        agent_env: spec.agent_env,
     }
 }
 

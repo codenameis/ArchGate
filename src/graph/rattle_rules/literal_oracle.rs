@@ -5,6 +5,46 @@ use syn::{BinOp, File, Lit};
 
 use super::super::rules::{attrs_have_cfg_test, is_test_fn_attr};
 
+pub(super) fn collect_prod_const_literals(ast: &File, out: &mut BTreeSet<String>) {
+    struct ConstLitScan<'a>(&'a mut BTreeSet<String>);
+    impl<'ast> Visit<'ast> for ConstLitScan<'_> {
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if !attrs_have_cfg_test(&node.attrs) {
+                visit::visit_item_mod(self, node);
+            }
+        }
+        fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+            if !attrs_have_cfg_test(&node.attrs) {
+                visit::visit_expr(self, &node.expr);
+            }
+        }
+        fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+            if !attrs_have_cfg_test(&node.attrs) {
+                visit::visit_expr(self, &node.expr);
+            }
+        }
+        fn visit_impl_item_const(&mut self, node: &'ast syn::ImplItemConst) {
+            if !attrs_have_cfg_test(&node.attrs) {
+                visit::visit_expr(self, &node.expr);
+            }
+        }
+        fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
+            match &node.lit {
+                Lit::Str(ls) => {
+                    self.0.insert(ls.value());
+                }
+                Lit::Int(li) => {
+                    self.0.insert(li.base10_digits().to_owned());
+                }
+                _ => {}
+            }
+        }
+        fn visit_item_fn(&mut self, _node: &'ast syn::ItemFn) {}
+        fn visit_impl_item_fn(&mut self, _node: &'ast syn::ImplItemFn) {}
+    }
+    ConstLitScan(out).visit_file(ast);
+}
+
 pub(super) fn collect_test_fixture_literals(
     rel_path: &str,
     ast: &File,
@@ -113,23 +153,38 @@ impl<'ast> Visit<'ast> for LiteralScan<'_> {
         visit::visit_pat(self, node);
     }
 
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if matches!(self.mode, ScanMode::ProdBranches { .. })
-            && matches!(
-                node.method.to_string().as_str(),
-                "starts_with" | "ends_with" | "contains"
-            )
-        {
-            let prev = self.active;
-            self.active = true;
-            for arg in &node.args {
-                self.visit_expr(arg);
-            }
-            self.active = prev;
-            self.visit_expr(&node.receiver);
+    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+        if matches!(self.mode, ScanMode::TestFixtures { .. }) && is_assert_macro(&node.mac) {
             return;
         }
-        visit::visit_expr_method_call(self, node);
+        visit::visit_expr_macro(self, node);
+    }
+
+    fn visit_stmt_macro(&mut self, node: &'ast syn::StmtMacro) {
+        if matches!(self.mode, ScanMode::TestFixtures { .. }) && is_assert_macro(&node.mac) {
+            return;
+        }
+        visit::visit_stmt_macro(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = node.method.to_string();
+        let is_str_match = matches!(method.as_str(), "starts_with" | "ends_with" | "contains");
+        match &self.mode {
+            ScanMode::ProdBranches { .. } if is_str_match => {
+                let prev = self.active;
+                self.active = true;
+                for arg in &node.args {
+                    self.visit_expr(arg);
+                }
+                self.active = prev;
+                self.visit_expr(&node.receiver);
+            }
+            ScanMode::TestFixtures { .. } if is_str_match => {
+                self.visit_expr(&node.receiver);
+            }
+            _ => visit::visit_expr_method_call(self, node),
+        }
     }
 
     fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
@@ -184,4 +239,11 @@ impl LiteralScan<'_> {
             }
         }
     }
+}
+
+fn is_assert_macro(mac: &syn::Macro) -> bool {
+    mac.path.segments.last().is_some_and(|seg| {
+        let name = seg.ident.to_string();
+        name.starts_with("assert") || name.starts_with("debug_assert")
+    })
 }

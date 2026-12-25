@@ -14,33 +14,43 @@ use super::{
 
 const STD_OPEN_ENUMS: [&str; 5] = ["Option", "Result", "Ordering", "Poll", "ControlFlow"];
 
+pub(super) struct EncapCheckInput<'a> {
+    pub(super) file: &'a super::RattleFileInput<'a>,
+    pub(super) ast: &'a File,
+    pub(super) cfg: &'a RattleGateConfig,
+    pub(super) facts: &'a RattleWorkspaceFacts,
+    pub(super) role: LayerRole,
+}
+
 pub(super) fn check_struct_fields_and_enums(
-    file: &super::RattleFileInput<'_>,
-    ast: &File,
-    cfg: &RattleGateConfig,
-    facts: &RattleWorkspaceFacts,
-    role: LayerRole,
+    input: &EncapCheckInput<'_>,
     out: &mut Vec<RattleDiagnostic>,
 ) {
     let is_dto_or_cfg = matches!(
-        role,
+        input.role,
         LayerRole::Dto | LayerRole::Config | LayerRole::IngressParser
     );
-    check_struct_items(file.rel_path, &ast.items, cfg, is_dto_or_cfg, out);
+    check_struct_items(
+        input.file.rel_path,
+        &input.ast.items,
+        input.cfg,
+        is_dto_or_cfg,
+        out,
+    );
     let mut aliases = BTreeMap::new();
     let mut glob_enums = BTreeMap::new();
-    collect_enum_imports(&ast.items, facts, &mut aliases, &mut glob_enums);
-    let caller_mod = file_mod_stem(file.rel_path);
+    collect_enum_imports(&input.ast.items, input.facts, &mut aliases, &mut glob_enums);
+    let caller_mod = file_mod_stem(input.file.rel_path);
     EnumBranchVisitor {
-        crate_name: file.crate_name,
-        rel_path: file.rel_path,
+        crate_name: input.file.crate_name,
+        rel_path: input.file.rel_path,
         caller_mod: &caller_mod,
-        facts,
+        facts: input.facts,
         aliases: &aliases,
         glob_enums: &glob_enums,
         out,
     }
-    .visit_file(ast);
+    .visit_file(input.ast);
 }
 
 fn check_struct_items(

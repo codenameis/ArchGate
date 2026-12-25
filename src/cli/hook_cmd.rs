@@ -30,7 +30,14 @@ pub(super) fn run_hook<R: Read>(
 
     if let Some(env) = hook_antigravity::parse_envelope(&raw) {
         let eff_root = hook_antigravity::resolve_effective_root(root, &env);
-        let outcome = run_antigravity_hook(&eff_root, config, offline, args, &env, opts);
+        let outcome = run_antigravity_hook(&AgyHookCtx {
+            eff_root: &eff_root,
+            config,
+            offline,
+            args,
+            env: &env,
+            opts,
+        });
         return hook_antigravity::format_outcome(args.event(), &outcome);
     }
 
@@ -77,16 +84,18 @@ pub(super) fn run_hook<R: Read>(
     }
 }
 
-fn run_antigravity_hook(
-    eff_root: &Path,
-    config: Option<&PathBuf>,
+struct AgyHookCtx<'a> {
+    eff_root: &'a Path,
+    config: Option<&'a PathBuf>,
     offline: bool,
-    args: &HookArgs,
-    env: &AntigravityEnvelope,
+    args: &'a HookArgs,
+    env: &'a AntigravityEnvelope,
     opts: guard::GuardOptions,
-) -> HookOutcome {
-    if !hook_session::is_harness_initialized(eff_root, config.is_some()) {
-        return if args.event() == HookCommand::SessionStart {
+}
+
+fn run_antigravity_hook(ctx: &AgyHookCtx<'_>) -> HookOutcome {
+    if !hook_session::is_harness_initialized(ctx.eff_root, ctx.config.is_some()) {
+        return if ctx.args.event() == HookCommand::SessionStart {
             HookOutcome {
                 exit_code: 0,
                 stdout: "{}\n".to_owned(),
@@ -96,10 +105,10 @@ fn run_antigravity_hook(
             HookOutcome::allow()
         };
     }
-    let code = args.block_exit_code();
-    match args.event() {
+    let code = ctx.args.block_exit_code();
+    match ctx.args.event() {
         HookCommand::PreCmd => {
-            let cmds = match hook_antigravity::extract_commands(env) {
+            let cmds = match hook_antigravity::extract_commands(ctx.env) {
                 Ok(list) => list,
                 Err(msg) => {
                     return HookOutcome::block(
@@ -113,19 +122,21 @@ fn run_antigravity_hook(
                 }
             };
             for cmd in cmds {
-                let outcome = guard::run_pre_cmd(&cmd, &opts);
+                let outcome = guard::run_pre_cmd(&cmd, &ctx.opts);
                 if outcome.exit_code != 0 {
                     return outcome;
                 }
             }
             HookOutcome::allow()
         }
-        HookCommand::PreEdit => run_antigravity_pre_edit(eff_root, config, env, opts, code),
-        HookCommand::PostAudit => run_antigravity_post_audit(eff_root, env, code),
+        HookCommand::PreEdit => {
+            run_antigravity_pre_edit(ctx.eff_root, ctx.config, ctx.env, ctx.opts, code)
+        }
+        HookCommand::PostAudit => run_antigravity_post_audit(ctx.eff_root, ctx.env, code),
         HookCommand::SessionStart => hook_session::run_session_start(
-            eff_root,
-            config,
-            if offline {
+            ctx.eff_root,
+            ctx.config,
+            if ctx.offline {
                 NetworkMode::Offline
             } else {
                 NetworkMode::Online
@@ -133,12 +144,12 @@ fn run_antigravity_hook(
             hook_session::HookWireFormat::Antigravity,
         ),
         HookCommand::Stop => {
-            let mode = if opts.agent_env.is_full_scan() {
+            let mode = if ctx.opts.agent_env.is_full_scan() {
                 BoundaryMode::Full
             } else {
                 BoundaryMode::Diff
             };
-            run_stop_hook(eff_root, config, offline, code, mode)
+            run_stop_hook(ctx.eff_root, ctx.config, ctx.offline, code, mode)
         }
     }
 }
