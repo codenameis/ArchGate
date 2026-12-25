@@ -250,7 +250,7 @@ pub(super) fn default_banned_mods() -> Vec<String> {
     .collect()
 }
 pub(super) const fn default_prod_loc() -> usize {
-    450
+    800
 }
 pub(super) const fn default_total_loc() -> usize {
     800
@@ -262,7 +262,7 @@ pub(super) const fn default_fan_out() -> usize {
     12
 }
 pub(super) const fn default_comp_prod_loc() -> usize {
-    550
+    800
 }
 pub(super) const fn default_comp_fan_out() -> usize {
     18

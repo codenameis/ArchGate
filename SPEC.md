@@ -290,7 +290,7 @@ pub trait DeepFlowAnalyzer: Send + Sync {
 | `RG-DAG-002` | Tier 2-A | SCC 순환 참조 검출 | Tarjan SCC `|SCC| >= 2` | `12` |
 | `RG-TCB-001` | Tier 2-A | TCB(`unsafe`·FFI·`asm!`·`static mut`) 물리 격리 | 허용 구역 외 `unsafe`/FFI 전면 차단, 내부 블록당 1연산 + `// SAFETY:` | `12` |
 | `RG-COH-001` | Tier 2-A | 백화점식 수평 덤프 모듈명 생성 금지 | `utils`/`helpers`/`common`/`types`/`misc`/`manager`/`shared`/`mod.rs` | `12` |
-| `RG-COH-002` | Tier 2-A | 파일 LOC · 함수 중첩 깊이 · 모듈 Fan-out 상한 | Prod `<= 450` / Total `<= 800`, 중첩 `<= 4`, Fan-out `<= 12` | `12` |
+| `RG-COH-002` | Tier 2-A | 파일 LOC · 함수 중첩 깊이 · 모듈 Fan-out 상한 | Prod `<= 800` / Total `<= 800` (권장 `450`), 중첩 `<= 4`, Fan-out `<= 12` | `12` |
 | `RG-COH-003` | Tier 2-A | 일반 도메인 구조체 외부 `pub` 필드 노출 차단 | 비-DTO/Config 구조체의 `pub` 및 타 기능 노출 `pub(crate)` 필드 | `12` |
 | `RG-COH-004` | Tier 2-A | 도메인 `pub enum` 외부 직접 분기 차단 | 정의 모듈 외 `match`/`if let`/`while let`/`let else`/`matches!` | `12` |
 | `RG-COH-005` | Tier 2-A | 패스스루 인자(Tramp Data) 및 Data Clumps 차단 | 패스스루 깊이 `>= 2`, 원시 묶음 `>= 3`필드 × `>= 3`함수 | `12` |
@@ -349,10 +349,10 @@ pub trait DeepFlowAnalyzer: Send + Sync {
 #### `RG-COH-002` — 파일 LOC · 함수 중첩 깊이 · 모듈 외부 Fan-out 상한
 - **검사 계층:** Tier 2-A
 - **트리거 조건:**
-  1. 단일 `.rs` 파일의 프로덕션 줄 수(`#[cfg(test)]` 모듈, 빈 줄, 순수 주석 제외) `> 450` LOC 또는 테스트 포함 전체 파일 `> 800` LOC.
+  1. 단일 `.rs` 파일의 프로덕션 줄 수(`#[cfg(test)]` 모듈, 빈 줄, 순수 주석 제외) `> 800` LOC 또는 테스트 포함 전체 파일 `> 800` LOC (권장 목표 `450` LOC).
   2. 함수 본문 내 제어 흐름 블록(`if`, `match`, `loop`, `while`, `for`, `async {}`, 클로저)의 최대 중첩 깊이 `> 4`.
   3. 단일 모듈 `m`이 참조하는 고유 외부 모듈 수 `FanOut(m) > 12` (`core`, `alloc`, `std` 표준 크레이트 제외; 동일 워크스페이스 타 모듈 및 외부 서드파티 크레이트 루트 기준 집계).
-- **허용 예외 조건:** `[cohesion].composition_roots`에 명시 등록된 최상위 조립/CLI 디스패치 모듈에 한해 Prod `<= 550` LOC, `FanOut <= 18` 허용(무의미한 단일 호출 래퍼 파일 남발 방지).
+- **허용 예외 조건:** `[cohesion].composition_roots`에 명시 등록된 최상위 조립/CLI 디스패치 모듈에 한해 `FanOut <= 18` 허용(무의미한 단일 호출 래퍼 파일 남발 방지).
 - **종료 코드 및 출력:** `Exit 12`
   ```text
   [RG-COH-002] <file>:<line>:1: cohesion limit exceeded (<metric>=<observed>, max=<limit>) | fix: decompose into pub(super) child submodule or extract pure helper
@@ -829,11 +829,11 @@ min_expect_reason_chars = 16
 
 [cohesion]
 banned_module_names = ["utils", "helpers", "common", "types", "misc", "manager", "shared", "mod"]
-max_prod_loc = 450
+max_prod_loc = 800
 max_total_loc = 800
 max_nesting_depth = 4
 max_module_fan_out = 12
-composition_root_max_prod_loc = 550
+composition_root_max_prod_loc = 800
 composition_root_max_fan_out = 18
 max_tramp_pass_depth = 1
 data_clump_min_fields = 3

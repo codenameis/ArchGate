@@ -12,7 +12,7 @@ use crate::workspace::{WorkspacePaths, is_dedicated_test_file};
 
 use super::BoundaryError;
 
-const PROD_LOC_HARD_CAP: usize = 600;
+const PROD_LOC_HARD_CAP: usize = 800;
 const TOTAL_LOC_HARD_CAP: usize = 800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

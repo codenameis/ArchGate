@@ -505,12 +505,12 @@ fn v6_dual_loc_file_bloat_tiers_and_exit_zero() {
     }
     clean_src.push_str("        assert!(s > 0);\n    }\n}\n");
 
-    let mut adv_src = String::new();
-    for i in 0..480 {
-        writeln!(adv_src, "pub fn a_{i}() -> i32 {{ {i} }}").unwrap();
+    let mut mid_src = String::new();
+    for i in 0..620 {
+        writeln!(mid_src, "pub fn a_{i}() -> i32 {{ {i} }}").unwrap();
     }
     let mut cap_src = String::new();
-    for i in 0..620 {
+    for i in 0..820 {
         writeln!(cap_src, "pub fn c_{i}() -> i32 {{ {i} }}").unwrap();
     }
     let repo = make_temp_crate(
@@ -518,10 +518,10 @@ fn v6_dual_loc_file_bloat_tiers_and_exit_zero() {
         &[
             (
                 "src/lib.rs",
-                "pub mod clean_with_tests;\npub mod advisory_big;\npub mod over_cap_big;\n",
+                "pub mod clean_with_tests;\npub mod mid_ok;\npub mod over_cap_big;\n",
             ),
             ("src/clean_with_tests.rs", &clean_src),
-            ("src/advisory_big.rs", &adv_src),
+            ("src/mid_ok.rs", &mid_src),
             ("src/over_cap_big.rs", &cap_src),
         ],
     );
@@ -554,14 +554,12 @@ fn v6_dual_loc_file_bloat_tiers_and_exit_zero() {
         .iter()
         .filter(|h| h.kind == "file_bloat")
         .collect();
-    assert_eq!(bloat.len(), 2);
+    assert_eq!(bloat.len(), 1);
     assert!(bloat.iter().all(|h| h.file != "src/clean_with_tests.rs"));
-    assert!(bloat.iter().any(|h| h.file == "src/advisory_big.rs"
-        && h.tier.as_deref() == Some("advisory")
-        && h.prod_lines == Some(480)));
+    assert!(bloat.iter().all(|h| h.file != "src/mid_ok.rs"));
     assert!(bloat.iter().any(|h| h.file == "src/over_cap_big.rs"
         && h.tier.as_deref() == Some("over_cap")
-        && h.prod_lines == Some(620)));
+        && h.prod_lines == Some(820)));
 }
 
 #[test]

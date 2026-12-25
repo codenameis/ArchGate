@@ -9,8 +9,7 @@ use crate::policy::{FileRole, PolicyMode};
 use crate::vcs::{GitMode, VcsBackend};
 use crate::workspace::{self, WorkspacePaths};
 
-const FILE_BLOAT_ADVISORY_PROD_LINES: usize = 450;
-const FILE_BLOAT_OVER_CAP_PROD_LINES: usize = 600;
+const FILE_BLOAT_OVER_CAP_PROD_LINES: usize = 800;
 const FILE_BLOAT_OVER_CAP_TOTAL_LINES: usize = 800;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -90,14 +89,9 @@ fn collect_file_bloat(input: &HygieneInput<'_>, findings: &mut Vec<HygieneFindin
         }
         let prod = analyzed.summary.prod_lines;
         let total = analyzed.summary.total_lines;
-        let tier =
-            if prod > FILE_BLOAT_OVER_CAP_PROD_LINES || total > FILE_BLOAT_OVER_CAP_TOTAL_LINES {
-                Some("over_cap")
-            } else if prod > FILE_BLOAT_ADVISORY_PROD_LINES {
-                Some("advisory")
-            } else {
-                None
-            };
+        let tier = (prod > FILE_BLOAT_OVER_CAP_PROD_LINES
+            || total > FILE_BLOAT_OVER_CAP_TOTAL_LINES)
+            .then_some("over_cap");
         if let Some(tier_label) = tier {
             findings.push(HygieneFinding {
                 kind: "file_bloat".to_owned(),
