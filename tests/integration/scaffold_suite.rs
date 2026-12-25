@@ -420,7 +420,7 @@ fn rattle_reg_config_and_tcb_cohesion_rules() {
     assert!(cfg.is_tcb_path("src/ffi.rs", "demo"));
     assert!(!cfg.is_tcb_path("src/traffic.rs", "demo"));
 
-    let big_body = "pub fn ok() { if true {} else if false {} else if true {} else if false {} else if true {} }\n".repeat(460);
+    let big_body = "pub fn ok() { if true {} else if false {} else if true {} else if false {} else if true {} }\n".repeat(810);
     let f_top_cfg = RattleFileInput {
         rel_path: "src/big.rs",
         crate_name: "demo",
