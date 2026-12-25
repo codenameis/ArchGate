@@ -62,6 +62,7 @@ pub(super) fn ensure_sidecar_session(
         cfg.expected_model_sha256.as_deref(),
     )?;
 
+    let host_ip = endpoint.host_ip_str();
     let ctx_arg = cfg.context_size.clamp(512, 524_288).to_string();
     let mut child = Command::new(&exe_path)
         .current_dir(&models_dir)
@@ -71,7 +72,7 @@ pub(super) fn ensure_sidecar_session(
             "--alias",
             &cfg.model,
             "--host",
-            "127.0.0.1",
+            &host_ip,
             "--port",
             &endpoint.port().to_string(),
             "--jinja",
@@ -188,11 +189,10 @@ fn candidate_models_dirs(root: &Path, cfg: &SlmSidecarCfg) -> Vec<PathBuf> {
         dirs.push(PathBuf::from(home).join(".archgate").join("models"));
     }
     if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(4) {
+        for ancestor in exe.ancestors().skip(1).take(8) {
             dirs.push(ancestor.join("models"));
         }
     }
-    dirs.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("models"));
     dirs
 }
 
@@ -227,7 +227,9 @@ fn verify_model_sha256(
         .map(str::to_owned)
         .or_else(|| read_expected_hash_from_sums(models_dir, gguf_name));
     let Some(expected_hex) = expected else {
-        return Ok(());
+        return Err(SlmClientError::Integrity(format!(
+            "missing SHA-256 checksum for {gguf_name}; configure expected_model_sha256 or SHA256SUMS.txt"
+        )));
     };
     let gguf_path = models_dir.join(gguf_name);
     let mut file = std::fs::File::open(&gguf_path)

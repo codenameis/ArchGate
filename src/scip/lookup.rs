@@ -93,6 +93,33 @@ impl<'a> ScipSymbolLookup<'a> {
     }
 
     #[must_use]
+    pub fn classify_result_or_option_call(&self, rel_path: &str, line: usize) -> Option<bool> {
+        let doc = self.doc_map.get(rel_path).copied()?;
+        let mut saw_option = false;
+        for occ in &doc.occurrences {
+            let Some(range) = occ.range else {
+                continue;
+            };
+            if range.start_line != line {
+                continue;
+            }
+            let raw = match &occ.symbol {
+                ScipSymbolKey::Global(s) => s.as_str(),
+                ScipSymbolKey::Local { symbol, .. } => symbol.as_str(),
+            };
+            if raw.contains("core/result/Result#")
+                && (raw.contains("unwrap_or") || raw.contains("ok("))
+            {
+                return Some(true);
+            }
+            if raw.contains("core/option/Option#") && raw.contains("unwrap_or") {
+                saw_option = true;
+            }
+        }
+        if saw_option { Some(false) } else { None }
+    }
+
+    #[must_use]
     pub fn classify_use_target_is_trait(
         &self,
         rel_path: &str,

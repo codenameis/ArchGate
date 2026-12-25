@@ -75,21 +75,12 @@ impl TcbVisitor<'_> {
         }
         false
     }
-}
-
-impl<'ast> Visit<'ast> for TcbVisitor<'_> {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if attrs_have_cfg_test(&node.attrs) {
-            return;
-        }
-        visit::visit_item_mod(self, node);
-    }
-    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        if node.sig.unsafety.is_some() {
-            let line = node.sig.span().start().line;
+    fn check_fn_sig_and_attrs(&mut self, sig: &syn::Signature, attrs: &[Attribute]) {
+        let line = sig.span().start().line;
+        if sig.unsafety.is_some() {
             if !self.in_tcb {
                 self.emit_outside_tcb(line, 1, "unsafe fn");
-            } else if !node.attrs.iter().any(attr_has_safety_heading) {
+            } else if !attrs.iter().any(attr_has_safety_heading) {
                 push_diag(
                     self.out,
                     DiagMeta {
@@ -104,15 +95,67 @@ impl<'ast> Visit<'ast> for TcbVisitor<'_> {
                 );
             }
         }
-        if node
-            .attrs
-            .iter()
-            .any(|a| a.path().is_ident("no_mangle") || a.path().is_ident("export_name"))
-            && !self.in_tcb
-        {
-            self.emit_outside_tcb(node.sig.span().start().line, 1, "exported_ffi_symbol");
+        if sig.abi.is_some() && !self.in_tcb {
+            self.emit_outside_tcb(line, 1, "extern ABI fn");
         }
+        if has_exported_ffi_attr(attrs) && !self.in_tcb {
+            self.emit_outside_tcb(line, 1, "exported_ffi_symbol");
+        }
+    }
+}
+
+fn has_exported_ffi_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if a.path().is_ident("no_mangle") || a.path().is_ident("export_name") {
+            return true;
+        }
+        if a.path().is_ident("unsafe")
+            && let Meta::List(list) = &a.meta
+        {
+            let txt = list.tokens.to_string();
+            return txt.starts_with("no_mangle") || txt.starts_with("export_name");
+        }
+        false
+    })
+}
+
+impl<'ast> Visit<'ast> for TcbVisitor<'_> {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if attrs_have_cfg_test(&node.attrs) {
+            return;
+        }
+        visit::visit_item_mod(self, node);
+    }
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.check_fn_sig_and_attrs(&node.sig, &node.attrs);
         visit::visit_item_fn(self, node);
+    }
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.check_fn_sig_and_attrs(&node.sig, &node.attrs);
+        visit::visit_impl_item_fn(self, node);
+    }
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        self.check_fn_sig_and_attrs(&node.sig, &node.attrs);
+        visit::visit_trait_item_fn(self, node);
+    }
+    fn visit_item_union(&mut self, node: &'ast syn::ItemUnion) {
+        if !self.in_tcb {
+            self.emit_outside_tcb(node.span().start().line, 1, "union");
+        }
+        visit::visit_item_union(self, node);
+    }
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if !self.in_tcb
+            && let Expr::Path(ep) = &*node.func
+            && let Some(last) = ep.path.segments.last()
+            && matches!(
+                last.ident.to_string().as_str(),
+                "transmute" | "transmute_copy"
+            )
+        {
+            self.emit_outside_tcb(ep.span().start().line, 1, "mem::transmute");
+        }
+        visit::visit_expr_call(self, node);
     }
     fn visit_item_foreign_mod(&mut self, node: &'ast syn::ItemForeignMod) {
         if !self.in_tcb {

@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
-use similar::TextDiff;
+use similar::{ChangeTag, TextDiff};
 use walkdir::WalkDir;
 
 use crate::policy;
@@ -218,6 +218,51 @@ fn walk_err_to_ws(err: walkdir::Error, fallback: &Path) -> WorkspaceError {
         .into_io_error()
         .unwrap_or_else(|| std::io::Error::other("walkdir error"));
     WorkspaceError::Io { path, source }
+}
+
+pub(super) fn collect_changed_lines(
+    root: &Path,
+    target_files: &BTreeSet<String>,
+    mut head_contents: impl FnMut(&str) -> Result<Option<String>, crate::vcs::VcsError>,
+) -> Result<BTreeMap<String, BTreeSet<usize>>, crate::vcs::VcsError> {
+    let mut out = BTreeMap::new();
+    for rel in target_files {
+        let norm = crate::workspace::normalize_rel_path(rel)
+            .trim_end_matches('/')
+            .to_owned();
+        let Some(after) = read_optional_utf8(&root.join(&norm))? else {
+            continue;
+        };
+        let before = head_contents(&norm)?.unwrap_or_default();
+        let before_norm = before.replace("\r\n", "\n");
+        let after_norm = after.replace("\r\n", "\n");
+        let diff = TextDiff::from_lines(&before_norm, &after_norm);
+        let lines = diff
+            .iter_all_changes()
+            .filter(|c| c.tag() == ChangeTag::Insert)
+            .filter_map(|c| c.new_index().map(|idx| idx + 1))
+            .collect();
+        out.insert(rel.clone(), lines);
+    }
+    Ok(out)
+}
+
+pub(super) fn deepest_owning_package(
+    pkg_dirs: &[(String, String)],
+    rel_file: &str,
+) -> Option<String> {
+    let mut best: Option<(usize, &str)> = None;
+    for (dir, name) in pkg_dirs {
+        let matches = dir.is_empty()
+            || rel_file == dir
+            || rel_file
+                .strip_prefix(dir.as_str())
+                .is_some_and(|rest| rest.starts_with('/'));
+        if matches && best.is_none_or(|(best_len, _)| dir.len() > best_len) {
+            best = Some((dir.len(), name.as_str()));
+        }
+    }
+    best.map(|(_, name)| name.to_owned())
 }
 
 #[cfg(test)]

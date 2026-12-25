@@ -236,6 +236,8 @@ struct AuditRattleArgs {
     behavior: AuditRattleBehaviorFlags,
     #[arg(long, value_name = "DIR")]
     emit_packet: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "REV")]
+    base_ref: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -275,6 +277,10 @@ impl AuditArgs {
             || self.rattle.behavior.require_slm
             || self.rattle.behavior.fail_on_escalation
             || self.rattle.emit_packet.is_some()
+    }
+
+    pub(super) fn base_ref_override(&self) -> Option<&str> {
+        self.rattle.base_ref.as_deref()
     }
 
     pub(super) fn to_rattle_review_options(

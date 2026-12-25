@@ -252,7 +252,7 @@ pub trait DeepFlowAnalyzer: Send + Sync {
    - `max-fn-params-bools = 2`
    - `max-struct-bools = 2`
    - `allow-unwrap-in-tests = true`, `allow-expect-in-tests = true`, `allow-panic-in-tests = true`, `allow-indexing-slicing-in-tests = true`, `allow-dbg-in-tests = false`
-3. **Unit Separator(`0x1F`) 기반 `-F` 주입:** 모든 강제 금지 린트를 `-F\x1f<lint_name>` 형태로 `CARGO_ENCODED_RUSTFLAGS`에 직렬화해 주입한다. `rustc`/`Clippy`의 `-F`(`--forbid`)는 소스 코드의 `#[allow]`/`#[expect]` 및 `Cargo.toml` `[lints]`보다 절대 우선한다.
+3. **Unit Separator(`0x1F`) 기반 `-D` 주입 + Tier 0 AST `RG-TRUST-004` 결합:** 모든 강제 금지 린트를 `-D\x1f<lint_name>` 형태로 `CARGO_ENCODED_RUSTFLAGS`에 직렬화해 주입한다. (`-F`/`--forbid`는 `clap`/`serde`/`thiserror`/`prost` 등 proc-macro가 내부 생성하는 `#[allow(clippy::style/complexity/pedantic/restriction)]`와 충돌해 `E0453` 컴파일 실패를 유발하므로, 외부 `-D`로 린트를 강제하고 사용자 소스 코드의 모든 `#[allow]`/`#[expect]` 우회는 선행 Tier 0 `RG-TRUST-004` AST 검사가 원천 차단한다.)
 4. **실행 커맨드 및 JSON 인과 압축:**
    ```text
    cargo clippy --workspace --all-targets --all-features --message-format=json --no-deps

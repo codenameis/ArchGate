@@ -1,9 +1,11 @@
 use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
-use syn::{Attribute, File, ImplItem, Item};
+use syn::visit::Visit;
+use syn::{Attribute, File, Meta};
 
 use crate::policy::{RattleDiagnostic, RattleExitCode, RattleGateConfig};
 
+use super::super::normalize::for_each_effective_meta;
+use super::super::rules::parse_expect_list;
 use super::{DiagMeta, push_diag};
 
 pub(super) fn check_lint_attributes(
@@ -13,132 +15,108 @@ pub(super) fn check_lint_attributes(
     in_tcb: bool,
     out: &mut Vec<RattleDiagnostic>,
 ) {
-    let mut visitor = LintAttrVisitor {
+    let mut v = EffectiveLintVisitor {
         rel_path,
         cfg,
         in_tcb,
         out,
     };
-    visitor.visit_file(ast);
+    v.visit_file(ast);
 }
 
-struct LintAttrVisitor<'a> {
+struct EffectiveLintVisitor<'a> {
     rel_path: &'a str,
     cfg: &'a RattleGateConfig,
     in_tcb: bool,
     out: &'a mut Vec<RattleDiagnostic>,
 }
 
-impl LintAttrVisitor<'_> {
-    fn inspect_attrs(&mut self, attrs: &[Attribute]) {
-        for attr in attrs {
-            let line = attr.span().start().line;
-            let col = attr.span().start().column + 1;
-            let is_inner = matches!(attr.style, syn::AttrStyle::Inner(_));
-            let meta = DiagMeta {
+impl EffectiveLintVisitor<'_> {
+    fn inspect_one(&mut self, attr: &Attribute) {
+        for_each_effective_meta(std::slice::from_ref(attr), |style, line, meta| {
+            let meta_diag = DiagMeta {
                 rule_id: "RG-TRUST-004",
                 exit_code: RattleExitCode::TrustViolation.code(),
                 file: self.rel_path,
                 line,
-                col,
+                col: attr.span().start().column + 1,
             };
-            if attr.path().is_ident("allow") {
+            let path = meta.path();
+            if path.is_ident("allow") || path.segments.last().is_some_and(|s| s.ident == "allow") {
                 push_diag(
                     self.out,
-                    meta,
+                    meta_diag,
                     "unauthorized #[allow(...)] attribute",
                     "remove suppression attribute and resolve underlying defect",
                 );
-            } else if attr.path().is_ident("expect") {
-                self.inspect_expect(attr, meta);
-            } else if attr.path().is_ident("cfg_attr")
-                && let Ok(list) = attr.meta.require_list()
-                && list.tokens.to_string().contains("allow")
+            } else if path.is_ident("expect")
+                || path.segments.last().is_some_and(|s| s.ident == "expect")
             {
-                push_diag(
-                    self.out,
-                    meta,
-                    "unauthorized cfg_attr(..., allow(...)) bypass",
-                    "remove conditional lint suppression",
-                );
-            } else if is_inner
-                && (attr.path().is_ident("deny")
-                    || attr.path().is_ident("forbid")
-                    || attr.path().is_ident("warn"))
-                && let Ok(list) = attr.meta.require_list()
-                && (list.tokens.to_string().contains("warnings")
-                    || attr.path().is_ident("forbid")
-                    || attr.path().is_ident("warn"))
+                self.inspect_expect(meta, meta_diag);
+            } else if matches!(style, syn::AttrStyle::Inner(_))
+                && (path.is_ident("deny") || path.is_ident("forbid") || path.is_ident("warn"))
+                && let Meta::List(list) = meta
             {
-                let attr_name = attr
-                    .path()
-                    .get_ident()
-                    .map_or_else(|| "lint".to_owned(), ToString::to_string);
-                push_diag(
-                    self.out,
-                    meta,
-                    format!(
-                        "crate-root lint directive '#![{attr_name}(...)]' overrides controller"
-                    ),
-                    "remove crate-root lint directive; configure via rattle-gate.toml",
-                );
+                let txt = list.tokens.to_string();
+                let is_warnings = txt.split(',').any(|p| p.trim() == "warnings");
+                if is_warnings || path.is_ident("warn") {
+                    let attr_name = path
+                        .get_ident()
+                        .map_or_else(|| "lint".to_owned(), ToString::to_string);
+                    push_diag(
+                        self.out,
+                        meta_diag,
+                        format!(
+                            "crate-root lint directive '#![{attr_name}(...)]' overrides controller"
+                        ),
+                        "remove crate-root lint directive; configure via rattle-gate.toml",
+                    );
+                }
             }
-        }
+        });
     }
 
-    fn inspect_expect(&mut self, attr: &Attribute, meta: DiagMeta<'_>) {
+    fn inspect_expect(&mut self, meta: &Meta, diag_meta: DiagMeta<'_>) {
         if !self.in_tcb {
             push_diag(
                 self.out,
-                meta,
+                diag_meta,
                 "unauthorized #[expect(...)] outside [tcb]",
                 "remove #[expect] or fix the lint finding",
             );
             return;
         }
-        let body = attr
-            .meta
+        let Some((has_reason, lints)) = parse_expect_list(meta) else {
+            push_diag(
+                self.out,
+                diag_meta,
+                "TCB #[expect] must list lints with sufficient reason",
+                "add reason >= min_expect_reason_chars for approved TCB lint",
+            );
+            return;
+        };
+        let allowed = &self.cfg.tcb().allowed_expect_lints;
+        let all_allowed = !lints.is_empty() && lints.iter().all(|l| allowed.iter().any(|a| a == l));
+        let body = meta
             .require_list()
             .ok()
             .map_or_else(String::new, |l| l.tokens.to_string());
-        let lint_allowed = self
-            .cfg
-            .tcb()
-            .allowed_expect_lints
-            .iter()
-            .any(|lint| body.contains(lint));
-        let reason_ok = extract_reason_len(&body) >= self.cfg.tcb().min_expect_reason_chars;
-        if !lint_allowed || !reason_ok {
+        let reason_ok =
+            has_reason && extract_reason_len(&body) >= self.cfg.tcb().min_expect_reason_chars;
+        if !all_allowed || !reason_ok {
             push_diag(
                 self.out,
-                meta,
-                "TCB #[expect] must target allowed_expect_lints with sufficient reason",
-                "add reason >= min_expect_reason_chars for an approved TCB lint",
+                diag_meta,
+                "TCB #[expect] must target ONLY allowed_expect_lints with sufficient reason",
+                "restrict #[expect] to approved TCB lints with reason >= min_expect_reason_chars",
             );
         }
     }
 }
 
-impl<'ast> Visit<'ast> for LintAttrVisitor<'_> {
-    fn visit_file(&mut self, node: &'ast File) {
-        self.inspect_attrs(&node.attrs);
-        visit::visit_file(self, node);
-    }
-    fn visit_item(&mut self, node: &'ast Item) {
-        if let Some(attrs) = crate::graph::walk::item_attrs(node) {
-            self.inspect_attrs(attrs);
-        }
-        visit::visit_item(self, node);
-    }
-    fn visit_impl_item(&mut self, node: &'ast ImplItem) {
-        if let Some(attrs) = crate::graph::walk::impl_item_attrs(node) {
-            self.inspect_attrs(attrs);
-        }
-        visit::visit_impl_item(self, node);
-    }
-    fn visit_expr_block(&mut self, node: &'ast syn::ExprBlock) {
-        self.inspect_attrs(&node.attrs);
-        visit::visit_expr_block(self, node);
+impl<'ast> Visit<'ast> for EffectiveLintVisitor<'_> {
+    fn visit_attribute(&mut self, node: &'ast Attribute) {
+        self.inspect_one(node);
     }
 }
 

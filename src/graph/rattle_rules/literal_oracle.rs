@@ -100,30 +100,86 @@ impl<'ast> Visit<'ast> for LiteralScan<'_> {
         }
     }
 
-    fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
-        let Lit::Str(ls) = &node.lit else {
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        if let syn::Pat::Lit(lit) = node
+            && matches!(self.mode, ScanMode::ProdBranches { .. })
+        {
+            let prev = self.active;
+            self.active = true;
+            self.check_lit(&lit.lit);
+            self.active = prev;
             return;
-        };
+        }
+        visit::visit_pat(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if matches!(self.mode, ScanMode::ProdBranches { .. })
+            && matches!(
+                node.method.to_string().as_str(),
+                "starts_with" | "ends_with" | "contains"
+            )
+        {
+            let prev = self.active;
+            self.active = true;
+            for arg in &node.args {
+                self.visit_expr(arg);
+            }
+            self.active = prev;
+            self.visit_expr(&node.receiver);
+            return;
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
+        self.check_lit(&node.lit);
+    }
+}
+
+impl LiteralScan<'_> {
+    fn check_lit(&mut self, lit: &Lit) {
         if !self.active {
             return;
         }
-        let line = ls.span().start().line;
+        let (val, line, col) = match lit {
+            Lit::Str(ls) => (
+                ls.value(),
+                ls.span().start().line,
+                ls.span().start().column + 1,
+            ),
+            Lit::Int(li) => {
+                let raw = li.base10_digits();
+                if matches!(raw, "0" | "1" | "2") {
+                    return;
+                }
+                (
+                    raw.to_owned(),
+                    li.span().start().line,
+                    li.span().start().column + 1,
+                )
+            }
+            _ => return,
+        };
         match &mut self.mode {
             ScanMode::TestFixtures {
                 rel_path,
                 min_str_len,
                 out,
             } => {
-                let val = ls.value();
-                if val.len() >= *min_str_len {
+                let keep = match lit {
+                    Lit::Str(_) => val.len() >= *min_str_len,
+                    Lit::Int(_) => val.len() >= 2,
+                    _ => false,
+                };
+                if keep {
                     out.entry(val)
                         .or_insert_with(|| ((*rel_path).to_owned(), line));
                 }
             }
             ScanMode::ProdBranches { added_lines } => {
                 if added_lines.contains(&line) {
-                    self.branch_out
-                        .push((ls.value(), line, ls.span().start().column + 1));
+                    self.branch_out.push((val, line, col));
                 }
             }
         }

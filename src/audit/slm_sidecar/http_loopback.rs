@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use super::SlmClientError;
 
+const MAX_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoopbackEndpoint {
     addr: SocketAddr,
@@ -58,6 +60,11 @@ impl LoopbackEndpoint {
         self.addr.port()
     }
 
+    #[must_use]
+    pub fn host_ip_str(&self) -> String {
+        self.addr.ip().to_string()
+    }
+
     pub fn get_health(&self, timeout: Duration) -> Result<u16, SlmClientError> {
         let req = format!(
             "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
@@ -107,18 +114,22 @@ impl LoopbackEndpoint {
             .map_err(|err| SlmClientError::Unreachable(err.to_string()))?;
         let mut raw_bytes = Vec::new();
         stream
+            .take(MAX_HTTP_RESPONSE_BYTES + 1)
             .read_to_end(&mut raw_bytes)
             .map_err(|err| SlmClientError::Unreachable(err.to_string()))?;
+        if u64::try_from(raw_bytes.len()).is_ok_and(|n| n > MAX_HTTP_RESPONSE_BYTES) {
+            return Err(SlmClientError::Protocol(format!(
+                "SLM HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} bytes"
+            )));
+        }
         parse_http_response(&raw_bytes)
     }
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, String), SlmClientError> {
-    let text = String::from_utf8_lossy(raw);
-    let (head, body_raw) = text
-        .split_once("\r\n\r\n")
-        .or_else(|| text.split_once("\n\n"))
+    let (head_bytes, body_bytes) = split_header_body(raw)
         .ok_or_else(|| SlmClientError::Protocol("missing HTTP header terminator".to_owned()))?;
+    let head = String::from_utf8_lossy(head_bytes);
     let status_line = head
         .lines()
         .next()
@@ -132,33 +143,51 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), SlmClientError> {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
     });
-    let body = if is_chunked {
-        decode_chunked(body_raw)?
+    let decoded = if is_chunked {
+        decode_chunked_bytes(body_bytes)?
     } else {
-        body_raw.to_owned()
+        body_bytes.to_vec()
     };
-    Ok((status, body))
+    Ok((status, String::from_utf8_lossy(&decoded).into_owned()))
 }
 
-fn decode_chunked(mut rest: &str) -> Result<String, SlmClientError> {
-    let mut out = String::new();
+fn split_header_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((raw.get(..pos)?, raw.get(pos + 4..)?));
+    }
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        return Some((raw.get(..pos)?, raw.get(pos + 2..)?));
+    }
+    None
+}
+
+fn decode_chunked_bytes(mut rest: &[u8]) -> Result<Vec<u8>, SlmClientError> {
+    let mut out = Vec::new();
     loop {
-        let (size_line, after_size) = rest
-            .split_once("\r\n")
+        let crlf = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
             .ok_or_else(|| SlmClientError::Protocol("malformed chunk size".to_owned()))?;
-        let hex = size_line.split(';').next().unwrap_or(size_line).trim();
+        let size_bytes = rest
+            .get(..crlf)
+            .ok_or_else(|| SlmClientError::Protocol("malformed chunk size".to_owned()))?;
+        let size_line = String::from_utf8_lossy(size_bytes);
+        let hex = size_line.split(';').next().unwrap_or(&size_line).trim();
         let len = usize::from_str_radix(hex, 16)
             .map_err(|err| SlmClientError::Protocol(format!("bad chunk len '{hex}': {err}")))?;
+        let after_size = rest
+            .get(crlf + 2..)
+            .ok_or_else(|| SlmClientError::Protocol("truncated chunk header".to_owned()))?;
         if len == 0 {
             break;
         }
         let chunk = after_size
             .get(..len)
             .ok_or_else(|| SlmClientError::Protocol("truncated chunk body".to_owned()))?;
-        out.push_str(chunk);
+        out.extend_from_slice(chunk);
         rest = after_size
             .get(len..)
-            .and_then(|s| s.strip_prefix("\r\n"))
+            .and_then(|s| s.strip_prefix(b"\r\n"))
             .ok_or_else(|| SlmClientError::Protocol("missing chunk CRLF".to_owned()))?;
     }
     Ok(out)

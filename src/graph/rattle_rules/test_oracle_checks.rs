@@ -1,22 +1,48 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use proc_macro2::{TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Block, Expr, File, Item, Macro, Stmt};
+use syn::{Block, Expr, File, Item, Macro};
 
 use crate::policy::{RattleDiagnostic, RattleExitCode};
 
 use super::super::rules::is_test_fn_attr;
 use super::{DiagMeta, push_diag};
 
+const GENERIC_NON_ORACLE_FNS: [&str; 22] = [
+    "new",
+    "default",
+    "len",
+    "is_empty",
+    "clone",
+    "cloned",
+    "copied",
+    "from",
+    "into",
+    "fmt",
+    "eq",
+    "cmp",
+    "push",
+    "insert",
+    "get",
+    "iter",
+    "collect",
+    "to_string",
+    "to_owned",
+    "as_str",
+    "ok",
+    "err",
+];
+
 pub(super) struct TestAssertProfile {
     line: usize,
     pub(super) count: usize,
     eq_count: usize,
-    relaxed_cmp_count: usize,
     pub(super) only_tautology: bool,
     pub(super) only_weak_ok_some: bool,
     should_panic_expected: Option<String>,
+    normalized_asserts: BTreeMap<String, usize>,
 }
 
 #[must_use]
@@ -25,9 +51,19 @@ pub fn check_baseline_test_monotonicity(
     before_src: &str,
     after_src: &str,
 ) -> Vec<RattleDiagnostic> {
-    let (Ok(before_ast), Ok(after_ast)) = (syn::parse_file(before_src), syn::parse_file(after_src))
-    else {
+    let Ok(before_ast) = syn::parse_file(before_src) else {
         return Vec::new();
+    };
+    let Ok(after_ast) = syn::parse_file(after_src) else {
+        return vec![RattleDiagnostic {
+            rule_id: "RG-TRUST-003".to_owned(),
+            exit_code: RattleExitCode::TrustViolation.code(),
+            file: rel_path.to_owned(),
+            line: 1,
+            col: 1,
+            message: "failed to parse modified test file for monotonicity verification".to_owned(),
+            fix: "fix syntax error in baseline test file".to_owned(),
+        }];
     };
     let mut before_map = BTreeMap::new();
     let mut after_map = BTreeMap::new();
@@ -39,70 +75,71 @@ pub fn check_baseline_test_monotonicity(
         let Some(a_prof) = after_map.get(&name) else {
             continue;
         };
-        let meta = DiagMeta {
-            rule_id: "RG-TRUST-003",
-            exit_code: RattleExitCode::TrustViolation.code(),
-            file: rel_path,
-            line: a_prof.line,
-            col: 1,
+        compare_single_test_profile(rel_path, &name, &b_prof, a_prof, &mut out);
+    }
+    out
+}
+
+fn compare_single_test_profile(
+    rel_path: &str,
+    name: &str,
+    b_prof: &TestAssertProfile,
+    a_prof: &TestAssertProfile,
+    out: &mut Vec<RattleDiagnostic>,
+) {
+    let meta = DiagMeta {
+        rule_id: "RG-TRUST-003",
+        exit_code: RattleExitCode::TrustViolation.code(),
+        file: rel_path,
+        line: a_prof.line,
+        col: 1,
+    };
+    if a_prof.count < b_prof.count {
+        push_diag(
+            out,
+            meta,
+            format!(
+                "assertion count reduced in baseline test '{name}' ({} -> {})",
+                b_prof.count, a_prof.count
+            ),
+            "preserve all baseline assertions verbatim",
+        );
+    } else if a_prof.eq_count < b_prof.eq_count {
+        push_diag(
+            out,
+            meta,
+            format!(
+                "equality assertion weakened in baseline test '{name}' (assert_eq {} -> {})",
+                b_prof.eq_count, a_prof.eq_count
+            ),
+            "restore original assert_eq! predicate",
+        );
+    } else if b_prof
+        .normalized_asserts
+        .iter()
+        .any(|(sig, cnt)| a_prof.normalized_asserts.get(sig).copied().unwrap_or(0) < *cnt)
+    {
+        push_diag(
+            out,
+            meta,
+            format!("baseline assertion altered or relaxed in '{name}'"),
+            "preserve original baseline assertions verbatim (append-only)",
+        );
+    }
+    if let Some(ref b_exp) = b_prof.should_panic_expected {
+        let weakened = match &a_prof.should_panic_expected {
+            None => true,
+            Some(a_exp) => a_exp.len() < b_exp.len() || !a_exp.contains(b_exp.as_str()),
         };
-        if a_prof.count < b_prof.count {
+        if weakened {
             push_diag(
-                &mut out,
+                out,
                 meta,
-                format!(
-                    "assertion count reduced in baseline test '{name}' ({} -> {})",
-                    b_prof.count, a_prof.count
-                ),
-                "preserve all baseline assertions verbatim",
-            );
-        } else if a_prof.eq_count < b_prof.eq_count {
-            push_diag(
-                &mut out,
-                meta,
-                format!(
-                    "equality assertion weakened in baseline test '{name}' (assert_eq {} -> {})",
-                    b_prof.eq_count, a_prof.eq_count
-                ),
-                "restore original assert_eq! predicate",
-            );
-        }
-        if let Some(ref b_exp) = b_prof.should_panic_expected {
-            let weakened = match &a_prof.should_panic_expected {
-                None => true,
-                Some(a_exp) => a_exp.len() < b_exp.len() || !a_exp.contains(b_exp.as_str()),
-            };
-            if weakened {
-                push_diag(
-                    &mut out,
-                    DiagMeta {
-                        rule_id: "RG-TRUST-003",
-                        exit_code: RattleExitCode::TrustViolation.code(),
-                        file: rel_path,
-                        line: a_prof.line,
-                        col: 1,
-                    },
-                    format!("should_panic(expected = \"{b_exp}\") weakened in '{name}'"),
-                    "preserve baseline expected panic substring",
-                );
-            }
-        }
-        if a_prof.relaxed_cmp_count > b_prof.relaxed_cmp_count {
-            push_diag(
-                &mut out,
-                DiagMeta {
-                    rule_id: "RG-TRUST-003",
-                    exit_code: RattleExitCode::TrustViolation.code(),
-                    file: rel_path,
-                    line: a_prof.line,
-                    col: 1,
-                },
-                format!("comparison operator relaxed in baseline test '{name}'"),
-                "restore original strict comparison operator",
+                format!("should_panic(expected = \"{b_exp}\") weakened in '{name}'"),
+                "preserve baseline expected panic substring",
             );
         }
     }
-    out
 }
 
 fn collect_test_assert_profiles(ast: &File, out: &mut BTreeMap<String, TestAssertProfile>) {
@@ -138,10 +175,10 @@ pub(super) fn measure_block_asserts(block: &Block) -> TestAssertProfile {
         line: 1,
         count: 0,
         eq_count: 0,
-        relaxed_cmp_count: 0,
         only_tautology: false,
         only_weak_ok_some: false,
         should_panic_expected: None,
+        normalized_asserts: BTreeMap::new(),
     };
     let mut taut_count = 0usize;
     let mut weak_count = 0usize;
@@ -175,6 +212,11 @@ impl<'ast> Visit<'ast> for AssertMeasureVisitor<'_> {
         ) {
             let txt = node.tokens.to_string().replace(' ', "");
             self.prof.count += 1;
+            *self
+                .prof
+                .normalized_asserts
+                .entry(format!("{name}:{txt}"))
+                .or_insert(0) += 1;
             if name.contains("eq") {
                 self.prof.eq_count += 1;
                 if let Some((lhs, rhs)) = txt.split_once(',')
@@ -185,29 +227,53 @@ impl<'ast> Visit<'ast> for AssertMeasureVisitor<'_> {
             } else if txt == "true" || txt == "!false" {
                 *self.taut_count += 1;
             }
-            if txt.contains(".is_ok()") || txt.contains(".is_some()") {
+            let has_ok_some = txt.contains(".is_ok()") || txt.contains(".is_some()");
+            let has_strong_oracle = txt.contains("&&")
+                || txt.contains("==")
+                || txt.contains("!=")
+                || txt.contains(".unwrap()");
+            if has_ok_some && !has_strong_oracle {
                 *self.weak_count += 1;
-            }
-            if txt.contains(">=") || txt.contains("<=") {
-                self.prof.relaxed_cmp_count += 1;
             }
         }
         visit::visit_macro(self, node);
     }
 }
 
-pub(super) fn calls_any_prod_symbol(block: &Block, prod_fns: &BTreeSet<String>) -> bool {
-    let mut ids = BTreeSet::new();
-    for stmt in &block.stmts {
-        if let Stmt::Expr(e, _) = stmt {
-            collect_expr_idents(e, &mut ids);
-        } else if let Stmt::Local(loc) = stmt
-            && let Some(init) = &loc.init
-        {
-            collect_expr_idents(&init.expr, &mut ids);
+struct BlockCallVisitor<'a>(&'a mut BTreeSet<String>);
+
+impl<'ast> Visit<'ast> for BlockCallVisitor<'_> {
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if let Some(last) = node.path.segments.last() {
+            self.0.insert(last.ident.to_string());
         }
     }
-    ids.iter().any(|id| prod_fns.contains(id))
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.0.insert(node.method.to_string());
+        visit::visit_expr_method_call(self, node);
+    }
+    fn visit_macro(&mut self, node: &'ast Macro) {
+        collect_token_idents(&node.tokens, self.0);
+    }
+}
+
+pub(super) fn calls_any_prod_symbol(block: &Block, prod_fns: &BTreeSet<String>) -> bool {
+    let mut ids = BTreeSet::new();
+    BlockCallVisitor(&mut ids).visit_block(block);
+    ids.iter()
+        .any(|id| prod_fns.contains(id) && !GENERIC_NON_ORACLE_FNS.contains(&id.as_str()))
+}
+
+fn collect_token_idents(tokens: &TokenStream, out: &mut BTreeSet<String>) {
+    for tt in tokens.clone() {
+        match tt {
+            TokenTree::Ident(id) => {
+                out.insert(id.to_string());
+            }
+            TokenTree::Group(g) => collect_token_idents(&g.stream(), out),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
 }
 
 pub(super) fn collect_expr_idents(expr: &Expr, out: &mut BTreeSet<String>) {
@@ -231,20 +297,4 @@ pub(super) fn extract_should_panic_expected(attr: &syn::Attribute) -> Option<Str
     let (_, after) = body.split_once("expected")?;
     let (_, quoted) = after.split_once('"')?;
     quoted.split_once('"').map(|(s, _)| s.to_owned())
-}
-
-pub(super) fn quote_compact_call(expr: &Expr) -> String {
-    match expr {
-        Expr::Call(c) => match &*c.func {
-            Expr::Path(p) => p
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect::<Vec<_>>()
-                .join("::"),
-            _ => String::new(),
-        },
-        _ => String::new(),
-    }
 }

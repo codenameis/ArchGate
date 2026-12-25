@@ -6,10 +6,18 @@ use crate::audit::rattle_pipeline::{
 use crate::workspace::WorkspacePaths;
 
 #[derive(Debug, Args)]
-struct CheckScopeFlags {
-    #[arg(long, conflicts_with = "full")]
+struct CheckScopeDiffArgs {
+    #[arg(long, conflicts_with_all = ["staged", "full"])]
     diff: bool,
-    #[arg(long, conflicts_with = "diff")]
+    #[arg(long, conflicts_with_all = ["diff", "full"])]
+    staged: bool,
+}
+
+#[derive(Debug, Args)]
+struct CheckScopeFlags {
+    #[command(flatten)]
+    partial: CheckScopeDiffArgs,
+    #[arg(long, conflicts_with_all = ["diff", "staged"])]
     full: bool,
 }
 
@@ -30,6 +38,8 @@ pub(super) fn run_check_cmd(
 ) -> Result<RattleRunOutput, String> {
     let scope = if args.scope.full {
         RattleScopeMode::Full
+    } else if args.scope.partial.staged {
+        RattleScopeMode::Staged
     } else {
         RattleScopeMode::Diff
     };

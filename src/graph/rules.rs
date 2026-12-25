@@ -333,7 +333,7 @@ fn extract_allow_lints(meta: &Meta) -> Vec<String> {
     parse_lint_list(meta, false).map_or_else(Vec::new, |(_, lints)| lints)
 }
 
-pub(super) fn parse_expect_list(meta: &Meta) -> Option<(bool, Vec<String>)> {
+pub(crate) fn parse_expect_list(meta: &Meta) -> Option<(bool, Vec<String>)> {
     parse_lint_list(meta, true)
 }
 

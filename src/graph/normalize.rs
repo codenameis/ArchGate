@@ -19,7 +19,7 @@ pub fn normalize_expr(expr: &Expr) -> Expr {
     cloned
 }
 
-pub(super) fn for_each_effective_meta<F>(attrs: &[Attribute], mut f: F)
+pub(crate) fn for_each_effective_meta<F>(attrs: &[Attribute], mut f: F)
 where
     F: FnMut(AttrStyle, usize, &Meta),
 {

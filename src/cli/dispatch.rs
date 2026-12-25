@@ -13,6 +13,7 @@ use crate::workspace::{
 
 use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
 use super::args::{BoundaryArgs, Command, InitArgs};
+use super::rattle_cmd::rattle_out;
 use super::{
     intel_cmd, rattle_check_cmd, rattle_cmd, rattle_review_cmd, rattle_trust_cmd, scan_cmd,
 };
@@ -38,6 +39,9 @@ impl CommandOutput {
             stdout,
             stderr,
         }
+    }
+    fn from_parts(p: (u8, String, String)) -> Self {
+        Self::new(p.0, p.1, p.2)
     }
 
     pub(super) const fn exit_code(&self) -> u8 {
@@ -120,17 +124,17 @@ pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> Com
         }
         Command::Audit(args) => run_audit_cmd(&paths, args, agent_env, opts.offline),
         Command::Deny(args) => run_deny_cmd(&paths, args, opts.offline),
-        Command::Check(args) => {
-            rattle_out(rattle_check_cmd::run_check_cmd(&paths, args, opts.offline))
-        }
-        Command::SpecLock(args) => rattle_out(rattle_cmd::run_spec_lock_cmd(&paths, args)),
-        Command::TrustLock(args) => rattle_out(rattle_trust_cmd::run_trust_lock_cmd(
-            &paths, args, agent_env,
+        Command::Check(args) => CommandOutput::from_parts(rattle_out(
+            rattle_check_cmd::run_check_cmd(&paths, args, opts.offline),
         )),
-        Command::Review(args) => rattle_out(rattle_review_cmd::run_review_cmd(
-            &paths,
-            args,
-            opts.offline,
+        Command::SpecLock(args) => {
+            CommandOutput::from_parts(rattle_out(rattle_cmd::run_spec_lock_cmd(&paths, args)))
+        }
+        Command::TrustLock(args) => CommandOutput::from_parts(rattle_out(
+            rattle_trust_cmd::run_trust_lock_cmd(&paths, args, agent_env),
+        )),
+        Command::Review(args) => CommandOutput::from_parts(rattle_out(
+            rattle_review_cmd::run_review_cmd(&paths, args, opts.offline),
         )),
         Command::Hook(_) => err_output("error: hook command routed through wrong dispatcher"),
     }
@@ -396,9 +400,12 @@ fn run_audit_cmd(
     }
 
     if args.wants_rattle_review() {
-        return rattle_out(audit::rattle_pipeline::run_rattle_review(
-            paths,
-            &args.to_rattle_review_options(offline),
+        return CommandOutput::from_parts(rattle_out(
+            audit::rattle_pipeline::run_rattle_review_with_base(
+                paths,
+                &args.to_rattle_review_options(offline),
+                args.base_ref_override(),
+            ),
         ));
     }
 
@@ -425,13 +432,6 @@ fn run_deny_cmd(paths: &WorkspacePaths, args: &DenyArgs, offline: bool) -> Comma
             stderr: String::new(),
         },
         Err(err) => err_output(&format!("error: {err}")),
-    }
-}
-
-fn rattle_out(res: Result<audit::rattle_pipeline::RattleRunOutput, String>) -> CommandOutput {
-    match res {
-        Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
-        Err(msg) => err_output(&msg),
     }
 }
 

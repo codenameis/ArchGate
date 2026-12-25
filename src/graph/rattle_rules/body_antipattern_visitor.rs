@@ -12,7 +12,6 @@ pub(super) const FLAG_IN_INIT_TCB: u8 = 1 << 2;
 const FLAG_COND: u8 = 1 << 3;
 const FLAG_ARITH: u8 = 1 << 4;
 const FLAG_CAP_HINT: u8 = 1 << 5;
-const FLAG_FMT_MACRO: u8 = 1 << 6;
 const FLAG_SEEN_MD_NEW: u8 = 1 << 7;
 
 pub(super) fn check_block_body_antipatterns(
@@ -71,9 +70,6 @@ impl BodyAntipatternVisitor<'_> {
     }
 
     fn check_literal(&mut self, lit: &Lit, line: usize, col: usize) {
-        if self.has(FLAG_FMT_MACRO) {
-            return;
-        }
         match lit {
             Lit::Int(li) => {
                 let raw = li.base10_digits();
@@ -183,7 +179,20 @@ impl<'ast> Visit<'ast> for BodyAntipatternVisitor<'_> {
         }
         let prev = self.has(FLAG_COND);
         self.set(FLAG_COND, true);
-        visit::visit_expr_match(self, node);
+        self.visit_expr(&node.expr);
+        for arm in &node.arms {
+            self.set(FLAG_COND, true);
+            self.visit_pat(&arm.pat);
+            if let Some((_, guard)) = &arm.guard {
+                self.visit_expr(guard);
+            }
+            if matches!(arm.body.as_ref(), Expr::Lit(_)) {
+                self.set(FLAG_COND, true);
+            } else {
+                self.set(FLAG_COND, prev);
+            }
+            self.visit_expr(&arm.body);
+        }
         self.set(FLAG_COND, prev);
     }
     fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
@@ -248,19 +257,21 @@ impl<'ast> Visit<'ast> for BodyAntipatternVisitor<'_> {
                 self.set(FLAG_CAP_HINT, prev);
                 return;
             }
+            if joined.ends_with("Duration::from_secs")
+                || joined.ends_with("Duration::from_millis")
+                || joined.ends_with("Duration::from_micros")
+                || joined.ends_with("Duration::from_nanos")
+            {
+                let prev = self.has(FLAG_COND);
+                self.set(FLAG_COND, true);
+                for arg in &node.args {
+                    self.visit_expr(arg);
+                }
+                self.set(FLAG_COND, prev);
+                return;
+            }
         }
         visit::visit_expr_call(self, node);
-    }
-    fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
-        let name = node.mac.path.segments.last().map(|s| s.ident.to_string());
-        let is_fmt = matches!(
-            name.as_deref(),
-            Some("format" | "info" | "warn" | "error" | "debug" | "trace" | "eprintln" | "println")
-        );
-        let prev = self.has(FLAG_FMT_MACRO);
-        self.set(FLAG_FMT_MACRO, prev || is_fmt);
-        visit::visit_expr_macro(self, node);
-        self.set(FLAG_FMT_MACRO, prev);
     }
     fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
         self.check_literal(

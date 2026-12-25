@@ -4,7 +4,7 @@ use syn::{Attribute, File, Item};
 use super::normalize::attrs_have_cfg_test;
 use super::walk::{impl_item_attrs, item_attrs, trait_item_attrs};
 
-pub(super) fn compute_dual_loc(file: &File, src: &str) -> (usize, usize) {
+pub(crate) fn compute_dual_loc(file: &File, src: &str) -> (usize, usize) {
     let total_lines = src.lines().count();
     if total_lines == 0 {
         return (0, 0);

@@ -7,9 +7,60 @@ use super::super::{
     BoundariesPolicy, PackageTargetSummary, PolicyError, ZoneConfig, normalize_rel_path,
     parse_boundaries_toml, synthesize_zero_config,
 };
-use super::{CohesionCfg, LayerRole, RattleGateConfig, RattleLayerConfig, TcbCfg};
+use super::{
+    ClippyForceCfg, CohesionCfg, FrontierPacketCfg, LayerRole, MermaidCfg, MutationCfg,
+    RattleGateConfig, RattleLayerConfig, RattleWorkspaceCfg, RewardHackingCfg, RustAntipatternsCfg,
+    SlmSidecarCfg, TcbCfg, TrustBoundaryCfg,
+};
 
 impl RattleGateConfig {
+    #[must_use]
+    pub const fn workspace(&self) -> &RattleWorkspaceCfg {
+        &self.workspace
+    }
+    #[must_use]
+    pub const fn trust_boundary(&self) -> &TrustBoundaryCfg {
+        &self.trust_boundary
+    }
+    #[must_use]
+    pub const fn clippy_force(&self) -> &ClippyForceCfg {
+        &self.clippy_force
+    }
+    #[must_use]
+    pub const fn tcb(&self) -> &TcbCfg {
+        &self.tcb
+    }
+    #[must_use]
+    pub const fn cohesion(&self) -> &CohesionCfg {
+        &self.cohesion
+    }
+    #[must_use]
+    pub const fn rust_antipatterns(&self) -> &RustAntipatternsCfg {
+        &self.rust_antipatterns
+    }
+    #[must_use]
+    pub const fn reward_hacking(&self) -> &RewardHackingCfg {
+        &self.reward_hacking
+    }
+    #[must_use]
+    pub const fn mermaid(&self) -> &MermaidCfg {
+        &self.mermaid
+    }
+    #[must_use]
+    pub const fn slm_sidecar(&self) -> &SlmSidecarCfg {
+        &self.slm_sidecar
+    }
+    #[must_use]
+    pub const fn frontier_packet(&self) -> &FrontierPacketCfg {
+        &self.frontier_packet
+    }
+    #[must_use]
+    pub const fn mutation(&self) -> &MutationCfg {
+        &self.mutation
+    }
+    pub fn allow_tcb_module(&mut self, module: impl Into<String>) {
+        self.tcb.allowed_modules.push(module.into());
+    }
     #[must_use]
     pub fn from_boundaries_policy(policy: &BoundariesPolicy) -> Self {
         let mut tcb = TcbCfg::default();
@@ -116,9 +167,7 @@ impl RattleGateConfig {
         let stem = path_to_mod_key(&norm);
         self.tcb.allowed_modules.iter().any(|m| {
             let trimmed = m.split_once("::").map_or(m.as_str(), |(_, rest)| rest);
-            stem == trimmed
-                || stem.starts_with(&format!("{trimmed}::"))
-                || norm.contains(m.as_str())
+            stem == trimmed || stem.starts_with(&format!("{trimmed}::"))
         })
     }
 
@@ -133,8 +182,30 @@ impl RattleGateConfig {
 }
 
 pub fn parse_rattle_gate_toml(raw: &str) -> Result<RattleGateConfig, PolicyError> {
-    let table: Table = toml::from_str(raw)?;
-    let cfg: RattleGateConfig = table.try_into()?;
+    let mut table: Table = toml::from_str(raw)?;
+    if let Some(tb) = table
+        .get_mut("trust_boundary")
+        .and_then(toml::Value::as_table_mut)
+    {
+        tb.remove("reject_env_rustflags_relaxation");
+    }
+    if let Some(cf) = table
+        .get_mut("clippy_force")
+        .and_then(toml::Value::as_table_mut)
+    {
+        for key in [
+            "allow_unwrap_in_tests",
+            "allow_expect_in_tests",
+            "allow_panic_in_tests",
+            "allow_indexing_slicing_in_tests",
+        ] {
+            cf.remove(key);
+        }
+    }
+    let mut cfg: RattleGateConfig = table.try_into()?;
+    if let Some(kwargs) = &cfg.slm_sidecar.chat_template_kwargs {
+        cfg.slm_sidecar.enable_thinking = kwargs.enable_thinking;
+    }
     if cfg.slm_sidecar.max_slice_lines == 0 || cfg.slm_sidecar.max_slice_lines > 80 {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.max_slice_lines must be within 1..=80".to_owned(),
@@ -143,6 +214,34 @@ pub fn parse_rattle_gate_toml(raw: &str) -> Result<RattleGateConfig, PolicyError
     if !(512..=524_288).contains(&cfg.slm_sidecar.context_size) {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.context_size must be within 512..=524288".to_owned(),
+        ));
+    }
+    if cfg.slm_sidecar.max_slices_per_audit == 0 {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.max_slices_per_audit must be >= 1".to_owned(),
+        ));
+    }
+    if cfg.slm_sidecar.max_input_tokens < 512 {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.max_input_tokens must be >= 512".to_owned(),
+        ));
+    }
+    if cfg.frontier_packet.max_packet_tokens < 512 {
+        return Err(PolicyError::InvalidPolicy(
+            "frontier_packet.max_packet_tokens must be >= 512".to_owned(),
+        ));
+    }
+    let esc = cfg.slm_sidecar.escalation_confidence_threshold;
+    let tcb_conf = cfg.slm_sidecar.tcb_soundness_confidence_min;
+    if !esc.is_finite() || !(0.0..=1.0).contains(&esc) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.escalation_confidence_threshold must be finite within 0.0..=1.0"
+                .to_owned(),
+        ));
+    }
+    if !tcb_conf.is_finite() || !(0.0..=1.0).contains(&tcb_conf) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.tcb_soundness_confidence_min must be finite within 0.0..=1.0".to_owned(),
         ));
     }
     Ok(cfg)

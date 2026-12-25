@@ -2,6 +2,7 @@ mod http_loopback;
 mod prompt_rubric;
 mod server_guard;
 
+use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -10,7 +11,6 @@ use thiserror::Error;
 
 use crate::graph::slice_facts::{SlmSliceCandidate, SlmTaskKind};
 use crate::policy::SlmSidecarCfg;
-use crate::workspace;
 
 pub use http_loopback::LoopbackEndpoint;
 pub use server_guard::SidecarSession;
@@ -93,6 +93,22 @@ pub fn triage_candidates(
     candidates: &[SlmSliceCandidate],
     autostart: bool,
 ) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
+    triage_candidates_with_log(
+        root,
+        cfg,
+        candidates,
+        autostart,
+        ".rattle-gate/slm_audit.jsonl",
+    )
+}
+
+pub fn triage_candidates_with_log(
+    root: &Path,
+    cfg: &SlmSidecarCfg,
+    candidates: &[SlmSliceCandidate],
+    autostart: bool,
+    audit_log_rel: &str,
+) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
     let endpoint = LoopbackEndpoint::parse(&cfg.endpoint)?;
     let _session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
     let cap = cfg.max_slices_per_audit.min(candidates.len());
@@ -111,7 +127,7 @@ pub fn triage_candidates(
         };
         let response = match call_single(&endpoint, cfg, cand, primary_think, timeout) {
             Ok(resp) => resp,
-            Err(_) if primary_think => {
+            Err(SlmClientError::Protocol(_)) if primary_think => {
                 // Fallback when GBNF strict JSON collides with <think> generation.
                 call_single(&endpoint, cfg, cand, false, timeout)?
             }
@@ -124,7 +140,7 @@ pub fn triage_candidates(
             escalated,
         });
     }
-    append_slm_audit_log(root, &records)?;
+    append_slm_audit_log(root, audit_log_rel, &records)?;
     Ok(records)
 }
 
@@ -140,23 +156,35 @@ fn call_single(
     prompt_rubric::parse_chat_completion_response(&raw_http, cand)
 }
 
-fn append_slm_audit_log(root: &Path, records: &[SlmTriageRecord]) -> Result<(), SlmClientError> {
+fn append_slm_audit_log(
+    root: &Path,
+    audit_log_rel: &str,
+    records: &[SlmTriageRecord],
+) -> Result<(), SlmClientError> {
     if records.is_empty() {
         return Ok(());
     }
-    let log_path = root.join(".rattle-gate").join("slm_audit.jsonl");
-    let mut buf = String::new();
-    for rec in records {
-        if let Ok(line) = serde_json::to_string(rec) {
-            buf.push_str(&line);
-            buf.push('\n');
-        }
-    }
-    if !buf.is_empty() {
-        workspace::write_bytes_atomic(&log_path, buf.as_bytes()).map_err(|err| {
-            SlmClientError::Protocol(format!("slm audit log write failed: {err}"))
+    let log_path = root.join(audit_log_rel);
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            SlmClientError::Protocol(format!("slm audit log mkdir failed: {err}"))
         })?;
     }
+    let mut buf = String::new();
+    for rec in records {
+        let line = serde_json::to_string(rec).map_err(|err| {
+            SlmClientError::Protocol(format!("slm audit serialize failed: {err}"))
+        })?;
+        buf.push_str(&line);
+        buf.push('\n');
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|err| SlmClientError::Protocol(format!("slm audit log open failed: {err}")))?;
+    file.write_all(buf.as_bytes())
+        .map_err(|err| SlmClientError::Protocol(format!("slm audit log write failed: {err}")))?;
     Ok(())
 }
 

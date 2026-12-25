@@ -58,10 +58,32 @@ impl<'ast> Visit<'ast> for NestingVisitor<'_> {
         }
         visit::visit_item_mod(self, node);
     }
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        let prev = self.depth;
+        self.depth = 0;
+        visit::visit_item_fn(self, node);
+        self.depth = prev;
+    }
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        let prev = self.depth;
+        self.depth = 0;
+        visit::visit_impl_item_fn(self, node);
+        self.depth = prev;
+    }
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
         self.enter_control(node.if_token.span.start().line);
-        visit::visit_expr_if(self, node);
+        self.visit_expr(&node.cond);
+        self.visit_block(&node.then_branch);
         self.depth = self.depth.saturating_sub(1);
+        if let Some((_, el)) = &node.else_branch {
+            if matches!(el.as_ref(), syn::Expr::If(_)) {
+                self.visit_expr(el);
+            } else {
+                self.depth += 1;
+                self.visit_expr(el);
+                self.depth = self.depth.saturating_sub(1);
+            }
+        }
     }
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
         self.enter_control(node.match_token.span.start().line);

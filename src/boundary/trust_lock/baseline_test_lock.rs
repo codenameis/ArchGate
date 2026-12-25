@@ -13,8 +13,17 @@ pub(super) fn check_baseline_tests_removed_or_bypassed(
     approved: Option<&BTreeSet<String>>,
     out: &mut Vec<RattleDiagnostic>,
 ) {
-    let (Ok(before_ast), Ok(after_ast)) = (syn::parse_file(before_src), syn::parse_file(after_src))
-    else {
+    let Ok(before_ast) = syn::parse_file(before_src) else {
+        return;
+    };
+    let Ok(after_ast) = syn::parse_file(after_src) else {
+        push_test_diag(
+            out,
+            rel_path,
+            1,
+            "failed to parse modified test file (fail-closed)".to_owned(),
+            "restore valid Rust syntax in baseline test file",
+        );
         return;
     };
     let mut b_tests = BTreeMap::new();
@@ -92,11 +101,7 @@ fn collect_test_fns(items: &[Item], mod_prefix: &str, out: &mut BTreeMap<String,
                 } else {
                     format!("{mod_prefix}::{}", f.sig.ident)
                 };
-                let early_bypass = f
-                    .block
-                    .stmts
-                    .first()
-                    .is_some_and(|s| matches!(s, Stmt::Expr(syn::Expr::Return(_), _)));
+                let early_bypass = has_early_return_before_assert(&f.block);
                 out.insert(
                     key,
                     TestMeta {
@@ -111,16 +116,49 @@ fn collect_test_fns(items: &[Item], mod_prefix: &str, out: &mut BTreeMap<String,
     }
 }
 
-fn attrs_disable_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        if attr.path().is_ident("ignore") {
-            return true;
+fn has_early_return_before_assert(block: &syn::Block) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Expr(syn::Expr::Return(_), _) => return true,
+            Stmt::Macro(m)
+                if m.mac.path.segments.last().is_some_and(|s| {
+                    matches!(
+                        s.ident.to_string().as_str(),
+                        "assert" | "assert_eq" | "assert_ne" | "panic"
+                    )
+                }) =>
+            {
+                return false;
+            }
+            Stmt::Expr(syn::Expr::Macro(m), _)
+                if m.mac.path.segments.last().is_some_and(|s| {
+                    matches!(
+                        s.ident.to_string().as_str(),
+                        "assert" | "assert_eq" | "assert_ne" | "panic"
+                    )
+                }) =>
+            {
+                return false;
+            }
+            _ => {}
         }
+    }
+    false
+}
+
+fn attrs_disable_test(attrs: &[syn::Attribute]) -> bool {
+    if crate::graph::rules::has_ignore_attr(attrs) {
+        return true;
+    }
+    attrs.iter().any(|attr| {
         if attr.path().is_ident("cfg")
             && let Ok(list) = attr.meta.require_list()
         {
             let compact = list.tokens.to_string().replace(' ', "");
-            return compact == "false" || compact == "any()" || compact == "all(unix,windows)";
+            return compact == "false"
+                || compact == "any()"
+                || compact == "all(unix,windows)"
+                || compact == "not(test)";
         }
         false
     })

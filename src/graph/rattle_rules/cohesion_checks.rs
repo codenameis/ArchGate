@@ -4,6 +4,7 @@ use syn::{Attribute, Expr, File, ImplItem, Item, Meta, Visibility};
 
 use crate::policy::{LayerRole, RattleDiagnostic, RattleExitCode, RattleGateConfig};
 
+use super::super::dual_loc::compute_dual_loc;
 use super::super::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use super::{
     DiagMeta, RattleFileInput, RattleWorkspaceFacts, attrs_have_derive_named, encapsulation_checks,
@@ -14,13 +15,38 @@ const BANNED_SUFFIXES: [&str; 6] = [
     "_utils", "_helpers", "_common", "_types", "_misc", "_manager",
 ];
 
-pub(super) fn collect_file_facts(rel_path: &str, ast: &File, facts: &mut RattleWorkspaceFacts) {
+pub(super) fn collect_file_facts(
+    crate_name: &str,
+    rel_path: &str,
+    ast: &File,
+    facts: &mut RattleWorkspaceFacts,
+) {
     let mod_stem = file_mod_stem(rel_path);
-    for item in &ast.items {
+    collect_items_facts(crate_name, rel_path, &mod_stem, &ast.items, facts);
+}
+
+fn collect_items_facts(
+    crate_name: &str,
+    rel_path: &str,
+    mod_stem: &str,
+    items: &[Item],
+    facts: &mut RattleWorkspaceFacts,
+) {
+    for item in items {
         match item {
+            Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
+                if let Some((_, inner)) = &m.content {
+                    let sub_mod = format!("{mod_stem}::{}", m.ident);
+                    collect_items_facts(crate_name, rel_path, &sub_mod, inner, facts);
+                }
+            }
             Item::Enum(en) if matches!(en.vis, Visibility::Public(_)) => {
                 let name = en.ident.to_string();
-                facts.pub_enums.insert(name.clone(), mod_stem.clone());
+                facts
+                    .pub_enums
+                    .entry(name.clone())
+                    .or_default()
+                    .insert((crate_name.to_owned(), mod_stem.to_owned()));
                 if attrs_have_derive_named(&en.attrs, &["Error"]) {
                     facts.thiserror_enums.insert(name.clone());
                 }
@@ -31,8 +57,12 @@ pub(super) fn collect_file_facts(rel_path: &str, ast: &File, facts: &mut RattleW
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                facts.prod_fn_names.insert(f.sig.ident.to_string());
-                record_param_clump(&f.sig, facts);
+                let fn_name = f.sig.ident.to_string();
+                facts.prod_fn_names.insert(fn_name.clone());
+                if returns_result_type(&f.sig.output) {
+                    facts.result_returning_fns.insert(fn_name.clone());
+                }
+                record_param_clump(rel_path, &fn_name, &f.sig, facts);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 for ii in &imp.items {
@@ -40,14 +70,32 @@ pub(super) fn collect_file_facts(rel_path: &str, ast: &File, facts: &mut RattleW
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
-                        facts.prod_fn_names.insert(f.sig.ident.to_string());
-                        record_param_clump(&f.sig, facts);
+                        let fn_name = f.sig.ident.to_string();
+                        facts.prod_fn_names.insert(fn_name.clone());
+                        if returns_result_type(&f.sig.output) {
+                            facts.result_returning_fns.insert(fn_name.clone());
+                        }
+                        record_param_clump(rel_path, &fn_name, &f.sig, facts);
                     }
                 }
             }
             _ => {}
         }
     }
+}
+
+fn returns_result_type(output: &syn::ReturnType) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    if let syn::Type::Path(p) = ty.as_ref() {
+        return p
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "Result" || s.ident == "IOResult");
+    }
+    false
 }
 
 fn attr_marks_open_enum(attr: &Attribute) -> bool {
@@ -63,7 +111,12 @@ fn attr_marks_open_enum(attr: &Attribute) -> bool {
     false
 }
 
-fn record_param_clump(sig: &syn::Signature, facts: &mut RattleWorkspaceFacts) {
+fn record_param_clump(
+    rel_path: &str,
+    fn_name: &str,
+    sig: &syn::Signature,
+    facts: &mut RattleWorkspaceFacts,
+) {
     let mut types: Vec<String> = sig
         .inputs
         .iter()
@@ -71,7 +124,7 @@ fn record_param_clump(sig: &syn::Signature, facts: &mut RattleWorkspaceFacts) {
             let syn::FnArg::Typed(pt) = arg else {
                 return None;
             };
-            let ty = quote_ty_compact(&pt.ty);
+            let ty = quote_ty_compact(&pt.ty)?;
             (!is_opaque_ctx_type(&ty)).then_some(ty)
         })
         .collect();
@@ -81,7 +134,15 @@ fn record_param_clump(sig: &syn::Signature, facts: &mut RattleWorkspaceFacts) {
     types.sort();
     for start in 0..=types.len().saturating_sub(3) {
         if let Some(window) = types.get(start..start + 3) {
-            *facts.param_clump_counts.entry(window.to_vec()).or_insert(0) += 1;
+            let key = window.to_vec();
+            *facts.param_clump_counts.entry(key.clone()).or_insert(0) += 1;
+            facts.param_clump_sites.entry(key).or_insert_with(|| {
+                (
+                    rel_path.to_owned(),
+                    sig.ident.span().start().line,
+                    fn_name.to_owned(),
+                )
+            });
         }
     }
 }
@@ -90,16 +151,12 @@ fn is_opaque_ctx_type(ty: &str) -> bool {
     ty.contains("Context") || ty.contains("Cancel") || ty.contains("Span")
 }
 
-fn quote_ty_compact(ty: &syn::Type) -> String {
+fn quote_ty_compact(ty: &syn::Type) -> Option<String> {
     match ty {
-        syn::Type::Reference(r) => format!("&{}", quote_ty_compact(&r.elem)),
-        syn::Type::Path(p) => p
-            .path
-            .segments
-            .last()
-            .map_or_else(|| "?".to_owned(), |s| s.ident.to_string()),
-        syn::Type::Slice(s) => format!("[{}]", quote_ty_compact(&s.elem)),
-        _ => "other".to_owned(),
+        syn::Type::Reference(r) => quote_ty_compact(&r.elem).map(|inner| format!("&{inner}")),
+        syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        syn::Type::Slice(s) => quote_ty_compact(&s.elem).map(|inner| format!("[{inner}]")),
+        _ => None,
     }
 }
 
@@ -153,7 +210,7 @@ pub(super) fn check_file_cohesion(
     }
     check_loc_and_fanout(file, ast, cfg, out);
     tcb_lint_checks::check_tcb_and_unsafe(file.rel_path, file.source, ast, cfg, in_tcb, out);
-    encapsulation_checks::check_struct_fields_and_enums(file.rel_path, ast, cfg, facts, role, out);
+    encapsulation_checks::check_struct_fields_and_enums(file, ast, cfg, facts, role, out);
     nesting_checks::check_nesting(file.rel_path, ast, cfg, out);
 }
 
@@ -179,8 +236,7 @@ fn check_loc_and_fanout(
     } else {
         cfg.cohesion().max_module_fan_out
     };
-    let total_loc = file.source.lines().count();
-    let prod_loc = count_prod_loc(file.source);
+    let (prod_loc, total_loc) = compute_dual_loc(ast, file.source);
     if prod_loc > max_prod {
         push_diag(
             out,
@@ -229,52 +285,66 @@ fn check_loc_and_fanout(
     }
 }
 
-fn count_prod_loc(src: &str) -> usize {
-    let mut prod = 0usize;
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed == "#[cfg(test)]" {
-            break;
-        }
-        if !trimmed.is_empty() && !trimmed.starts_with("//") {
-            prod += 1;
-        }
-    }
-    prod
-}
-
 fn collect_external_fanout(ast: &File) -> usize {
     let mut targets = BTreeSet::new();
     for item in &ast.items {
         if let Item::Use(u) = item
             && !attrs_have_cfg_test(&u.attrs)
-            && let Some(key) = use_tree_root_key(&u.tree)
         {
-            targets.insert(key);
+            collect_use_tree_keys(&u.tree, "", &mut targets);
         }
     }
     targets.len()
 }
 
-fn use_tree_root_key(tree: &syn::UseTree) -> Option<String> {
+fn collect_use_tree_keys(tree: &syn::UseTree, prefix: &str, out: &mut BTreeSet<String>) {
     match tree {
         syn::UseTree::Path(p) => {
-            let root = p.ident.to_string();
-            if matches!(root.as_str(), "std" | "core" | "alloc" | "self" | "super") {
-                return None;
+            let seg = p.ident.to_string();
+            if prefix.is_empty()
+                && matches!(seg.as_str(), "std" | "core" | "alloc" | "self" | "super")
+            {
+                return;
             }
-            if root == "crate" {
-                if let syn::UseTree::Path(next) = &*p.tree {
-                    return Some(format!("crate::{}", next.ident));
-                }
-                if let syn::UseTree::Name(n) = &*p.tree {
-                    return Some(format!("crate::{}", n.ident));
-                }
-                return None;
+            let next_prefix = if prefix.is_empty() {
+                seg
+            } else {
+                format!("{prefix}::{seg}")
+            };
+            if prefix == "crate" {
+                out.insert(next_prefix);
+                return;
             }
-            Some(root)
+            if !prefix.is_empty() && !next_prefix.starts_with("crate::") {
+                out.insert(prefix.to_owned());
+                return;
+            }
+            collect_use_tree_keys(&p.tree, &next_prefix, out);
         }
-        _ => None,
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_tree_keys(item, prefix, out);
+            }
+        }
+        syn::UseTree::Name(n) => {
+            if prefix == "crate" {
+                out.insert(format!("crate::{}", n.ident));
+            } else if !prefix.is_empty() {
+                out.insert(prefix.to_owned());
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            if prefix == "crate" {
+                out.insert(format!("crate::{}", r.ident));
+            } else if !prefix.is_empty() {
+                out.insert(prefix.to_owned());
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if !prefix.is_empty() && prefix != "crate" {
+                out.insert(prefix.to_owned());
+            }
+        }
     }
 }
 
@@ -287,17 +357,23 @@ pub(super) fn emit_data_clump_diagnostics(
         if clump.len() >= cfg.cohesion().data_clump_min_fields
             && *count >= cfg.cohesion().data_clump_min_occurrences
         {
+            let (file, line, fn_name) = facts
+                .param_clump_sites
+                .get(clump)
+                .map_or(("workspace", 1, ""), |(f, l, n)| {
+                    (f.as_str(), *l, n.as_str())
+                });
             push_diag(
                 &mut out,
                 DiagMeta {
                     rule_id: "RG-COH-005",
                     exit_code: RattleExitCode::ArchOrAntipattern.code(),
-                    file: "workspace",
-                    line: 1,
+                    file,
+                    line,
                     col: 1,
                 },
                 format!(
-                    "data clump ({}) repeated across {count} function signatures",
+                    "data clump ({}) repeated across {count} function signatures (e.g. '{fn_name}')",
                     clump.join(", ")
                 ),
                 "bundle repeated parameters into a cohesive domain struct",

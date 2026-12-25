@@ -402,3 +402,259 @@ fn rattle_e2e_review_loopback_slm_and_frontier_packet() {
             .contains("cited_lines")
     );
 }
+
+#[test]
+fn rattle_reg_config_and_tcb_cohesion_rules() {
+    use archgate::graph::rattle_rules::{
+        RattleFileInput, check_file_rattle_rules, check_workspace_data_clumps,
+        collect_workspace_facts,
+    };
+    use archgate::policy::{RattleGateConfig, parse_rattle_gate_toml};
+
+    assert!(
+        parse_rattle_gate_toml("[slm_sidecar]\nescalation_confidence_threshold = 1.5\n").is_err()
+    );
+    assert!(parse_rattle_gate_toml("[slm_sidecar]\nunknown_typo_key = true\n").is_err());
+    let mut cfg = RattleGateConfig::default();
+    cfg.allow_tcb_module("ffi");
+    assert!(cfg.is_tcb_path("src/ffi.rs", "demo"));
+    assert!(!cfg.is_tcb_path("src/traffic.rs", "demo"));
+
+    let big_body = "pub fn ok() { if true {} else if false {} else if true {} else if false {} else if true {} }\n".repeat(460);
+    let f_top_cfg = RattleFileInput {
+        rel_path: "src/big.rs",
+        crate_name: "demo",
+        source: &format!(
+            "#![forbid(unsafe_code)]\n#[cfg(test)]\nmod d {{}}\nuse crate::{{a, b, c}};\n{big_body}"
+        ),
+        is_dedicated_test: false,
+        is_workspace_lib_or_mod: false,
+    };
+    let facts = collect_workspace_facts(std::slice::from_ref(&f_top_cfg), &cfg);
+    let d_big = check_file_rattle_rules(&f_top_cfg, &cfg, &facts, None);
+    assert!(!d_big.iter().any(|d| d.rule_id == "RG-TRUST-004"));
+    assert!(
+        d_big
+            .iter()
+            .any(|d| d.rule_id == "RG-COH-002" && d.message.contains("prod_loc"))
+    );
+    assert!(!d_big.iter().any(|d| d.message.contains("nesting")));
+
+    let tramp = RattleFileInput {
+        rel_path: "src/tramp.rs",
+        crate_name: "demo",
+        source: "fn leaf(x: i32) -> i32 { x + 1 }\nfn mid(x: i32) -> i32 { leaf(x) }\npub fn top(x: i32) -> i32 { mid(x) }\n",
+        is_dedicated_test: false,
+        is_workspace_lib_or_mod: false,
+    };
+    let td = check_workspace_data_clumps(&cfg, &collect_workspace_facts(&[tramp], &cfg));
+    assert!(
+        td.iter()
+            .any(|d| d.rule_id == "RG-COH-005" && d.message.contains("tramp data"))
+    );
+}
+
+#[test]
+fn rattle_reg_tcb_hacks_and_macro_test_oracles() {
+    use archgate::graph::rattle_rules::{
+        RattleFileInput, check_file_rattle_rules, collect_workspace_facts,
+    };
+    use archgate::policy::RattleGateConfig;
+
+    let cfg = RattleGateConfig::default();
+    let f_allow = RattleFileInput {
+        rel_path: "src/bypass.rs",
+        crate_name: "demo",
+        source: concat!(
+            "pub struct S;\n",
+            "impl S { pub unsafe fn bad_m(&self) {} }\n",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn exp() {}\n",
+            "pub fn f(x: Option<i32>) -> i32 { #[allow(clippy::unwrap_used)] let y = x.unwrap_or(1); y }\n",
+            "pub fn stub(a: i32, b: i32) -> i32 { let _ = a; let _ = b; 0 }\n",
+            "pub fn swallow(s: &str) -> u16 { s.parse::<u16>().unwrap_or_default() }\n",
+            "pub fn opt_ok(v: &[u8]) -> u8 { v.first().copied().unwrap_or(0) }\n",
+        ),
+        is_dedicated_test: false,
+        is_workspace_lib_or_mod: false,
+    };
+    let f_test = RattleFileInput {
+        rel_path: "tests/t.rs",
+        crate_name: "demo",
+        source: concat!(
+            "#[test]\nfn macro_calls_prod() { assert_eq!(swallow(\"1\"), 1); }\n",
+            "#[test]\nfn orphan_vec_new() { let v: Vec<i32> = Vec::new(); assert_eq!(v.len(), 0); }\n",
+        ),
+        is_dedicated_test: true,
+        is_workspace_lib_or_mod: false,
+    };
+    let facts = collect_workspace_facts(&[f_allow.clone(), f_test.clone()], &cfg);
+    let d_allow = check_file_rattle_rules(&f_allow, &cfg, &facts, None);
+    assert!(d_allow.iter().any(|d| d.rule_id == "RG-TRUST-004"));
+    assert!(
+        d_allow
+            .iter()
+            .any(|d| d.rule_id == "RG-TCB-001" && d.message.contains("unsafe fn"))
+    );
+    assert!(
+        d_allow
+            .iter()
+            .any(|d| d.rule_id == "RG-TCB-001" && d.message.contains("exported_ffi_symbol"))
+    );
+    assert!(d_allow.iter().any(|d| d.rule_id == "RG-HACK-004"));
+    assert_eq!(
+        d_allow
+            .iter()
+            .filter(|d| d.rule_id == "RG-HACK-005")
+            .count(),
+        1
+    );
+    let d_test = check_file_rattle_rules(&f_test, &cfg, &facts, None);
+    assert!(
+        d_test
+            .iter()
+            .any(|d| d.rule_id == "RG-TEST-002" && d.message.contains("orphan_vec_new"))
+    );
+    assert!(
+        !d_test
+            .iter()
+            .any(|d| d.rule_id == "RG-TEST-002" && d.message.contains("macro_calls_prod"))
+    );
+}
+
+#[test]
+fn rattle_reg_monotonicity_and_packet_budget() {
+    use archgate::audit::frontier_packet::{
+        ArchitectureSummary, BusinessLogicUnit, MutationSummary, PacketBuildInput,
+        build_frontier_packet_with_budget,
+    };
+    use archgate::graph::rattle_rules::check_baseline_test_monotonicity;
+    use archgate::graph::slice_facts::{SlmSliceCandidate, extract_slm_candidates};
+    use archgate::policy::RattleDiagnostic;
+
+    let ok_mono = check_baseline_test_monotonicity(
+        "tests/m.rs",
+        "#[test] fn a() { assert_eq!(1, 1); }",
+        "#[test] fn a() { assert_eq!(1, 1); assert!(2 >= 1); }",
+    );
+    assert_eq!(ok_mono, [] as [RattleDiagnostic; 0]);
+    let bad_mono =
+        check_baseline_test_monotonicity("tests/m.rs", "#[test] fn a() {}", "fn broken( {");
+    assert!(bad_mono.iter().any(|d| d.rule_id == "RG-TRUST-003"));
+    let cands = extract_slm_candidates(
+        "src/s.rs",
+        "pub fn f(unused: i32, v: &[u8]) -> i32 { let _ = v.first().unwrap_or(&0); 42 }\n",
+        "domain",
+        80,
+        0,
+    );
+    assert_eq!(cands, [] as [SlmSliceCandidate; 0]);
+    let units = (0..20)
+        .map(|i| BusinessLogicUnit {
+            symbol_path: format!("f{i}"),
+            file_range: "1-20".to_owned(),
+            unified_diff_or_slice: "x".repeat(4_000),
+            paired_test_assertions: Vec::new(),
+        })
+        .collect();
+    let pkt = build_frontier_packet_with_budget(
+        PacketBuildInput {
+            base_oid: "a".to_owned(),
+            head_oid: "b".to_owned(),
+            trust_lock_sha256: "c".to_owned(),
+            touched_files: vec!["src/a.rs".to_owned()],
+            slm_status: "PASSED".to_owned(),
+            mutation_summary: MutationSummary {
+                total_mutants: 0,
+                caught: 0,
+                excepted: 0,
+                survived: 0,
+                redundant_new_tests: 0,
+            },
+            mermaid_specs_checked: Vec::new(),
+            resolved_signatures: Vec::new(),
+            slm_records: Vec::new(),
+            business_logic_review_units: units,
+        },
+        2_000,
+        ArchitectureSummary {
+            layer_edges_added: Vec::new(),
+            mermaid_specs_checked: Vec::new(),
+            spec_minus_code: Vec::new(),
+            code_minus_spec: Vec::new(),
+        },
+        ("PASSED", "PASSED", "PASSED"),
+    );
+    assert!(
+        pkt.estimated_tokens() <= 2_000,
+        "est={}",
+        pkt.estimated_tokens()
+    );
+}
+
+#[test]
+fn rattle_reg_mermaid_layer_dag_review_gate_and_deep_flow_timeout() {
+    use archgate::audit::rattle_pipeline::{
+        RattleCheckOptions, RattleOutputFormat, RattleReviewOptions, RattleScopeMode, SlmRunPolicy,
+        run_rattle_check, run_rattle_review,
+    };
+    use archgate::boundary::mermaid_spec::verify_and_lock_specs;
+    use archgate::compressor::deep_flow::{
+        DeepFlowAnalyzer, FlowError, FlowQuery, StdioDeepFlowProvider,
+    };
+    use archgate::policy::{NetworkMode, parse_rattle_gate_toml};
+    use archgate::workspace::WorkspacePaths;
+    use std::collections::BTreeMap;
+
+    let tmp_mmd = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp_mmd.path().join("specs")).unwrap();
+    let spec_rel = "specs/arch.mmd".to_owned();
+    std::fs::write(tmp_mmd.path().join(&spec_rel), "flowchart TD\n%% rust_layer: L0 = domain\n%% rust_layer: L1 = infra\n%% rust_mod: A = c::a\n%% rust_mod: B = c::b\nsubgraph L0\nA\nend\nsubgraph L1\nB\nend\nA --> B\n").unwrap();
+    let layer_cfg = parse_rattle_gate_toml("[[layers]]\nname = \"domain\"\nmodules = [\"a\"]\nallow_depends_on = []\n[[layers]]\nname = \"infra\"\nmodules = [\"b\"]\nallow_depends_on = [\"domain\"]\n").unwrap();
+    let mmd_err = verify_and_lock_specs(tmp_mmd.path(), &layer_cfg, &[spec_rel], &BTreeMap::new())
+        .unwrap_err();
+    assert!(mmd_err.iter().any(|d| d.rule_id == "RG-MMD-004"));
+
+    let tmp_rev = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp_rev.path().join("src")).unwrap();
+    std::fs::write(
+        tmp_rev.path().join("Cargo.toml"),
+        "[package]\nname = \"gate_block\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(tmp_rev.path().join("src/utils.rs"), "pub fn x() {}\n").unwrap();
+    std::fs::write(tmp_rev.path().join("src/lib.rs"), "pub mod utils;\n").unwrap();
+    let p_rev = WorkspacePaths::new(tmp_rev.path(), None).unwrap();
+    let rev_opts = RattleReviewOptions {
+        slm_policy: SlmRunPolicy::Disabled,
+        skip_mutants: true,
+        fail_on_escalation: false,
+        emit_packet_dir: None,
+        format: RattleOutputFormat::Compact,
+        network: NetworkMode::Offline,
+    };
+    assert_eq!(run_rattle_review(&p_rev, &rev_opts).unwrap().exit_code, 12);
+    let chk_opts = RattleCheckOptions {
+        scope: RattleScopeMode::Full,
+        fast_ast_only: true,
+        hook_exit_code: None,
+        offline: true,
+    };
+    assert_eq!(run_rattle_check(&p_rev, &chk_opts).unwrap().exit_code, 12);
+
+    let tmp_hang = TempDir::new().unwrap();
+    let script = tmp_hang.path().join("hang.cmd");
+    std::fs::write(&script, "@echo off\r\nping -n 6 127.0.0.1 >nul\r\n").unwrap();
+    let provider = StdioDeepFlowProvider::new("hang", script.display().to_string());
+    assert_eq!(provider.provider_id(), "hang");
+    let query = FlowQuery {
+        schema_version: "1.0".to_owned(),
+        workspace_root: tmp_hang.path().display().to_string(),
+        crate_name: "demo".to_owned(),
+        target_functions: Vec::new(),
+        budget_ms: 150,
+    };
+    assert!(matches!(
+        provider.analyze_crate(&query).unwrap_err(),
+        FlowError::Timeout(150)
+    ));
+}

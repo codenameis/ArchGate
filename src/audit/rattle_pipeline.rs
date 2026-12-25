@@ -1,30 +1,31 @@
 mod collectors;
+mod gates;
+mod packet_collect;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::boundary::{mermaid_spec, trust_lock};
-use crate::compressor::clippy_force;
-use crate::graph::rattle_rules::check_baseline_test_monotonicity;
+use crate::graph::WorkspaceGraph;
 use crate::graph::slice_facts::SlmSliceCandidate;
-use crate::graph::{self, WorkspaceGraph};
 use crate::policy::{FileRole, NetworkMode, RattleExitCode, RattleGateConfig, load_rattle_config};
+use crate::scip::ScipSymbolLookup;
 use crate::vcs::{self, GitMode, WorkspaceContext};
 use crate::workspace::{AgentEnv, WorkspacePaths, summarize_packages};
 
 use super::frontier_packet::{
-    MutationSummary, PacketBuildInput, build_frontier_packet, write_packet_bundle,
+    ArchitectureSummary, BusinessLogicUnit, FrontierReviewPacket, MutationSummary,
+    PacketBuildInput, ResolvedSignature, build_frontier_packet_with_budget, write_packet_bundle,
 };
 use super::slm_sidecar;
-use collectors::{
-    collect_slm_candidates_and_context, evaluate_diff_mutants_summary, exit_code_from_u8,
-    format_compact_review_summary, format_failure_output, resolve_spec_list,
-    run_mermaid_diff_checks, run_tier2_static,
-};
+use collectors::{format_compact_review_summary, format_failure_output, resolve_spec_list};
+use gates::{load_optional_scip, run_check_gates_with_ctx, run_review_mutants};
+use packet_collect::{PacketCollectInput, collect_slm_candidates_and_context};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RattleScopeMode {
     Diff,
+    Staged,
     Full,
 }
 
@@ -90,9 +91,19 @@ pub fn run_rattle_spec_lock(
     let cfg = load_cfg(paths)?;
     let specs = resolve_spec_list(&paths.root, &cfg, spec_args);
     if specs.is_empty() {
-        return Err("no Mermaid .mmd files found to lock".to_owned());
+        return Err("config error: no Mermaid .mmd files found to lock".to_owned());
     }
-    match mermaid_spec::verify_and_lock_specs(&paths.root, &cfg, &specs, &BTreeMap::new()) {
+    let ctx = vcs::build_workspace_context(paths, GitMode::Auto, NetworkMode::Offline)
+        .map_err(|err| format!("error: {err}"))?;
+    let mut baseline_specs = BTreeMap::new();
+    for rel in &specs {
+        if let Ok(Some(before_raw)) = ctx.vcs.head_file_contents(paths, rel)
+            && let Ok(parsed) = mermaid_spec::parse_mermaid_spec(rel, &before_raw)
+        {
+            baseline_specs.insert(rel.clone(), parsed);
+        }
+    }
+    match mermaid_spec::verify_and_lock_specs(&paths.root, &cfg, &specs, &baseline_specs) {
         Ok(_) => Ok(RattleRunOutput {
             exit_code: RattleExitCode::Pass.code(),
             stdout: format!("OK locked {} spec(s)\n", specs.len()),
@@ -119,130 +130,75 @@ pub fn run_rattle_check(
     let ctx = vcs::build_workspace_context(paths, GitMode::Auto, net)
         .map_err(|err| format!("error: {err}"))?;
     let cfg = load_cfg_with_ctx(paths, &ctx)?;
-    let dirty = ctx
-        .vcs
-        .dirty_files(paths)
-        .map_err(|err| format!("error: {err}"))?;
-
-    // Tier 0: Trust boundary & existing test integrity.
-    let mut tier0 = trust_lock::verify_trust_substrate(paths, &ctx.vcs, &cfg, &dirty);
-    if cfg.trust_boundary().lock_existing_tests && ctx.vcs.has_baseline(paths) {
-        for rel in &dirty {
-            if Path::new(rel)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-                && let Ok(Some(before)) = ctx.vcs.head_file_contents(paths, rel)
-                && let Ok(after) = std::fs::read_to_string(paths.root.join(rel))
-            {
-                tier0.extend(check_baseline_test_monotonicity(rel, &before, &after));
-            }
-        }
-    }
-    if !tier0.is_empty() {
-        return Ok(format_failure_output(
-            paths,
-            &cfg,
-            RattleExitCode::TrustViolation,
-            opts.hook_exit_code,
-            &tier0,
-        ));
-    }
-
-    // Tier 1: Forced `-F` Clippy controller.
-    if !opts.fast_ast_only {
-        let clippy_diags =
-            clippy_force::run_forced_clippy(&paths.root, cfg.clippy_force(), &[], opts.offline)?;
-        if !clippy_diags.is_empty() {
-            return Ok(format_failure_output(
-                paths,
-                &cfg,
-                RattleExitCode::ClippyForbid,
-                opts.hook_exit_code,
-                &clippy_diags,
-            ));
-        }
-    }
-
-    // Tier 2-A/B/C: Static AST rules.
-    let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)
-        .map_err(|err| format!("error: {err}"))?;
-    let (tier2, _) = run_tier2_static(paths, &ctx, &cfg, &graph, opts.scope, &dirty);
-    if let Some(first) = tier2.first() {
-        let code = exit_code_from_u8(first.exit_code);
-        return Ok(format_failure_output(
-            paths,
-            &cfg,
-            code,
-            opts.hook_exit_code,
-            &tier2,
-        ));
-    }
-
-    // Tier 2-D: Mermaid Graph Diff.
-    let mmd_diags = run_mermaid_diff_checks(&paths.root, &cfg, &graph);
-    if !mmd_diags.is_empty() {
-        return Ok(format_failure_output(
-            paths,
-            &cfg,
-            RattleExitCode::MermaidMismatch,
-            opts.hook_exit_code,
-            &mmd_diags,
-        ));
-    }
-
-    Ok(RattleRunOutput {
-        exit_code: RattleExitCode::Pass.code(),
-        stdout: "OK\n".to_owned(),
-    })
+    Ok(run_check_gates_with_ctx(paths, &ctx, &cfg, opts, false)?.output)
 }
 
 pub fn run_rattle_review(
     paths: &WorkspacePaths,
     opts: &RattleReviewOptions,
 ) -> Result<RattleRunOutput, String> {
+    run_rattle_review_with_base(paths, opts, None)
+}
+
+pub fn run_rattle_review_with_base(
+    paths: &WorkspacePaths,
+    opts: &RattleReviewOptions,
+    base_ref_override: Option<&str>,
+) -> Result<RattleRunOutput, String> {
     let ctx = vcs::build_workspace_context(paths, GitMode::Auto, opts.network)
         .map_err(|err| format!("error: {err}"))?;
     let cfg = load_cfg_with_ctx(paths, &ctx)?;
-    let dirty = ctx
-        .vcs
-        .dirty_files(paths)
-        .map_err(|err| format!("error: {err}"))?;
-    let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)
-        .map_err(|err| format!("error: {err}"))?;
+    let defer_swallows = opts.slm_policy != SlmRunPolicy::Disabled;
+    let check_opts = RattleCheckOptions {
+        scope: RattleScopeMode::Full,
+        fast_ast_only: false,
+        hook_exit_code: None,
+        offline: opts.network == NetworkMode::Offline,
+    };
+    let gate_res = run_check_gates_with_ctx(paths, &ctx, &cfg, &check_opts, defer_swallows)?;
+    if gate_res.output.exit_code != RattleExitCode::Pass.code() {
+        return Ok(gate_res.output);
+    }
+    let Some(graph) = gate_res.graph else {
+        return Err("error: missing workspace graph after passing gates".to_owned());
+    };
+    let specs_checked = gate_res.specs_checked;
+    let dirty = gate_res.target_files;
     let target_files = select_review_target_files(&graph, &dirty);
+    let diff_lines = ctx
+        .vcs
+        .changed_lines_by_file(paths, &target_files)
+        .unwrap_or_default();
+    let scip_idx = load_optional_scip(paths, false, opts.network);
+    let scip_lookup = scip_idx.as_ref().map(ScipSymbolLookup::new);
     let (candidates, sig_dict, biz_units) =
-        collect_slm_candidates_and_context(paths, &cfg, &graph, &target_files);
+        collect_slm_candidates_and_context(&PacketCollectInput {
+            paths,
+            ctx: &ctx,
+            cfg: &cfg,
+            graph: &graph,
+            target_files: &target_files,
+            diff_lines_by_file: &diff_lines,
+            scip_lookup: scip_lookup.as_ref(),
+        });
     let (slm_status, slm_records) =
         match run_optional_slm_triage(&paths.root, &cfg, &candidates, opts.slm_policy) {
             Ok(pair) => pair,
             Err(early_out) => return Ok(early_out),
         };
-    let mut_summary = if opts.skip_mutants {
-        empty_mutation_summary()
-    } else {
-        evaluate_diff_mutants_summary(paths)
+    let mut_summary = match run_review_mutants(paths, &cfg, opts)? {
+        Ok(summary) => summary,
+        Err(early_out) => return Ok(early_out),
     };
-    let head_oid = paths.read_head_oid().unwrap_or_else(|_| "nogit".to_owned());
-    let lock_sha = trust_lock::load_trust_lock(&paths.root, &cfg)
-        .ok()
-        .flatten()
-        .map_or_else(
-            || "unlocked".to_owned(),
-            |d| format!("{}:{}", d.schema_version, d.file_hashes.len()),
-        );
     let any_escalated = slm_records.iter().any(|r| r.escalated);
-    let packet = build_frontier_packet(PacketBuildInput {
-        base_oid: cfg.workspace().base_ref.clone(),
-        head_oid,
-        trust_lock_sha256: lock_sha,
-        touched_files: target_files.into_iter().collect(),
-        slm_status,
-        mutation_summary: mut_summary,
-        mermaid_specs_checked: resolve_spec_list(&paths.root, &cfg, &[]),
-        resolved_signatures: sig_dict,
-        slm_records,
-        business_logic_review_units: biz_units,
-    });
+    let packet = assemble_review_packet(
+        paths,
+        &cfg,
+        base_ref_override,
+        target_files,
+        specs_checked,
+        (slm_status, slm_records, mut_summary, sig_dict, biz_units),
+    );
     if let Some(dir) = &opts.emit_packet_dir {
         write_packet_bundle(dir, &packet)?;
     }
@@ -253,6 +209,57 @@ pub fn run_rattle_review(
         RattleExitCode::Pass.code()
     };
     Ok(RattleRunOutput { exit_code, stdout })
+}
+
+type PacketPayload = (
+    String,
+    Vec<slm_sidecar::SlmTriageRecord>,
+    MutationSummary,
+    Vec<ResolvedSignature>,
+    Vec<BusinessLogicUnit>,
+);
+
+fn assemble_review_packet(
+    paths: &WorkspacePaths,
+    cfg: &RattleGateConfig,
+    base_ref_override: Option<&str>,
+    target_files: BTreeSet<String>,
+    specs_checked: Vec<String>,
+    payload: PacketPayload,
+) -> FrontierReviewPacket {
+    let (slm_status, slm_records, mut_summary, sig_dict, biz_units) = payload;
+    let head_oid = paths.read_head_oid().unwrap_or_else(|_| "nogit".to_owned());
+    let lock_sha = trust_lock::load_trust_lock(&paths.root, cfg)
+        .ok()
+        .flatten()
+        .map_or_else(
+            || "unlocked".to_owned(),
+            |d| format!("{}:{}", d.schema_version, d.file_hashes.len()),
+        );
+    let base_oid =
+        base_ref_override.map_or_else(|| cfg.workspace().base_ref.clone(), str::to_owned);
+    build_frontier_packet_with_budget(
+        PacketBuildInput {
+            base_oid,
+            head_oid,
+            trust_lock_sha256: lock_sha,
+            touched_files: target_files.into_iter().collect(),
+            slm_status,
+            mutation_summary: mut_summary,
+            mermaid_specs_checked: specs_checked.clone(),
+            resolved_signatures: sig_dict,
+            slm_records,
+            business_logic_review_units: biz_units,
+        },
+        cfg.frontier_packet().max_packet_tokens,
+        ArchitectureSummary {
+            layer_edges_added: Vec::new(),
+            mermaid_specs_checked: specs_checked,
+            spec_minus_code: Vec::new(),
+            code_minus_spec: Vec::new(),
+        },
+        ("PASSED", "PASSED", "PASSED"),
+    )
 }
 
 fn select_review_target_files(
@@ -296,7 +303,13 @@ fn run_optional_slm_triage(
         slm_policy,
         SlmRunPolicy::RequiredAutostart | SlmRunPolicy::RequiredNoAutostart
     );
-    match slm_sidecar::triage_candidates(root, cfg.slm_sidecar(), candidates, autostart) {
+    match slm_sidecar::triage_candidates_with_log(
+        root,
+        cfg.slm_sidecar(),
+        candidates,
+        autostart,
+        &cfg.workspace().slm_audit_log,
+    ) {
         Ok(recs) => {
             let any_esc = recs.iter().any(|r| r.escalated);
             Ok((

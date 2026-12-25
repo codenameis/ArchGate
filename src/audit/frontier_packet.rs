@@ -109,6 +109,26 @@ pub struct PacketBuildInput {
 
 #[must_use]
 pub fn build_frontier_packet(input: PacketBuildInput) -> FrontierReviewPacket {
+    build_frontier_packet_with_budget(
+        input,
+        12_000,
+        ArchitectureSummary {
+            layer_edges_added: Vec::new(),
+            mermaid_specs_checked: Vec::new(),
+            spec_minus_code: Vec::new(),
+            code_minus_spec: Vec::new(),
+        },
+        ("PASSED", "PASSED", "PASSED"),
+    )
+}
+
+#[must_use]
+pub fn build_frontier_packet_with_budget(
+    input: PacketBuildInput,
+    max_tokens: usize,
+    mut arch: ArchitectureSummary,
+    tier_statuses: (&str, &str, &str),
+) -> FrontierReviewPacket {
     let escalated_suspicious_slices: Vec<EscalatedSlice> = input
         .slm_records
         .into_iter()
@@ -130,6 +150,9 @@ pub fn build_frontier_packet(input: PacketBuildInput) -> FrontierReviewPacket {
         "Verify loop/recursion termination and distributed liveness outside finite Mermaid state machines.".to_owned(),
         "Confirm any escalated unsafe/FFI or error-fallback slice satisfies caller invariants.".to_owned(),
     ];
+    if arch.mermaid_specs_checked.is_empty() {
+        arch.mermaid_specs_checked = input.mermaid_specs_checked;
+    }
 
     let mut packet = FrontierReviewPacket {
         schema_version: RATTLE_SCHEMA_VERSION.to_owned(),
@@ -141,27 +164,36 @@ pub fn build_frontier_packet(input: PacketBuildInput) -> FrontierReviewPacket {
             estimated_tokens: 0,
         },
         gate_attestation: GateAttestation {
-            tier0_trust: "PASSED".to_owned(),
-            tier1_clippy_forbid: "PASSED".to_owned(),
-            tier2_static: "PASSED".to_owned(),
+            tier0_trust: tier_statuses.0.to_owned(),
+            tier1_clippy_forbid: tier_statuses.1.to_owned(),
+            tier2_static: tier_statuses.2.to_owned(),
             slm_status: input.slm_status,
             mutation_summary: input.mutation_summary,
         },
-        architecture_and_mermaid_summary: ArchitectureSummary {
-            layer_edges_added: Vec::new(),
-            mermaid_specs_checked: input.mermaid_specs_checked,
-            spec_minus_code: Vec::new(),
-            code_minus_spec: Vec::new(),
-        },
+        architecture_and_mermaid_summary: arch,
         resolved_signatures: input.resolved_signatures,
         escalated_suspicious_slices,
         business_logic_review_units: input.business_logic_review_units,
         explicit_review_questions,
     };
 
-    let raw_bytes = serde_json::to_string(&packet).map_or(0, |s| s.len());
-    packet.workspace_meta.estimated_tokens = raw_bytes.div_ceil(4);
+    enforce_token_budget(&mut packet, max_tokens.max(512));
     packet
+}
+
+fn enforce_token_budget(packet: &mut FrontierReviewPacket, max_tokens: usize) {
+    let measure =
+        |p: &FrontierReviewPacket| serde_json::to_string(p).map_or(0, |s| s.len()).div_ceil(4);
+    while measure(packet) > max_tokens && !packet.business_logic_review_units.is_empty() {
+        packet.business_logic_review_units.pop();
+    }
+    while measure(packet) > max_tokens && !packet.resolved_signatures.is_empty() {
+        packet.resolved_signatures.pop();
+    }
+    while measure(packet) > max_tokens && packet.workspace_meta.touched_files.len() > 20 {
+        packet.workspace_meta.touched_files.pop();
+    }
+    packet.workspace_meta.estimated_tokens = measure(packet);
 }
 
 #[must_use]

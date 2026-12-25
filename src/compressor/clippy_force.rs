@@ -46,17 +46,26 @@ const EXTRA_FORBID_LINTS: [(&str, &str); 2] = [
 
 #[must_use]
 pub fn build_encoded_forbid_flags(cfg: &ClippyForceCfg) -> String {
+    build_encoded_flags("-F", cfg)
+}
+
+#[must_use]
+pub fn build_encoded_deny_flags(cfg: &ClippyForceCfg) -> String {
+    build_encoded_flags("-D", cfg)
+}
+
+fn build_encoded_flags(level_flag: &str, cfg: &ClippyForceCfg) -> String {
     let mut parts = Vec::with_capacity(MANDATORY_FORBID_LINTS.len() * 2 + 8);
     for (lint, _) in MANDATORY_FORBID_LINTS
         .iter()
         .chain(EXTRA_FORBID_LINTS.iter())
     {
-        parts.push("-F");
+        parts.push(level_flag);
         parts.push(lint);
     }
     for extra in &cfg.extra_forbid {
         if !extra.trim().is_empty() {
-            parts.push("-F");
+            parts.push(level_flag);
             parts.push(extra.trim());
         }
     }
@@ -101,7 +110,9 @@ pub fn run_forced_clippy(
         cmd.env_remove(key);
     }
     cmd.env("CLIPPY_CONF_DIR", conf_dir.path());
-    cmd.env("CARGO_ENCODED_RUSTFLAGS", build_encoded_forbid_flags(cfg));
+    // [Domain Why]: Use -D (not -F) so proc-macro internal #[allow(clippy::...)] compiles;
+    // user-authored #[allow]/#[expect] are unconditionally blocked by Tier 0 RG-TRUST-004.
+    cmd.env("CARGO_ENCODED_RUSTFLAGS", build_encoded_deny_flags(cfg));
     cmd.args([
         "clippy",
         "--all-targets",
@@ -167,13 +178,17 @@ pub fn parse_clippy_json_to_rattle(raw_jsonl: &str) -> Vec<RattleDiagnostic> {
             .and_then(|c| c.get("code"))
             .and_then(Value::as_str)
             .unwrap_or("rustc");
+        let is_forced = is_forced_lint(code);
+        if level != "error" && !is_forced {
+            continue;
+        }
         let text = msg
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("compiler diagnostic")
             .trim();
         let (file, line, col) = extract_span(msg);
-        let is_rustc_err = code.starts_with('E');
+        let is_rustc_err = level == "error" && (code.starts_with('E') || code == "rustc");
         let rule_id = map_lint_to_rule(code);
         let diag = RattleDiagnostic {
             rule_id: rule_id.to_owned(),
@@ -195,6 +210,13 @@ pub fn parse_clippy_json_to_rattle(raw_jsonl: &str) -> Vec<RattleDiagnostic> {
     } else {
         hard_errors
     }
+}
+
+fn is_forced_lint(code: &str) -> bool {
+    MANDATORY_FORBID_LINTS
+        .iter()
+        .chain(EXTRA_FORBID_LINTS.iter())
+        .any(|(lint, _)| *lint == code)
 }
 
 fn map_lint_to_rule(code: &str) -> &'static str {

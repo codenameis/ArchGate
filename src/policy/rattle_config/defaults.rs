@@ -1,8 +1,8 @@
 use super::{
     ClippyForceCfg, CohesionCfg, DEFAULT_FAIL_LOG, DEFAULT_LOCK_FILE, DEFAULT_SLM_AUDIT_LOG,
-    DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL, FrontierPacketCfg, MermaidCfg, RATTLE_SCHEMA_VERSION,
-    RattleGateConfig, RattleWorkspaceCfg, RewardHackingCfg, RustAntipatternsCfg, SlmSidecarCfg,
-    TcbCfg, TrustBoundaryCfg,
+    DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL, FrontierPacketCfg, MermaidCfg, MutationCfg,
+    RATTLE_SCHEMA_VERSION, RattleGateConfig, RattleWorkspaceCfg, RewardHackingCfg,
+    RustAntipatternsCfg, SlmSidecarCfg, TcbCfg, TrustBoundaryCfg,
 };
 
 impl Default for RattleGateConfig {
@@ -18,6 +18,7 @@ impl Default for RattleGateConfig {
             cohesion: CohesionCfg::default(),
             rust_antipatterns: RustAntipatternsCfg::default(),
             reward_hacking: RewardHackingCfg::default(),
+            mutation: MutationCfg::default(),
             mutant_exceptions: Vec::new(),
             mermaid: MermaidCfg::default(),
             slm_sidecar: SlmSidecarCfg::default(),
@@ -35,6 +36,7 @@ impl Default for RattleWorkspaceCfg {
             fail_log: default_fail_log(),
             slm_audit_log: default_slm_audit_log(),
             max_inline_diagnostics: default_max_inline(),
+            legacy_alias: None,
         }
     }
 }
@@ -121,6 +123,16 @@ impl Default for RewardHackingCfg {
     }
 }
 
+impl Default for MutationCfg {
+    fn default() -> Self {
+        Self {
+            enabled_in_audit: true,
+            timeout_multiplier: default_timeout_multiplier(),
+            flag_redundant_zero_kill_tests: true,
+        }
+    }
+}
+
 impl Default for MermaidCfg {
     fn default() -> Self {
         Self {
@@ -140,15 +152,21 @@ impl Default for SlmSidecarCfg {
             models_dir: None,
             expected_model_sha256: None,
             enable_thinking: false,
+            chat_template_kwargs: None,
             tcb_enable_thinking: true,
             timeout_ms: default_timeout_ms(),
             tcb_timeout_ms: default_tcb_timeout_ms(),
             max_slices_per_audit: default_max_slices(),
+            min_slice_lines: default_min_slice_lines(),
             max_slice_lines: default_max_slice_lines(),
             context_size: default_context_size(),
             max_input_tokens: default_max_input_tok(),
             max_completion_tokens: default_max_comp_tok(),
             tcb_max_completion_tokens: default_tcb_comp_tok(),
+            temperature: 0.0,
+            top_p: default_top_p(),
+            repeat_penalty: default_repeat_penalty(),
+            seed: default_seed(),
             escalation_confidence_threshold: default_esc_conf(),
             tcb_soundness_confidence_min: default_tcb_conf(),
         }
@@ -161,6 +179,7 @@ impl Default for FrontierPacketCfg {
             max_packet_tokens: default_packet_tokens(),
             include_callee_signatures: true,
             include_mermaid_diff: true,
+            output_formats: default_output_formats(),
         }
     }
 }
@@ -296,8 +315,26 @@ pub(super) const fn default_tcb_timeout_ms() -> u64 {
 pub(super) const fn default_max_slices() -> usize {
     8
 }
+pub(super) const fn default_min_slice_lines() -> usize {
+    40
+}
 pub(super) const fn default_max_slice_lines() -> usize {
     80
+}
+pub(super) const fn default_timeout_multiplier() -> f64 {
+    3.0
+}
+pub(super) const fn default_top_p() -> f64 {
+    1.0
+}
+pub(super) const fn default_repeat_penalty() -> f64 {
+    1.05
+}
+pub(super) const fn default_seed() -> u64 {
+    42
+}
+pub(super) fn default_output_formats() -> Vec<String> {
+    vec!["json".to_owned(), "markdown".to_owned()]
 }
 pub(super) const fn default_context_size() -> usize {
     8_192

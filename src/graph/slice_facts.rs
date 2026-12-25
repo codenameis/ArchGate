@@ -1,9 +1,17 @@
+mod flow_facts;
+mod visitor;
+
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
-use syn::visit::{self, Visit};
-use syn::{Block, Expr, ImplItem, Item, Signature, Stmt};
+use syn::visit::Visit;
+use syn::{Block, ImplItem, Item, Signature};
 
 use super::rules::{attrs_have_cfg_test, is_test_fn_attr};
+use flow_facts::{build_centered_slice, compute_param_to_return_connected};
+pub use flow_facts::{is_likely_result_swallow, render_receiver_chain};
+use visitor::{FnFactVisitor, render_signature_line};
 
 pub const MAX_SLM_SLICE_LINES: usize = 80;
 
@@ -79,6 +87,17 @@ pub struct SlmSliceCandidate {
     pub static_facts: StaticFacts,
     pub code_slice: NumberedCodeSlice,
     pub referenced_callees: Vec<String>,
+    #[serde(default)]
+    pub in_diff: bool,
+}
+
+pub struct SlmExtractOptions<'a> {
+    pub layer_role: &'a str,
+    pub max_slice_lines: usize,
+    pub start_seq: usize,
+    pub scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
+    pub diff_lines: Option<&'a BTreeSet<usize>>,
+    pub result_returning_fns: Option<&'a BTreeSet<String>>,
 }
 
 #[must_use]
@@ -89,29 +108,66 @@ pub fn extract_slm_candidates(
     max_slice_lines: usize,
     start_seq: usize,
 ) -> Vec<SlmSliceCandidate> {
+    extract_slm_candidates_with_opts(
+        rel_path,
+        source,
+        &SlmExtractOptions {
+            layer_role,
+            max_slice_lines,
+            start_seq,
+            scip_result_lines: None,
+            diff_lines: None,
+            result_returning_fns: None,
+        },
+    )
+}
+
+#[must_use]
+pub fn extract_slm_candidates_with_opts(
+    rel_path: &str,
+    source: &str,
+    opts: &SlmExtractOptions<'_>,
+) -> Vec<SlmSliceCandidate> {
     let Ok(ast) = syn::parse_file(source) else {
         return Vec::new();
     };
     let lines: Vec<&str> = source.lines().collect();
-    let cap = match max_slice_lines {
+    let cap = match opts.max_slice_lines {
         0 => 1,
-        1..=MAX_SLM_SLICE_LINES => max_slice_lines,
+        1..=MAX_SLM_SLICE_LINES => opts.max_slice_lines,
         _ => MAX_SLM_SLICE_LINES,
     };
+    let empty_fns = BTreeSet::new();
     let mut ctx = ExtractCtx {
         rel_path,
         lines: &lines,
-        layer_role,
+        layer_role: opts.layer_role,
         cap,
-        seq: start_seq,
+        seq: opts.start_seq,
+        cur_in_diff: false,
+        scip_result_lines: opts.scip_result_lines,
+        diff_lines: opts.diff_lines,
+        result_returning_fns: opts.result_returning_fns.unwrap_or(&empty_fns),
         out: Vec::new(),
     };
-    for item in &ast.items {
+    walk_extract_items(&ast.items, &mut ctx);
+    ctx.out
+        .sort_by_key(|c| (!c.in_diff, c.task_kind.priority(), c.target_line));
+    ctx.out
+}
+
+fn walk_extract_items(items: &[Item], ctx: &mut ExtractCtx<'_>) {
+    for item in items {
         match item {
+            Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
+                if let Some((_, inner)) = &m.content {
+                    walk_extract_items(inner, ctx);
+                }
+            }
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                inspect_fn(None, &f.sig, &f.block, &mut ctx);
+                inspect_fn(None, &f.sig, &f.block, ctx);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let owner = match &*imp.self_ty {
@@ -123,16 +179,13 @@ pub fn extract_slm_candidates(
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
-                        inspect_fn(owner.as_deref(), &f.sig, &f.block, &mut ctx);
+                        inspect_fn(owner.as_deref(), &f.sig, &f.block, ctx);
                     }
                 }
             }
             _ => {}
         }
     }
-    ctx.out
-        .sort_by_key(|c| (c.task_kind.priority(), c.target_line));
-    ctx.out
 }
 
 struct ExtractCtx<'a> {
@@ -141,6 +194,10 @@ struct ExtractCtx<'a> {
     layer_role: &'a str,
     cap: usize,
     seq: usize,
+    cur_in_diff: bool,
+    scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
+    diff_lines: Option<&'a BTreeSet<usize>>,
+    result_returning_fns: &'a BTreeSet<String>,
     out: Vec<SlmSliceCandidate>,
 }
 
@@ -163,6 +220,7 @@ impl ExtractCtx<'_> {
             static_facts: facts,
             code_slice: slice,
             referenced_callees,
+            in_diff: self.cur_in_diff,
         });
     }
 }
@@ -170,273 +228,97 @@ impl ExtractCtx<'_> {
 fn inspect_fn(owner: Option<&str>, sig: &Signature, block: &Block, ctx: &mut ExtractCtx<'_>) {
     let fn_start = sig.span().start().line.max(1);
     let fn_end = block.span().end().line.max(fn_start);
+    ctx.cur_in_diff = ctx
+        .diff_lines
+        .is_some_and(|dl| dl.range(fn_start..=fn_end).next().is_some());
     let enclosing_fn = match owner {
         Some(ty) => format!("{ty}::{}", sig.ident),
         None => sig.ident.to_string(),
     };
     let fn_signature = render_signature_line(ctx.lines, fn_start, block.span().start().line);
-    let mut visitor = FnFactVisitor::new(ctx.lines);
+    let param_connected = compute_param_to_return_connected(sig, block);
+    let mut visitor = FnFactVisitor::new(
+        ctx.lines,
+        ctx.scip_result_lines,
+        ctx.result_returning_fns,
+        param_connected,
+    );
     visitor.visit_block(block);
+    emit_fn_candidates(
+        ctx,
+        (fn_start, fn_end, sig),
+        (&enclosing_fn, &fn_signature),
+        &visitor,
+    );
+}
 
-    let slice = build_numbered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, ctx.cap);
-    let make_facts = |target_line: usize, v: &FnFactVisitor<'_>| StaticFacts {
-        enclosing_fn: enclosing_fn.clone(),
+fn emit_fn_candidates(
+    ctx: &mut ExtractCtx<'_>,
+    span_sig: (usize, usize, &Signature),
+    names: (&str, &str),
+    visitor: &FnFactVisitor<'_>,
+) {
+    let (fn_start, fn_end, sig) = span_sig;
+    let (enclosing_fn, fn_signature) = names;
+    let make_facts = |target_line: usize| StaticFacts {
+        enclosing_fn: enclosing_fn.to_owned(),
         layer_role: ctx.layer_role.to_owned(),
-        fn_signature: fn_signature.clone(),
-        mutated_places: v.mutated_places.clone(),
-        early_return_lines: v.early_return_lines.clone(),
-        param_to_return_connected: v.has_param_return_hint,
-        preceding_guards: v
+        fn_signature: fn_signature.to_owned(),
+        mutated_places: visitor.mutated_places.clone(),
+        early_return_lines: visitor.early_return_lines.clone(),
+        param_to_return_connected: visitor.param_return_connected,
+        preceding_guards: visitor
             .guards
             .iter()
             .filter(|(ln, _)| *ln <= target_line)
             .map(|(_, g)| g.clone())
             .collect(),
-        callee_signatures: v.callee_names.clone(),
-        pointer_width_facts: v.pointer_width_facts.clone(),
+        callee_signatures: visitor.callee_names.clone(),
+        pointer_width_facts: visitor.pointer_width_facts.clone(),
     };
-
-    for u_line in &visitor.unsafe_lines {
-        let local_slice = if fn_end.saturating_sub(fn_start) + 1 > ctx.cap {
-            let s = (*u_line).saturating_sub(ctx.cap / 2).max(fn_start);
-            let e = (s + ctx.cap - 1).min(fn_end);
-            build_numbered_slice(ctx.rel_path, ctx.lines, s, e, ctx.cap)
-        } else {
-            slice.clone()
-        };
+    for &u_line in &visitor.unsafe_lines {
+        let local_slice =
+            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, u_line, ctx.cap);
         ctx.emit(
             SlmTaskKind::UnsafeSafetyCommentAlignment,
-            *u_line,
-            make_facts(*u_line, &visitor),
+            u_line,
+            make_facts(u_line),
             local_slice,
             visitor.callee_names.clone(),
         );
     }
-
     if let Some(&s_line) = visitor.err_swallow_lines.first() {
+        let local_slice =
+            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, s_line, ctx.cap);
         ctx.emit(
             SlmTaskKind::ErrSwallowVsFallback,
             s_line,
-            make_facts(s_line, &visitor),
-            slice.clone(),
+            make_facts(s_line),
+            local_slice,
             visitor.callee_names.clone(),
         );
     }
-
     if let Some(&c_line) = visitor.clone_lines.first() {
+        let local_slice =
+            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, c_line, ctx.cap);
         ctx.emit(
             SlmTaskKind::BorrowEvasionCloneOrParseViolation,
             c_line,
-            make_facts(c_line, &visitor),
-            slice.clone(),
+            make_facts(c_line),
+            local_slice,
             visitor.callee_names.clone(),
         );
     }
-
     if visitor.decoy_param_touch && !matches!(sig.output, syn::ReturnType::Default) {
+        let local_slice =
+            build_centered_slice(ctx.rel_path, ctx.lines, fn_start, fn_end, fn_end, ctx.cap);
         ctx.emit(
             SlmTaskKind::SemanticHollowStub,
             fn_start,
-            make_facts(fn_end, &visitor),
-            slice,
-            visitor.callee_names,
+            make_facts(fn_end),
+            local_slice,
+            visitor.callee_names.clone(),
         );
-    }
-}
-
-struct FnFactVisitor<'a> {
-    lines: &'a [&'a str],
-    unsafe_lines: Vec<usize>,
-    err_swallow_lines: Vec<usize>,
-    clone_lines: Vec<usize>,
-    early_return_lines: Vec<usize>,
-    mutated_places: Vec<String>,
-    guards: Vec<(usize, String)>,
-    callee_names: Vec<String>,
-    pointer_width_facts: Vec<String>,
-    has_param_return_hint: bool,
-    decoy_param_touch: bool,
-}
-
-impl<'a> FnFactVisitor<'a> {
-    const fn new(lines: &'a [&'a str]) -> Self {
-        Self {
-            lines,
-            unsafe_lines: Vec::new(),
-            err_swallow_lines: Vec::new(),
-            clone_lines: Vec::new(),
-            early_return_lines: Vec::new(),
-            mutated_places: Vec::new(),
-            guards: Vec::new(),
-            callee_names: Vec::new(),
-            pointer_width_facts: Vec::new(),
-            has_param_return_hint: true,
-            decoy_param_touch: false,
-        }
-    }
-
-    fn line_text(&self, line_1based: usize) -> String {
-        self.lines
-            .get(line_1based.saturating_sub(1))
-            .map_or_else(String::new, |s| s.trim().to_owned())
-    }
-}
-
-impl<'ast> Visit<'ast> for FnFactVisitor<'_> {
-    fn visit_expr_unsafe(&mut self, node: &'ast syn::ExprUnsafe) {
-        self.unsafe_lines.push(node.unsafe_token.span.start().line);
-        visit::visit_expr_unsafe(self, node);
-    }
-    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        let ln = node.if_token.span.start().line;
-        self.guards.push((ln, self.line_text(ln)));
-        visit::visit_expr_if(self, node);
-    }
-    fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
-        self.early_return_lines
-            .push(node.return_token.span.start().line);
-        visit::visit_expr_return(self, node);
-    }
-    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-        self.mutated_places
-            .push(self.line_text(node.left.span().start().line));
-        visit::visit_expr_assign(self, node);
-    }
-    fn visit_stmt(&mut self, node: &'ast Stmt) {
-        if let Stmt::Local(loc) = node {
-            let line_txt = self.line_text(loc.span().start().line);
-            if line_txt.starts_with("let _ =")
-                && (line_txt.contains(".len()") || line_txt.contains(".is_empty()"))
-            {
-                self.decoy_param_touch = true;
-            }
-            if line_txt.starts_with("let _ =")
-                && !line_txt.contains(".len()")
-                && !line_txt.contains(".is_empty()")
-            {
-                self.err_swallow_lines.push(loc.span().start().line);
-            }
-        }
-        visit::visit_stmt(self, node);
-    }
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let Expr::Path(ep) = &*node.func {
-            let joined = ep
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect::<Vec<_>>()
-                .join("::");
-            if !self.callee_names.contains(&joined) {
-                self.callee_names.push(joined);
-            }
-        }
-        visit::visit_expr_call(self, node);
-    }
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let m = node.method.to_string();
-        let line = node.method.span().start().line;
-        if matches!(
-            m.as_str(),
-            "unwrap_or_default" | "unwrap_or" | "unwrap_or_else" | "ok"
-        ) {
-            self.err_swallow_lines.push(line);
-        }
-        if m == "clone" {
-            self.clone_lines.push(line);
-        }
-        if m == "cast"
-            && let Some(turbo) = &node.turbofish
-        {
-            let width_note = pointer_cast_width_fact(&turbo.args);
-            if let Some(note) = width_note
-                && !self.pointer_width_facts.contains(&note)
-            {
-                self.pointer_width_facts.push(note);
-            }
-        }
-        if !self.callee_names.contains(&m) {
-            self.callee_names.push(m);
-        }
-        visit::visit_expr_method_call(self, node);
-    }
-}
-
-fn pointer_cast_width_fact(
-    args: &syn::punctuated::Punctuated<syn::GenericArgument, syn::Token![,]>,
-) -> Option<String> {
-    let first = args.first()?;
-    let syn::GenericArgument::Type(syn::Type::Path(p)) = first else {
-        return None;
-    };
-    let ty = p.path.segments.last()?.ident.to_string();
-    let bytes = match ty.as_str() {
-        "u16" | "i16" => 2,
-        "u32" | "i32" | "f32" => 4,
-        "u64" | "i64" | "f64" => 8,
-        "u128" | "i128" => 16,
-        _ => return None,
-    };
-    Some(format!(
-        "cast::<{ty}> reads {bytes} bytes: guard MUST enforce offset + {bytes} <= buf.len() (or checked_add)"
-    ))
-}
-
-fn render_signature_line(lines: &[&str], sig_start: usize, body_start: usize) -> String {
-    let s = sig_start.saturating_sub(1);
-    let e = body_start.min(lines.len());
-    let joined = lines
-        .get(s..e)
-        .unwrap_or(&[])
-        .iter()
-        .map(|l| l.trim())
-        .collect::<Vec<_>>()
-        .join(" ");
-    joined
-        .split('{')
-        .next()
-        .unwrap_or(&joined)
-        .trim()
-        .to_owned()
-}
-
-fn build_numbered_slice(
-    rel_path: &str,
-    lines: &[&str],
-    start_1based: usize,
-    end_1based: usize,
-    max_lines: usize,
-) -> NumberedCodeSlice {
-    let s = start_1based.max(1);
-    let total = lines.len().max(1);
-    let raw_end = end_1based.min(total).max(s);
-    let span = raw_end.saturating_sub(s) + 1;
-    let rendered = if span <= max_lines {
-        (s..=raw_end)
-            .filter_map(|ln| lines.get(ln - 1).map(|txt| format!("{ln}: {txt}")))
-            .collect::<Vec<_>>()
-    } else {
-        let head_n = max_lines / 2;
-        let tail_n = max_lines.saturating_sub(head_n + 1);
-        let mut out: Vec<String> = (s..s + head_n)
-            .filter_map(|ln| lines.get(ln - 1).map(|txt| format!("{ln}: {txt}")))
-            .collect();
-        out.push("/* ... folded non-target branch ... */".to_owned());
-        let tail_start = raw_end.saturating_sub(tail_n.saturating_sub(1));
-        out.extend(
-            (tail_start..=raw_end)
-                .filter_map(|ln| lines.get(ln - 1).map(|txt| format!("{ln}: {txt}"))),
-        );
-        out
-    };
-    let line_count = rendered.len();
-    NumberedCodeSlice {
-        file: rel_path.to_owned(),
-        start_line: s,
-        end_line: raw_end,
-        line_count,
-        numbered_code: rendered.join("\n"),
     }
 }
 

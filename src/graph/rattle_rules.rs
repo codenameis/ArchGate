@@ -8,6 +8,7 @@ mod literal_oracle;
 mod nesting_checks;
 mod tcb_lint_checks;
 mod test_oracle_checks;
+mod tramp_data_checks;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,16 +25,18 @@ pub struct RattleFileInput<'a> {
     pub is_workspace_lib_or_mod: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct RattleWorkspaceFacts {
-    pub pub_enums: BTreeMap<String, String>,
+    pub pub_enums: BTreeMap<String, BTreeSet<(String, String)>>,
     pub thiserror_enums: BTreeSet<String>,
     pub open_enums: BTreeSet<String>,
     pub struct_field_counts: BTreeMap<String, usize>,
-    pub struct_mutex_fields: BTreeMap<String, usize>,
     pub param_clump_counts: BTreeMap<Vec<String>, usize>,
+    param_clump_sites: BTreeMap<Vec<String>, (String, usize, String)>,
     pub prod_fn_names: BTreeSet<String>,
+    pub result_returning_fns: BTreeSet<String>,
     pub test_literals: BTreeMap<String, (String, usize)>,
+    pub(self) tramp: tramp_data_checks::TrampFacts,
 }
 
 #[must_use]
@@ -50,8 +53,9 @@ pub fn collect_workspace_facts(
             continue;
         };
         if !file.is_dedicated_test {
-            cohesion_checks::collect_file_facts(file.rel_path, &ast, &mut facts);
+            cohesion_checks::collect_file_facts(file.crate_name, file.rel_path, &ast, &mut facts);
             antipattern_checks::collect_struct_facts(&ast, &mut facts);
+            tramp_data_checks::collect_tramp_and_call_facts(file.rel_path, &ast, &mut facts);
         }
         literal_oracle::collect_test_fixture_literals(
             file.rel_path,
@@ -69,6 +73,17 @@ pub fn check_file_rattle_rules(
     cfg: &RattleGateConfig,
     facts: &RattleWorkspaceFacts,
     diff_added_lines: Option<&BTreeSet<usize>>,
+) -> Vec<RattleDiagnostic> {
+    check_file_rattle_rules_with_context(file, cfg, facts, diff_added_lines, None)
+}
+
+#[must_use]
+pub fn check_file_rattle_rules_with_context(
+    file: &RattleFileInput<'_>,
+    cfg: &RattleGateConfig,
+    facts: &RattleWorkspaceFacts,
+    diff_added_lines: Option<&BTreeSet<usize>>,
+    scip_result_lines: Option<&BTreeMap<usize, bool>>,
 ) -> Vec<RattleDiagnostic> {
     let mut out = Vec::new();
     cohesion_checks::check_banned_module_name(file.rel_path, cfg, &mut out);
@@ -93,11 +108,14 @@ pub fn check_file_rattle_rules(
         antipattern_checks::check_file_antipatterns(&anti_in, &mut out);
     }
     hack_test_checks::check_file_hacks_and_tests(
-        file,
-        &ast,
-        cfg,
-        facts,
-        diff_added_lines,
+        &hack_test_checks::HackCheckCtx {
+            file,
+            ast: &ast,
+            cfg,
+            facts,
+            diff_added_lines,
+            scip_result_lines,
+        },
         &mut out,
     );
     out
@@ -108,7 +126,9 @@ pub fn check_workspace_data_clumps(
     cfg: &RattleGateConfig,
     facts: &RattleWorkspaceFacts,
 ) -> Vec<RattleDiagnostic> {
-    cohesion_checks::emit_data_clump_diagnostics(cfg, facts)
+    let mut out = cohesion_checks::emit_data_clump_diagnostics(cfg, facts);
+    tramp_data_checks::emit_tramp_data_diagnostics(cfg, facts, &mut out);
+    out
 }
 
 #[derive(Clone, Copy)]

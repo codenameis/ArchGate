@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 
 use crate::audit::rattle_pipeline::{
-    RattleOutputFormat, RattleReviewOptions, RattleRunOutput, SlmRunPolicy, run_rattle_review,
+    RattleOutputFormat, RattleReviewOptions, RattleRunOutput, SlmRunPolicy,
+    run_rattle_review_with_base,
 };
 use crate::policy::NetworkMode;
 use crate::workspace::WorkspacePaths;
@@ -51,6 +52,8 @@ pub(super) struct ReviewArgs {
     skip_mutants: bool,
     #[arg(long, value_name = "DIR")]
     emit_packet: Option<PathBuf>,
+    #[arg(long, value_name = "REV")]
+    base_ref: Option<String>,
     #[arg(long, value_enum, default_value_t = CliReviewFormat::Compact)]
     format: CliReviewFormat,
 }
@@ -76,7 +79,7 @@ pub(super) fn run_review_cmd(
     } else {
         NetworkMode::Online
     };
-    run_rattle_review(
+    run_rattle_review_with_base(
         paths,
         &RattleReviewOptions {
             slm_policy,
@@ -86,5 +89,6 @@ pub(super) fn run_review_cmd(
             format: args.format.into(),
             network,
         },
+        args.base_ref.as_deref(),
     )
 }

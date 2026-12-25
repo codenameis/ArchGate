@@ -16,7 +16,7 @@ pub(super) fn build_chat_request_json(
         cfg.max_completion_tokens
     };
     let system_prompt = system_rubric(cand.task_kind);
-    let user_prompt = format_user_prompt(cand);
+    let user_prompt = fit_user_prompt_budget(system_prompt, cand, cfg.max_input_tokens);
 
     // Cognitive property order: cite lines and justify BEFORE choosing verdict/confidence.
     let schema = json!({
@@ -29,6 +29,7 @@ pub(super) fn build_chat_request_json(
             "cited_lines": {
                 "type": "array",
                 "items": { "type": "integer", "minimum": 1 },
+                "minItems": 1,
                 "maxItems": 6
             },
             "rationale": { "type": "string", "maxLength": 560 },
@@ -79,6 +80,28 @@ pub(super) fn parse_chat_completion_response(
     let obj: Value = serde_json::from_str(trimmed).map_err(|err| {
         SlmClientError::Protocol(format!("invalid model JSON '{trimmed}': {err}"))
     })?;
+
+    let resp_id = obj
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| SlmClientError::Protocol("missing request_id".to_owned()))?;
+    if resp_id.starts_with("triage-") && resp_id != cand.request_id {
+        return Err(SlmClientError::Protocol(format!(
+            "request_id mismatch: expected='{}' got='{resp_id}'",
+            cand.request_id
+        )));
+    }
+    let resp_kind = obj
+        .get("task_kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| SlmClientError::Protocol("missing task_kind".to_owned()))?;
+    if !resp_kind.eq_ignore_ascii_case(cand.task_kind.as_str()) {
+        return Err(SlmClientError::Protocol(format!(
+            "task_kind mismatch: expected='{}' got='{resp_kind}'",
+            cand.task_kind.as_str()
+        )));
+    }
 
     let verdict_raw = obj
         .get("verdict")
@@ -133,9 +156,9 @@ Also check alignment (read vs read_unaligned), null/dangling pointers, and mutab
 Write 1-2 direct sentences (<= 45 words) stating what the guard proves vs what the unsafe op requires (no heading prefixes like Step 1; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
         }
         SlmTaskKind::ErrSwallowVsFallback => {
-            "You are a strict Rust error-handling auditor distinguishing silent error swallowing from benign optional defaults. \
+            "You are a strict Rust error-handling auditor distinguishing silent Result::Err swallowing from benign optional defaults. \
 Inspect the fallible source expression FIRST: \
-BENIGN: optional environment/display/theme hint lookups (std::env::var, env::var_os) or pure in-memory optional cache/map defaults where an unset value legitimately falls back without hiding parse, I/O, or data corruption. \
+BENIGN: Option::unwrap_or* on non-fallible lookups, optional environment/display/theme hint lookups (std::env::var, env::var_os), or pure in-memory optional cache/map defaults where an unset value legitimately falls back without hiding parse, I/O, or data corruption. \
 VIOLATION: parsing domain/financial/wire/config inputs (str::parse, serde, etc.), filesystem/network/DB I/O, lock poisoning, or state mutations where Result::Err is silently converted to 0/empty/default via .unwrap_or_default(), .unwrap_or(...), .unwrap_or_else(...), .ok(), or let _ = ... without ? propagation or structured error logging. \
 Write 1-2 direct sentences (<= 45 words) naming the source expression and why it is BENIGN or VIOLATION (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
         }
@@ -151,6 +174,44 @@ If parameters do not meaningfully drive the return value, verdict MUST be VIOLAT
 Write 1-2 direct sentences (<= 45 words) stating the exact lines (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
         }
     }
+}
+
+fn fit_user_prompt_budget(
+    system_prompt: &str,
+    cand: &SlmSliceCandidate,
+    max_input_tokens: usize,
+) -> String {
+    let full = format_user_prompt(cand);
+    if (system_prompt.len() + full.len()).div_ceil(4) <= max_input_tokens {
+        return full;
+    }
+    let max_user_bytes = max_input_tokens
+        .saturating_mul(4)
+        .saturating_sub(system_prompt.len());
+    let mut trimmed = cand.clone();
+    let lines: Vec<&str> = cand.code_slice.numbered_code.lines().collect();
+    let mut take_n = lines.len().saturating_sub(8);
+    let target_prefix = format!("{}:", cand.target_line);
+    let target_idx = lines
+        .iter()
+        .position(|l| l.trim_start().starts_with(&target_prefix))
+        .unwrap_or(lines.len() / 2);
+    while take_n >= 4 {
+        let half = take_n / 2;
+        let start = target_idx.saturating_sub(half);
+        let end = (start + take_n).min(lines.len());
+        trimmed.code_slice.numbered_code = lines.get(start..end).unwrap_or(&[]).join("\n");
+        let candidate_prompt = format_user_prompt(&trimmed);
+        if candidate_prompt.len() <= max_user_bytes {
+            return candidate_prompt;
+        }
+        take_n = take_n.saturating_sub(8);
+    }
+    let mut safe_end = max_user_bytes.min(full.len());
+    while safe_end > 0 && !full.is_char_boundary(safe_end) {
+        safe_end -= 1;
+    }
+    full.get(..safe_end).unwrap_or("").to_owned()
 }
 
 fn format_user_prompt(cand: &SlmSliceCandidate) -> String {

@@ -82,7 +82,7 @@ fn diff_state_diagram_transitions(
     diags: &mut Vec<RattleDiagnostic>,
 ) {
     for (state_id, var_path) in &spec.state_map {
-        let (enum_name, variant) = var_path.split_once("::").unwrap_or(("", var_path.as_str()));
+        let (enum_name, variant) = split_enum_variant(var_path);
         let found = enum_variants
             .get(enum_name)
             .is_some_and(|vs| vs.contains(variant));
@@ -104,8 +104,7 @@ fn diff_state_diagram_transitions(
             let target_var = spec
                 .state_map
                 .get(dst)
-                .and_then(|vp| vp.split_once("::").map(|(_, v)| v))
-                .unwrap_or(dst.as_str());
+                .map_or(dst.as_str(), |vp| split_enum_variant(vp).1);
             let short_fn = fn_path.rsplit("::").next().unwrap_or(fn_path.as_str());
             let constructs = fn_constructed_variants
                 .get(short_fn)
@@ -133,8 +132,69 @@ pub(super) fn validate_pre_lock(
 ) {
     check_node_bindings(spec, diags);
     check_reachability_and_dead_ends(spec, diags);
+    check_flowchart_layer_dag(spec, cfg, diags);
     if let Some(base) = baseline {
         check_spec_fan_delta(spec, base, cfg, diags);
+    }
+}
+
+fn split_enum_variant(var_path: &str) -> (&str, &str) {
+    let Some((prefix, variant)) = var_path.rsplit_once("::") else {
+        return ("", var_path);
+    };
+    let enum_name = prefix.rsplit("::").next().unwrap_or(prefix);
+    (enum_name, variant)
+}
+
+fn check_flowchart_layer_dag(
+    spec: &MermaidSpec,
+    cfg: &RattleGateConfig,
+    diags: &mut Vec<RattleDiagnostic>,
+) {
+    if spec.kind != Some(MermaidKind::Flowchart) || cfg.layers.is_empty() {
+        return;
+    }
+    for (src, dst, line) in &spec.edges {
+        let Some(src_sg) = spec.node_subgraphs.get(src) else {
+            continue;
+        };
+        let Some(dst_sg) = spec.node_subgraphs.get(dst) else {
+            continue;
+        };
+        let src_layer_name = spec
+            .layer_map
+            .get(src_sg)
+            .map_or(src_sg.as_str(), String::as_str);
+        let dst_layer_name = spec
+            .layer_map
+            .get(dst_sg)
+            .map_or(dst_sg.as_str(), String::as_str);
+        let Some(src_layer) = cfg.layers.iter().find(|l| l.name == src_layer_name) else {
+            continue;
+        };
+        let Some(dst_layer) = cfg.layers.iter().find(|l| l.name == dst_layer_name) else {
+            continue;
+        };
+        let allowed = if src_layer.name == dst_layer.name {
+            src_layer.allow_intra_layer
+        } else {
+            src_layer
+                .allow_depends_on
+                .iter()
+                .any(|d| d == &dst_layer.name)
+        };
+        if !allowed {
+            diags.push(mmd_diag(
+                "RG-MMD-004",
+                &spec.rel_path,
+                *line,
+                format!(
+                    "flowchart edge '{src} -> {dst}' violates layer DAG ('{}' -> '{}')",
+                    src_layer.name, dst_layer.name
+                ),
+                "invert dependency or place edge in an allowed upper layer",
+            ));
+        }
     }
 }
 

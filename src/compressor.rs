@@ -17,6 +17,7 @@ use crate::workspace::{self, WorkspacePaths};
 
 pub use crate::policy::{NetworkMode, ToolStrictness};
 pub use clippy::{CompressedDiagnostics, compress_cargo_json};
+use mutants::summarize_mutant_outcomes;
 pub use mutants::{
     MutantEvalReport, MutantException, MutantOutcome, MutantStatus, diff_intersects_prod_fn_body,
     evaluate_mutant_outcomes, is_mutant_excepted, parse_mutant_exceptions,
@@ -196,10 +197,25 @@ pub fn run_mutants_check(
     paths: &WorkspacePaths,
     opts: &MutantsOptions,
 ) -> Result<CompressorResult, CompressorError> {
-    if !probe_tool_ok(&paths.root, "cargo", &["mutants", "--version"]) {
+    let summary = run_mutants_summary(paths, opts, &[])?;
+    if summary.tool_missing {
         return Ok(missing_tool_result("cargo-mutants", opts.strict_tools));
     }
+    Ok(CompressorResult {
+        exit_code: u8::from(summary.survived > 0),
+        output: ensure_trailing_newline(summary.output),
+        skipped_tools: Vec::new(),
+    })
+}
 
+pub fn run_mutants_summary(
+    paths: &WorkspacePaths,
+    opts: &MutantsOptions,
+    extra_exceptions: &[crate::policy::RattleMutantException],
+) -> Result<MutantRunSummary, CompressorError> {
+    if !probe_tool_ok(&paths.root, "cargo", &["mutants", "--version"]) {
+        return Ok(MutantRunSummary::missing_tool());
+    }
     let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
     let dirty_files = ctx.vcs.dirty_files(paths)?;
     let dirty_pkgs =
@@ -227,7 +243,6 @@ pub fn run_mutants_check(
         path: diff_path.clone(),
         source,
     })?;
-
     let mut outcomes = execute_mutants_cmd(paths, &diff_path, &out_dir, opts, None, &mutants_pkgs)?;
     retry_timed_out_mutants(
         paths,
@@ -237,9 +252,8 @@ pub fn run_mutants_check(
         &mut outcomes,
         &mutants_pkgs,
     )?;
-
     let exceptions_path = paths.root.join(".archgate").join("mutant_exceptions.toml");
-    let exceptions = match std::fs::read_to_string(&exceptions_path) {
+    let mut exceptions = match std::fs::read_to_string(&exceptions_path) {
         Ok(raw) => parse_mutant_exceptions(&raw)?,
         Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
         Err(source) => {
@@ -249,15 +263,15 @@ pub fn run_mutants_check(
             });
         }
     };
+    append_extra_mutant_exceptions(&mut exceptions, extra_exceptions);
     let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)?;
     let report =
         evaluate_mutant_outcomes(&outcomes, &exceptions, &diff, &graph, opts.strict_verify);
-
-    Ok(CompressorResult {
-        exit_code: report.exit_code,
-        output: ensure_trailing_newline(report.output),
-        skipped_tools: Vec::new(),
-    })
+    Ok(summarize_mutant_outcomes(
+        &outcomes,
+        &exceptions,
+        report.output,
+    ))
 }
 
 pub fn run_deny_check(
@@ -377,6 +391,43 @@ fn ensure_trailing_newline(mut text: String) -> String {
         text.push('\n');
     }
     text
+}
+
+pub struct MutantRunSummary {
+    pub tool_missing: bool,
+    pub total: usize,
+    pub caught: usize,
+    pub excepted: usize,
+    pub survived: usize,
+    pub output: String,
+}
+
+impl MutantRunSummary {
+    #[must_use]
+    pub fn missing_tool() -> Self {
+        Self {
+            tool_missing: true,
+            total: 0,
+            caught: 0,
+            excepted: 0,
+            survived: 0,
+            output: "missing required tool: cargo-mutants\n".to_owned(),
+        }
+    }
+}
+
+fn append_extra_mutant_exceptions(
+    exceptions: &mut Vec<MutantException>,
+    extra_exceptions: &[crate::policy::RattleMutantException],
+) {
+    for ex in extra_exceptions {
+        exceptions.push(MutantException {
+            file: ex.file.clone(),
+            function: ex.function.clone(),
+            replacement: ex.replacement.clone(),
+            reason: ex.reason.clone(),
+        });
+    }
 }
 
 fn missing_tool_result(tool: &str, strict: crate::policy::ToolStrictness) -> CompressorResult {

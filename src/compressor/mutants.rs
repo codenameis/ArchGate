@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::graph::WorkspaceGraph;
 use crate::policy::FileRole;
 
+use super::MutantRunSummary;
 use super::scope::StrictVerifyMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -390,6 +391,41 @@ fn format_mutant_failure_lines(
         ));
     }
     lines.join("\n")
+}
+
+#[must_use]
+pub(super) fn summarize_mutant_outcomes(
+    outcomes: &[MutantOutcome],
+    exceptions: &[MutantException],
+    output: String,
+) -> MutantRunSummary {
+    let total = outcomes.len();
+    let caught = outcomes
+        .iter()
+        .filter(|o| o.status == MutantStatus::Caught)
+        .count();
+    let excepted = outcomes
+        .iter()
+        .filter(|o| {
+            matches!(o.status, MutantStatus::Missed | MutantStatus::Timeout)
+                && is_mutant_excepted(o, exceptions)
+        })
+        .count();
+    let survived = outcomes
+        .iter()
+        .filter(|o| {
+            matches!(o.status, MutantStatus::Missed | MutantStatus::Timeout)
+                && !is_mutant_excepted(o, exceptions)
+        })
+        .count();
+    MutantRunSummary {
+        tool_missing: false,
+        total,
+        caught,
+        excepted,
+        survived,
+        output,
+    }
 }
 
 fn normalize_path(raw: &str) -> String {

@@ -11,11 +11,13 @@ use defaults::{
     default_fn_lines, default_generic_loc, default_generic_stmts, default_lock_file,
     default_max_comp_tok, default_max_deg_delta, default_max_inline, default_max_input_tok,
     default_max_new_edges, default_max_slice_lines, default_max_slices, default_min_chars,
-    default_min_str, default_mutex_fields, default_nesting, default_packet_tokens,
-    default_prod_loc, default_protected_globs, default_schema, default_slm_audit_log,
+    default_min_slice_lines, default_min_str, default_mutex_fields, default_nesting,
+    default_output_formats, default_packet_tokens, default_prod_loc, default_protected_globs,
+    default_repeat_penalty, default_schema, default_seed, default_slm_audit_log,
     default_slm_endpoint, default_slm_model, default_spec_dir, default_struct_bools,
     default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms, default_thin_wrapper,
-    default_timeout_ms, default_total_loc, default_tramp_depth, default_true,
+    default_timeout_ms, default_timeout_multiplier, default_top_p, default_total_loc,
+    default_tramp_depth, default_true,
 };
 pub use loader::{load_rattle_config, parse_rattle_gate_toml};
 
@@ -128,6 +130,7 @@ impl LayerRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RattleLayerConfig {
     pub name: String,
     #[serde(default)]
@@ -145,6 +148,7 @@ pub struct RattleLayerConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RattleWorkspaceCfg {
     #[serde(default = "default_edition")]
     pub edition: String,
@@ -158,9 +162,12 @@ pub struct RattleWorkspaceCfg {
     pub slm_audit_log: String,
     #[serde(default = "default_max_inline")]
     pub max_inline_diagnostics: usize,
+    #[serde(default)]
+    pub legacy_alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrustBoundaryCfg {
     #[serde(default = "default_protected_globs")]
     pub protected_globs: Vec<String>,
@@ -171,6 +178,7 @@ pub struct TrustBoundaryCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClippyForceCfg {
     #[serde(default = "default_cog_max")]
     pub cognitive_complexity_max: u32,
@@ -187,6 +195,7 @@ pub struct ClippyForceCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TcbCfg {
     #[serde(default)]
     pub allowed_crates: Vec<String>,
@@ -207,6 +216,7 @@ pub struct TcbCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CohesionCfg {
     #[serde(default = "default_banned_mods")]
     pub banned_module_names: Vec<String>,
@@ -237,6 +247,7 @@ pub struct CohesionCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RustAntipatternsCfg {
     #[serde(default = "default_cap_hint")]
     pub max_capacity_hint_literal: u64,
@@ -255,6 +266,7 @@ pub struct RustAntipatternsCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RewardHackingCfg {
     #[serde(default = "default_min_str")]
     pub min_cross_match_str_len: usize,
@@ -265,6 +277,18 @@ pub struct RewardHackingCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationCfg {
+    #[serde(default = "default_true")]
+    pub enabled_in_audit: bool,
+    #[serde(default = "default_timeout_multiplier")]
+    pub timeout_multiplier: f64,
+    #[serde(default = "default_true")]
+    pub flag_redundant_zero_kill_tests: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RattleMutantException {
     pub file: String,
     pub function: String,
@@ -273,6 +297,7 @@ pub struct RattleMutantException {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MermaidCfg {
     #[serde(default = "default_spec_dir")]
     pub spec_dir: String,
@@ -284,7 +309,15 @@ pub struct MermaidCfg {
     pub max_node_degree_delta: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatTemplateKwargsCfg {
+    #[serde(default)]
+    pub enable_thinking: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlmSidecarCfg {
     #[serde(default = "default_slm_endpoint")]
     pub endpoint: String,
@@ -296,6 +329,8 @@ pub struct SlmSidecarCfg {
     pub expected_model_sha256: Option<String>,
     #[serde(default)]
     pub enable_thinking: bool,
+    #[serde(default)]
+    pub chat_template_kwargs: Option<ChatTemplateKwargsCfg>,
     #[serde(default = "default_true")]
     pub tcb_enable_thinking: bool,
     #[serde(default = "default_timeout_ms")]
@@ -304,6 +339,8 @@ pub struct SlmSidecarCfg {
     pub tcb_timeout_ms: u64,
     #[serde(default = "default_max_slices")]
     pub max_slices_per_audit: usize,
+    #[serde(default = "default_min_slice_lines")]
+    pub min_slice_lines: usize,
     #[serde(default = "default_max_slice_lines")]
     pub max_slice_lines: usize,
     #[serde(default = "default_context_size")]
@@ -314,6 +351,14 @@ pub struct SlmSidecarCfg {
     pub max_completion_tokens: usize,
     #[serde(default = "default_tcb_comp_tok")]
     pub tcb_max_completion_tokens: usize,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default = "default_top_p")]
+    pub top_p: f64,
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f64,
+    #[serde(default = "default_seed")]
+    pub seed: u64,
     #[serde(default = "default_esc_conf")]
     pub escalation_confidence_threshold: f64,
     #[serde(default = "default_tcb_conf")]
@@ -321,6 +366,7 @@ pub struct SlmSidecarCfg {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FrontierPacketCfg {
     #[serde(default = "default_packet_tokens")]
     pub max_packet_tokens: usize,
@@ -328,9 +374,12 @@ pub struct FrontierPacketCfg {
     pub include_callee_signatures: bool,
     #[serde(default = "default_true")]
     pub include_mermaid_diff: bool,
+    #[serde(default = "default_output_formats")]
+    pub output_formats: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RattleGateConfig {
     #[serde(default = "default_schema")]
     pub schema_version: String,
@@ -353,6 +402,8 @@ pub struct RattleGateConfig {
     #[serde(default)]
     reward_hacking: RewardHackingCfg,
     #[serde(default)]
+    mutation: MutationCfg,
+    #[serde(default)]
     pub mutant_exceptions: Vec<RattleMutantException>,
     #[serde(default)]
     mermaid: MermaidCfg,
@@ -360,48 +411,6 @@ pub struct RattleGateConfig {
     slm_sidecar: SlmSidecarCfg,
     #[serde(default)]
     frontier_packet: FrontierPacketCfg,
-}
-
-impl RattleGateConfig {
-    #[must_use]
-    pub const fn workspace(&self) -> &RattleWorkspaceCfg {
-        &self.workspace
-    }
-    #[must_use]
-    pub const fn trust_boundary(&self) -> &TrustBoundaryCfg {
-        &self.trust_boundary
-    }
-    #[must_use]
-    pub const fn clippy_force(&self) -> &ClippyForceCfg {
-        &self.clippy_force
-    }
-    #[must_use]
-    pub const fn tcb(&self) -> &TcbCfg {
-        &self.tcb
-    }
-    #[must_use]
-    pub const fn cohesion(&self) -> &CohesionCfg {
-        &self.cohesion
-    }
-    #[must_use]
-    pub const fn rust_antipatterns(&self) -> &RustAntipatternsCfg {
-        &self.rust_antipatterns
-    }
-    #[must_use]
-    pub const fn reward_hacking(&self) -> &RewardHackingCfg {
-        &self.reward_hacking
-    }
-    #[must_use]
-    pub const fn mermaid(&self) -> &MermaidCfg {
-        &self.mermaid
-    }
-    #[must_use]
-    pub const fn slm_sidecar(&self) -> &SlmSidecarCfg {
-        &self.slm_sidecar
-    }
-    pub fn allow_tcb_module(&mut self, module: impl Into<String>) {
-        self.tcb.allowed_modules.push(module.into());
-    }
 }
 
 #[cfg(test)]

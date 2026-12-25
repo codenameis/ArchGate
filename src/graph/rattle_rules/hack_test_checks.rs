@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -10,30 +10,32 @@ use super::super::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use super::literal_oracle::collect_diff_prod_branch_literals;
 use super::test_oracle_checks::{
     calls_any_prod_symbol, collect_expr_idents, extract_should_panic_expected,
-    measure_block_asserts, quote_compact_call,
+    measure_block_asserts,
 };
 use super::{DiagMeta, RattleFileInput, RattleWorkspaceFacts, push_diag};
 
-pub(super) fn check_file_hacks_and_tests(
-    file: &RattleFileInput<'_>,
-    ast: &File,
-    cfg: &RattleGateConfig,
-    facts: &RattleWorkspaceFacts,
-    diff_added_lines: Option<&BTreeSet<usize>>,
-    out: &mut Vec<RattleDiagnostic>,
-) {
-    if !file.is_dedicated_test {
-        check_prod_cfg_test_duality(file.rel_path, ast, out);
-        check_prod_stubs_and_swallows(file.rel_path, ast, cfg, out);
-        if let Some(lines) = diff_added_lines {
-            for (lit, line, col) in collect_diff_prod_branch_literals(file.source, lines) {
-                if let Some((tf, tl)) = facts.test_literals.get(&lit) {
+pub(super) struct HackCheckCtx<'a> {
+    pub(super) file: &'a RattleFileInput<'a>,
+    pub(super) ast: &'a File,
+    pub(super) cfg: &'a RattleGateConfig,
+    pub(super) facts: &'a RattleWorkspaceFacts,
+    pub(super) diff_added_lines: Option<&'a BTreeSet<usize>>,
+    pub(super) scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
+}
+
+pub(super) fn check_file_hacks_and_tests(ctx: &HackCheckCtx<'_>, out: &mut Vec<RattleDiagnostic>) {
+    if !ctx.file.is_dedicated_test {
+        check_prod_cfg_test_duality(ctx.file.rel_path, ctx.ast, out);
+        check_prod_items_stubs(ctx, &ctx.ast.items, out);
+        if let Some(lines) = ctx.diff_added_lines {
+            for (lit, line, col) in collect_diff_prod_branch_literals(ctx.file.source, lines) {
+                if let Some((tf, tl)) = ctx.facts.test_literals.get(&lit) {
                     push_diag(
                         out,
                         DiagMeta {
                             rule_id: "RG-HACK-003",
                             exit_code: RattleExitCode::HackOrWeakTest.code(),
-                            file: file.rel_path,
+                            file: ctx.file.rel_path,
                             line,
                             col,
                         },
@@ -44,7 +46,7 @@ pub(super) fn check_file_hacks_and_tests(
             }
         }
     }
-    check_exit_and_tests(file, ast, cfg, facts, out);
+    check_exit_and_tests(ctx.file, ctx.ast, ctx.cfg, ctx.facts, out);
 }
 
 fn check_prod_cfg_test_duality(rel_path: &str, ast: &File, out: &mut Vec<RattleDiagnostic>) {
@@ -64,18 +66,18 @@ fn check_prod_cfg_test_duality(rel_path: &str, ast: &File, out: &mut Vec<RattleD
     }
 }
 
-fn check_prod_stubs_and_swallows(
-    rel_path: &str,
-    ast: &File,
-    cfg: &RattleGateConfig,
-    out: &mut Vec<RattleDiagnostic>,
-) {
-    for item in &ast.items {
+fn check_prod_items_stubs(ctx: &HackCheckCtx<'_>, items: &[Item], out: &mut Vec<RattleDiagnostic>) {
+    for item in items {
         match item {
+            Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
+                if let Some((_, inner)) = &m.content {
+                    check_prod_items_stubs(ctx, inner, out);
+                }
+            }
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                inspect_prod_fn(&f.sig, &f.block, rel_path, cfg, out);
+                inspect_prod_fn(ctx, &f.sig, &f.block, out);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 for ii in &imp.items {
@@ -83,7 +85,7 @@ fn check_prod_stubs_and_swallows(
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
-                        inspect_prod_fn(&f.sig, &f.block, rel_path, cfg, out);
+                        inspect_prod_fn(ctx, &f.sig, &f.block, out);
                     }
                 }
             }
@@ -93,10 +95,9 @@ fn check_prod_stubs_and_swallows(
 }
 
 fn inspect_prod_fn(
+    ctx: &HackCheckCtx<'_>,
     sig: &syn::Signature,
     block: &Block,
-    rel_path: &str,
-    cfg: &RattleGateConfig,
     out: &mut Vec<RattleDiagnostic>,
 ) {
     let params: Vec<String> = sig
@@ -117,7 +118,7 @@ fn inspect_prod_fn(
             DiagMeta {
                 rule_id: "RG-HACK-004",
                 exit_code: RattleExitCode::HackOrWeakTest.code(),
-                file: rel_path,
+                file: ctx.file.rel_path,
                 line: sig.span().start().line,
                 col: 1,
             },
@@ -130,32 +131,93 @@ fn inspect_prod_fn(
         );
     }
     SwallowVisitor {
-        rel_path,
-        benign: &cfg.reward_hacking().benign_result_fallbacks,
+        rel_path: ctx.file.rel_path,
+        benign: &ctx.cfg.reward_hacking().benign_result_fallbacks,
+        result_fns: &ctx.facts.result_returning_fns,
+        scip_result_lines: ctx.scip_result_lines,
         out,
     }
     .visit_block(block);
 }
 
 fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
-    if block.stmts.len() != 1 {
+    let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
+    let mut local_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut returns: Vec<&Expr> = Vec::new();
+    for (idx, stmt) in block.stmts.iter().enumerate() {
+        match stmt {
+            Stmt::Local(loc) => {
+                if let Some(init) = &loc.init {
+                    let mut ids = BTreeSet::new();
+                    collect_expr_idents(&init.expr, &mut ids);
+                    let expanded = expand_deps(&ids, &local_deps);
+                    if let syn::Pat::Ident(pi) = &loc.pat {
+                        let name = pi.ident.to_string();
+                        if name != "_" {
+                            local_deps.insert(name, expanded);
+                        }
+                    }
+                }
+            }
+            Stmt::Expr(expr, semi) => {
+                if let Expr::Return(ret) = expr {
+                    if let Some(inner) = &ret.expr {
+                        returns.push(inner);
+                    }
+                } else if semi.is_none() && idx + 1 == block.stmts.len() {
+                    returns.push(expr);
+                }
+            }
+            Stmt::Macro(_) | Stmt::Item(_) => return false,
+        }
+    }
+    collect_nested_returns(block, &mut returns);
+    if returns.is_empty() {
         return false;
     }
-    let Some(Stmt::Expr(expr, _)) = block.stmts.first() else {
-        return false;
-    };
-    if !expr_is_default_or_const(expr) {
-        return false;
+    returns.iter().all(|expr| {
+        if !expr_is_default_or_const(expr) {
+            return false;
+        }
+        let mut ids = BTreeSet::new();
+        collect_expr_idents(expr, &mut ids);
+        let expanded = expand_deps(&ids, &local_deps);
+        !expanded.iter().any(|id| param_set.contains(id.as_str()))
+    })
+}
+
+fn expand_deps(
+    direct: &BTreeSet<String>,
+    local_deps: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut out = direct.clone();
+    for id in direct {
+        if let Some(sub) = local_deps.get(id) {
+            out.extend(sub.iter().cloned());
+        }
     }
-    let mut ids = BTreeSet::new();
-    collect_expr_idents(expr, &mut ids);
-    !params.iter().any(|p| ids.contains(p))
+    out
+}
+
+fn collect_nested_returns<'a>(block: &'a Block, out: &mut Vec<&'a Expr>) {
+    struct RetFinder<'a, 'b>(&'b mut Vec<&'a Expr>);
+    impl<'a> Visit<'a> for RetFinder<'a, '_> {
+        fn visit_expr_return(&mut self, node: &'a syn::ExprReturn) {
+            if let Some(inner) = &node.expr {
+                self.0.push(inner);
+            }
+        }
+        fn visit_expr_closure(&mut self, _node: &'a syn::ExprClosure) {}
+    }
+    RetFinder(out).visit_block(block);
 }
 
 fn expr_is_default_or_const(expr: &Expr) -> bool {
     match expr {
         Expr::Lit(_) => true,
+        Expr::Return(r) => r.expr.as_deref().is_some_and(expr_is_default_or_const),
         Expr::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "None"),
+        Expr::Macro(m) => m.mac.path.is_ident("vec") && m.mac.tokens.is_empty(),
         Expr::Call(c) => {
             let callee = match &*c.func {
                 Expr::Path(p) => p
@@ -170,11 +232,13 @@ fn expr_is_default_or_const(expr: &Expr) -> bool {
             matches!(
                 callee.as_str(),
                 "Default::default"
+                    | "Self::default"
                     | "Vec::new"
                     | "String::new"
                     | "BTreeMap::new"
                     | "HashMap::new"
                     | "BTreeSet::new"
+                    | "HashSet::new"
             ) || (callee == "Ok"
                 && c.args.len() == 1
                 && c.args.first().is_some_and(expr_is_default_or_const))
@@ -186,6 +250,8 @@ fn expr_is_default_or_const(expr: &Expr) -> bool {
 struct SwallowVisitor<'a> {
     rel_path: &'a str,
     benign: &'a [String],
+    result_fns: &'a BTreeSet<String>,
+    scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
     out: &'a mut Vec<RattleDiagnostic>,
 }
 
@@ -196,21 +262,34 @@ impl<'ast> Visit<'ast> for SwallowVisitor<'_> {
             m.as_str(),
             "unwrap_or_default" | "unwrap_or" | "unwrap_or_else" | "ok"
         ) {
-            let recv_txt = quote_compact_call(&node.receiver);
-            let is_benign = self.benign.iter().any(|b| recv_txt.contains(b.as_str()));
-            if !is_benign {
-                push_diag(
-                    self.out,
-                    DiagMeta {
-                        rule_id: "RG-HACK-005",
-                        exit_code: RattleExitCode::HackOrWeakTest.code(),
-                        file: self.rel_path,
-                        line: node.method.span().start().line,
-                        col: node.method.span().start().column + 1,
-                    },
-                    format!("potential silent error swallow via '.{m}(...)'"),
-                    "propagate error with '?' or handle Err explicitly with telemetry",
-                );
+            let line = node.method.span().start().line;
+            let scip_cls = self
+                .scip_result_lines
+                .and_then(|map| map.get(&line))
+                .copied();
+            let is_result_swallow = crate::graph::slice_facts::is_likely_result_swallow(
+                &m,
+                &node.receiver,
+                scip_cls,
+                self.result_fns,
+            );
+            if is_result_swallow {
+                let recv_txt = crate::graph::slice_facts::render_receiver_chain(&node.receiver);
+                let is_benign = self.benign.iter().any(|b| recv_txt.contains(b.as_str()));
+                if !is_benign {
+                    push_diag(
+                        self.out,
+                        DiagMeta {
+                            rule_id: "RG-HACK-005",
+                            exit_code: RattleExitCode::HackOrWeakTest.code(),
+                            file: self.rel_path,
+                            line,
+                            col: node.method.span().start().column + 1,
+                        },
+                        format!("potential silent error swallow via '.{m}(...)'"),
+                        "propagate error with '?' or handle Err explicitly with telemetry",
+                    );
+                }
             }
         }
         visit::visit_expr_method_call(self, node);

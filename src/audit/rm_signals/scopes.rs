@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use syn::{Expr, Pat};
 
 use super::super::hygiene_rules::is_string_type;
-use super::scan_helpers::{collect_assign_lhs_paths, collect_cond_let_idents, collect_pat_idents};
+use super::utf8_scan::{collect_assign_lhs_paths, collect_cond_let_idents, collect_pat_idents};
 
 #[derive(Default, Clone)]
 pub(super) struct RmSets {

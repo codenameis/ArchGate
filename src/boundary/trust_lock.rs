@@ -124,6 +124,27 @@ pub fn verify_trust_substrate(
 
     if let Some(lock) = &lock_opt {
         verify_locked_hashes(&paths.root, lock, &mut out);
+    } else {
+        let head_had_lock = vcs
+            .head_file_contents(paths, &cfg.workspace().lock_file)
+            .ok()
+            .flatten()
+            .is_some();
+        let has_specs = cfg.mermaid().require_locked_hash
+            && !collect_spec_hashes(&paths.root, cfg)
+                .unwrap_or_default()
+                .is_empty();
+        if head_had_lock || has_specs {
+            push_trust(
+                &mut out,
+                "RG-TRUST-001",
+                &cfg.workspace().lock_file,
+                1,
+                "trust lock missing or deleted while protected specs or baseline lock exist"
+                    .to_owned(),
+                "restore .rattle-gate/trust.lock or re-seal via human operator 'archgate trust-lock'",
+            );
+        }
     }
     if cfg.trust_boundary().lock_cargo_lints && vcs.has_baseline(paths) {
         verify_dirty_cargo_manifests(paths, vcs, dirty_files, &mut out);
@@ -137,8 +158,20 @@ pub fn verify_trust_substrate(
             {
                 continue;
             }
-            let Some(before) = vcs.head_file_contents(paths, rel).ok().flatten() else {
-                continue;
+            let before = match vcs.head_file_contents(paths, rel) {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(err) => {
+                    push_trust(
+                        &mut out,
+                        "RG-TRUST-001",
+                        rel,
+                        1,
+                        format!("failed to read baseline test file from VCS: {err}"),
+                        "ensure VCS baseline is readable before running verification",
+                    );
+                    continue;
+                }
             };
             let after = std::fs::read_to_string(paths.root.join(rel)).unwrap_or_default();
             check_baseline_tests_removed_or_bypassed(rel, &before, &after, approved, &mut out);
@@ -213,13 +246,17 @@ fn verify_dirty_cargo_manifests(
 }
 
 fn check_hostile_env(out: &mut Vec<RattleDiagnostic>) {
-    for key in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
-        if let Ok(val) = std::env::var(key) {
-            let relaxed = val.contains("-A")
-                || val.contains("--allow")
-                || val.contains("--cap-lints")
-                || val.contains("-W");
-            if relaxed {
+    for (key, val) in std::env::vars() {
+        let is_rustflags = key == "RUSTFLAGS"
+            || key == "CARGO_ENCODED_RUSTFLAGS"
+            || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
+        if is_rustflags {
+            let tokens: Vec<&str> = if key == "CARGO_ENCODED_RUSTFLAGS" {
+                val.split('\x1f').collect()
+            } else {
+                val.split_whitespace().collect()
+            };
+            if tokens.iter().any(|t| is_lint_relaxing_flag(t)) {
                 push_trust(
                     out,
                     "RG-TRUST-001",
@@ -243,6 +280,21 @@ fn check_hostile_env(out: &mut Vec<RattleDiagnostic>) {
             );
         }
     }
+}
+
+fn is_lint_relaxing_flag(tok: &str) -> bool {
+    tok == "-A"
+        || tok == "-W"
+        || tok == "--allow"
+        || tok.starts_with("--allow=")
+        || tok == "--cap-lints"
+        || tok.starts_with("--cap-lints=")
+        || (tok.starts_with("-A")
+            && tok.len() > 2
+            && tok.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
+        || (tok.starts_with("-W")
+            && tok.len() > 2
+            && tok.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
 }
 
 fn collect_protected_hashes(

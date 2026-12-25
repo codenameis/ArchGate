@@ -8,13 +8,13 @@ use syn::{BinOp, Block, Expr, Lit, Pat, Stmt, Token};
 use super::super::hygiene_rules::is_string_type;
 use super::super::match_cqs_signals::push_sig;
 use super::super::signals::SignalFinding;
-use super::scan_helpers::{
-    AstScan, block_always_diverges, collect_utf8_guards, expr_dotted_path, is_compound_assign_op,
-    pair_rest_index, path_is, unwrap_expr,
-};
 use super::scopes::{
     RmSets, collect_local_targets, enter_rm_inner, invalidate_utf8, peel_pat_ref_type,
     peel_type_ref, record_rm_assign, replay_rm_reassigned, shadow_rm_let_ids, shadow_rm_pat,
+};
+use super::utf8_scan::{
+    AstScan, block_always_diverges, collect_utf8_guards, expr_dotted_path, is_compound_assign_op,
+    pair_rest_index, path_is, unwrap_expr,
 };
 
 const GUARD_METHODS: [&str; 7] = [

@@ -1,5 +1,5 @@
-mod scan_helpers;
 mod scopes;
+mod utf8_scan;
 mod visitor;
 
 use std::collections::BTreeMap;
@@ -9,13 +9,13 @@ use syn::{Block, FnArg, ImplItem, Item, Pat, Type};
 
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
 
-use scan_helpers::AstScan;
-pub(super) use scan_helpers::{
+use scopes::RmSets;
+pub(super) use scopes::peel_pat_ref_type;
+use utf8_scan::AstScan;
+pub(super) use utf8_scan::{
     block_always_diverges, collect_assign_lhs_paths, collect_cond_let_idents, collect_pat_idents,
     is_compound_assign_op, pair_rest_index,
 };
-use scopes::RmSets;
-pub(super) use scopes::peel_pat_ref_type;
 use visitor::FnRmVisitor;
 
 use super::hygiene_rules::{collect_string_fields, is_string_type};

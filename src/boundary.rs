@@ -4,6 +4,7 @@ mod feat_dag;
 mod governance_gate;
 mod layout;
 pub mod mermaid_spec;
+mod rattle_dag;
 mod scope;
 mod single_file;
 pub mod trust_lock;
@@ -25,6 +26,7 @@ use crate::workspace::{
 pub use crate::policy::{NetworkMode, ToolStrictness};
 use arch::ArchCheckInput;
 pub(crate) use feat_dag::check_feature_sliced_deps;
+pub use rattle_dag::{check_rattle_dag_and_sccs, resolve_file_packages};
 pub use single_file::{SingleFilePreCheck, check_single_file_edit};
 
 #[derive(Debug, Error)]
@@ -261,8 +263,11 @@ fn execute_boundary_with_ctx(
     );
     violations = apply_boundary_baseline(paths, violations, baseline_action)?;
     let (exit_code, output) = if violations.is_empty() {
-        if paths.should_write_repo_logs() {
-            clear_last_fail_log(&paths.last_fail_log)?;
+        if paths.should_write_repo_logs()
+            && let Err(err) = std::fs::remove_file(&paths.last_fail_log)
+            && err.kind() != ErrorKind::NotFound
+        {
+            return Err(BoundaryError::Io(err));
         }
         (0, "OK\n".to_owned())
     } else {
@@ -436,14 +441,6 @@ fn apply_boundary_baseline(
             };
             Ok(policy::filter_boundary_violations(&doc, violations))
         }
-    }
-}
-
-fn clear_last_fail_log(path: &std::path::Path) -> Result<(), BoundaryError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(BoundaryError::Io(err)),
     }
 }
 

@@ -3,43 +3,45 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::boundary::mermaid_spec;
-use crate::compressor::{MutantStatus, parse_mutants_outcomes_json};
+use crate::boundary::{self, mermaid_spec};
 use crate::graph::WorkspaceGraph;
 use crate::graph::rattle_rules::{
-    RattleFileInput, check_file_rattle_rules, check_workspace_data_clumps, collect_workspace_facts,
+    RattleFileInput, check_file_rattle_rules_with_context, check_workspace_data_clumps,
+    collect_workspace_facts,
 };
-use crate::graph::slice_facts::{SlmSliceCandidate, extract_slm_candidates};
 use crate::policy::{
     FileRole, RattleDiagnostic, RattleExitCode, RattleGateConfig, normalize_rel_path,
 };
+use crate::scip::ScipSymbolLookup;
 use crate::vcs::WorkspaceContext;
 use crate::workspace::{self, WorkspacePaths};
 
-use super::super::frontier_packet::{
-    BusinessLogicUnit, FrontierReviewPacket, MutationSummary, ResolvedSignature,
-};
+use super::super::frontier_packet::FrontierReviewPacket;
+use super::packet_collect::build_scip_result_map;
 use super::{RattleRunOutput, RattleScopeMode};
 
-pub(super) fn run_tier2_static(
-    paths: &WorkspacePaths,
-    ctx: &WorkspaceContext,
-    cfg: &RattleGateConfig,
-    graph: &WorkspaceGraph,
-    scope: RattleScopeMode,
-    dirty: &BTreeSet<String>,
-) -> (Vec<RattleDiagnostic>, usize) {
+pub(super) struct Tier2RunInput<'a> {
+    pub(super) paths: &'a WorkspacePaths,
+    pub(super) ctx: &'a WorkspaceContext,
+    pub(super) cfg: &'a RattleGateConfig,
+    pub(super) graph: &'a WorkspaceGraph,
+    pub(super) scope: RattleScopeMode,
+    pub(super) target_files: &'a BTreeSet<String>,
+    pub(super) diff_lines_by_file: &'a BTreeMap<String, BTreeSet<usize>>,
+    pub(super) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
+}
+
+pub(super) fn run_tier2_static(input: &Tier2RunInput<'_>) -> (Vec<RattleDiagnostic>, usize) {
+    let pkg_map =
+        boundary::resolve_file_packages(&input.paths.root, &input.ctx.metadata, input.graph);
     let mut loaded: Vec<(String, String, String, bool)> = Vec::new();
-    for (rel, analyzed) in &graph.files {
-        let Ok(src) = std::fs::read_to_string(paths.root.join(rel)) else {
+    for (rel, analyzed) in &input.graph.files {
+        let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel)) else {
             continue;
         };
-        let pkg = ctx
-            .metadata
-            .packages
-            .first()
-            .map_or("workspace", |p| p.name.as_str())
-            .to_owned();
+        let pkg = pkg_map
+            .get(rel)
+            .map_or_else(|| "workspace".to_owned(), |(p, _)| p.clone());
         loaded.push((rel.clone(), pkg, src, analyzed.role == FileRole::Test));
     }
     let inputs: Vec<RattleFileInput<'_>> = loaded
@@ -52,40 +54,98 @@ pub(super) fn run_tier2_static(
             is_workspace_lib_or_mod: rel.ends_with("lib.rs"),
         })
         .collect();
-    let facts = collect_workspace_facts(&inputs, cfg);
+    let facts = collect_workspace_facts(&inputs, input.cfg);
     let mut diags = Vec::new();
     for inp in &inputs {
-        if scope == RattleScopeMode::Diff && !dirty.contains(inp.rel_path) {
+        if input.scope != RattleScopeMode::Full && !input.target_files.contains(inp.rel_path) {
             continue;
         }
-        diags.extend(check_file_rattle_rules(inp, cfg, &facts, None));
+        let scip_map = input
+            .scip_lookup
+            .map(|lk| build_scip_result_map(lk, inp.rel_path, inp.source));
+        diags.extend(check_file_rattle_rules_with_context(
+            inp,
+            input.cfg,
+            &facts,
+            input.diff_lines_by_file.get(inp.rel_path),
+            scip_map.as_ref(),
+        ));
     }
-    if scope == RattleScopeMode::Full {
-        diags.extend(check_workspace_data_clumps(cfg, &facts));
+    if input.scope == RattleScopeMode::Full {
+        diags.extend(check_workspace_data_clumps(input.cfg, &facts));
     }
     (diags, inputs.len())
 }
 
 pub(super) fn run_mermaid_diff_checks(
     root: &Path,
+    ctx: &WorkspaceContext,
     cfg: &RattleGateConfig,
     graph: &WorkspaceGraph,
-) -> Vec<RattleDiagnostic> {
+) -> (Vec<RattleDiagnostic>, Vec<String>) {
     let specs = resolve_spec_list(root, cfg, &[]);
     if specs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let (module_edges, enum_variants, parsed_files) = collect_mermaid_graph_facts(root, ctx, graph);
+    let fn_variants = collect_fn_constructed_variants(&parsed_files, &enum_variants);
+    let mut out = Vec::new();
+    for rel in &specs {
+        if let Ok(raw) = std::fs::read_to_string(root.join(rel))
+            && let Ok(spec) = mermaid_spec::parse_mermaid_spec(rel, &raw)
+        {
+            out.extend(mermaid_spec::check_mermaid_code_diff(
+                &spec,
+                &module_edges,
+                &enum_variants,
+                &fn_variants,
+            ));
+        }
+    }
+    (out, specs)
+}
+
+type MermaidFacts = (
+    BTreeSet<(String, String)>,
+    BTreeMap<String, BTreeSet<String>>,
+    Vec<syn::File>,
+);
+
+fn collect_mermaid_graph_facts(
+    root: &Path,
+    ctx: &WorkspaceContext,
+    graph: &WorkspaceGraph,
+) -> MermaidFacts {
+    let pkg_map = boundary::resolve_file_packages(root, &ctx.metadata, graph);
     let mut module_edges = BTreeSet::new();
     let mut enum_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut fn_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut parsed_files = Vec::new();
     for (rel, analyzed) in &graph.files {
         if analyzed.role != FileRole::Prod {
             continue;
         }
-        let mod_name = rel.strip_suffix(".rs").unwrap_or(rel).replace('/', "::");
+        let (pkg_name, mod_path) = pkg_map
+            .get(rel)
+            .map_or(("workspace", ""), |(p, m)| (p.as_str(), m.as_str()));
+        let full_src_mod = format!("{pkg_name}::{mod_path}");
         for edge in &analyzed.summary.use_edges {
-            if let Some(target) = edge.segments.first() {
-                module_edges.insert((mod_name.clone(), target.clone()));
+            if let Some(first) = edge.segments.first() {
+                let target_mod = if first == "crate" {
+                    let tail = edge
+                        .segments
+                        .get(1..edge.segments.len().saturating_sub(1))
+                        .unwrap_or(&[])
+                        .join("::");
+                    if tail.is_empty() {
+                        pkg_name.to_owned()
+                    } else {
+                        format!("{pkg_name}::{tail}")
+                    }
+                } else {
+                    edge.segments.join("::")
+                };
+                module_edges.insert((full_src_mod.clone(), target_mod.clone()));
+                module_edges.insert((mod_path.to_owned(), target_mod));
             }
         }
         if let Ok(src) = std::fs::read_to_string(root.join(rel))
@@ -97,183 +157,44 @@ pub(super) fn run_mermaid_diff_checks(
                     for v in &en.variants {
                         set.insert(v.ident.to_string());
                     }
-                } else if let syn::Item::Fn(f) = item {
-                    let mut created = BTreeSet::new();
-                    let mut ctor_v = VariantCtorVisitor {
-                        enum_variants: &enum_variants,
-                        out: &mut created,
-                    };
-                    syn::visit::Visit::visit_block(&mut ctor_v, &f.block);
-                    fn_variants.insert(f.sig.ident.to_string(), created);
                 }
             }
+            parsed_files.push(ast);
         }
     }
-    let mut out = Vec::new();
-    for rel in specs {
-        if let Ok(raw) = std::fs::read_to_string(root.join(&rel))
-            && let Ok(spec) = mermaid_spec::parse_mermaid_spec(&rel, &raw)
-        {
-            out.extend(mermaid_spec::check_mermaid_code_diff(
-                &spec,
-                &module_edges,
-                &enum_variants,
-                &fn_variants,
-            ));
-        }
-    }
-    out
+    (module_edges, enum_variants, parsed_files)
 }
 
-pub(super) fn collect_slm_candidates_and_context(
-    paths: &WorkspacePaths,
-    cfg: &RattleGateConfig,
-    graph: &WorkspaceGraph,
-    target_files: &BTreeSet<String>,
-) -> (
-    Vec<SlmSliceCandidate>,
-    Vec<ResolvedSignature>,
-    Vec<BusinessLogicUnit>,
-) {
-    let mut sig_lookup: BTreeMap<String, ResolvedSignature> = BTreeMap::new();
-    for (rel, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Prod {
-            continue;
-        }
-        if let Ok(src) = std::fs::read_to_string(paths.root.join(rel))
-            && let Ok(ast) = syn::parse_file(&src)
-        {
-            for item in &ast.items {
-                match item {
-                    syn::Item::Fn(f) => {
-                        let name = f.sig.ident.to_string();
-                        sig_lookup.insert(
-                            name.clone(),
-                            ResolvedSignature {
-                                symbol_path: format!("{}::{name}", rel.replace('/', "::")),
-                                defined_at: rel.clone(),
-                                rendered_signature: render_fn_sig_from_ast(&f.sig),
-                            },
-                        );
-                    }
-                    syn::Item::Impl(imp) => {
-                        for ii in &imp.items {
-                            if let syn::ImplItem::Fn(f) = ii {
-                                let name = f.sig.ident.to_string();
-                                sig_lookup.insert(
-                                    name.clone(),
-                                    ResolvedSignature {
-                                        symbol_path: format!("{}::{name}", rel.replace('/', "::")),
-                                        defined_at: rel.clone(),
-                                        rendered_signature: render_fn_sig_from_ast(&f.sig),
-                                    },
-                                );
-                            }
+fn collect_fn_constructed_variants(
+    parsed_files: &[syn::File],
+    enum_variants: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut fn_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut record = |name: &syn::Ident, block: &syn::Block| {
+        let mut created = BTreeSet::new();
+        let mut ctor_v = VariantCtorVisitor {
+            enum_variants,
+            out: &mut created,
+        };
+        syn::visit::Visit::visit_block(&mut ctor_v, block);
+        fn_variants.insert(name.to_string(), created);
+    };
+    for ast in parsed_files {
+        for item in &ast.items {
+            match item {
+                syn::Item::Fn(f) => record(&f.sig.ident, &f.block),
+                syn::Item::Impl(imp) => {
+                    for ii in &imp.items {
+                        if let syn::ImplItem::Fn(f) = ii {
+                            record(&f.sig.ident, &f.block);
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
-
-    let mut all_candidates = Vec::new();
-    let mut biz_units = Vec::new();
-    let mut seq = 0usize;
-    for rel in target_files {
-        let Ok(src) = std::fs::read_to_string(paths.root.join(rel)) else {
-            continue;
-        };
-        let mut cands =
-            extract_slm_candidates(rel, &src, "domain", cfg.slm_sidecar().max_slice_lines, seq);
-        seq += cands.len();
-        for cand in &mut cands {
-            let mut enriched = Vec::new();
-            for callee in &cand.referenced_callees {
-                let short = callee.rsplit("::").next().unwrap_or(callee.as_str());
-                if let Some(sig) = sig_lookup.get(short) {
-                    enriched.push(sig.rendered_signature.clone());
-                }
-            }
-            if !enriched.is_empty() {
-                cand.static_facts.callee_signatures = enriched;
-            }
-        }
-        all_candidates.extend(cands);
-        let snippet = src.lines().take(40).collect::<Vec<_>>().join("\n");
-        if !snippet.trim().is_empty() {
-            biz_units.push(BusinessLogicUnit {
-                symbol_path: rel.clone(),
-                file_range: format!("{rel}:1-40"),
-                unified_diff_or_slice: snippet,
-                paired_test_assertions: Vec::new(),
-            });
-        }
-    }
-    all_candidates.sort_by_key(|c| (c.task_kind.priority(), c.target_line));
-    let resolved_sigs = sig_lookup.into_values().take(40).collect();
-    (all_candidates, resolved_sigs, biz_units)
-}
-
-fn render_fn_sig_from_ast(sig: &syn::Signature) -> String {
-    let inputs: Vec<String> = sig
-        .inputs
-        .iter()
-        .map(|arg| match arg {
-            syn::FnArg::Receiver(r) => {
-                if r.mutability.is_some() {
-                    "&mut self".to_owned()
-                } else {
-                    "&self".to_owned()
-                }
-            }
-            syn::FnArg::Typed(pt) => syn_type_compact(pt.ty.as_ref()),
-        })
-        .collect();
-    let ret = match &sig.output {
-        syn::ReturnType::Default => String::new(),
-        syn::ReturnType::Type(_, ty) => format!(" -> {}", syn_type_compact(ty)),
-    };
-    format!("fn {}({}){ret}", sig.ident, inputs.join(", "))
-}
-
-fn syn_type_compact(ty: &syn::Type) -> String {
-    match ty {
-        syn::Type::Reference(r) => {
-            if r.mutability.is_some() {
-                format!("&mut {}", syn_type_compact(&r.elem))
-            } else {
-                format!("&{}", syn_type_compact(&r.elem))
-            }
-        }
-        syn::Type::Path(p) => p
-            .path
-            .segments
-            .iter()
-            .map(|s| match &s.arguments {
-                syn::PathArguments::AngleBracketed(ab) => {
-                    let args = ab
-                        .args
-                        .iter()
-                        .filter_map(|a| match a {
-                            syn::GenericArgument::Type(t) => Some(syn_type_compact(t)),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if args.is_empty() {
-                        s.ident.to_string()
-                    } else {
-                        format!("{}<{args}>", s.ident)
-                    }
-                }
-                _ => s.ident.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("::"),
-        syn::Type::Slice(s) => format!("[{}]", syn_type_compact(&s.elem)),
-        _ => "T".to_owned(),
-    }
+    fn_variants
 }
 
 struct VariantCtorVisitor<'a> {
@@ -308,36 +229,6 @@ impl<'ast> syn::visit::Visit<'ast> for VariantCtorVisitor<'_> {
             self.out.insert(vname.ident.to_string());
         }
         syn::visit::visit_expr_struct(self, node);
-    }
-}
-
-pub(super) fn evaluate_diff_mutants_summary(paths: &WorkspacePaths) -> MutationSummary {
-    let outcomes_path = paths.root.join("mutants.out").join("outcomes.json");
-    let Ok(raw) = std::fs::read_to_string(outcomes_path) else {
-        return MutationSummary {
-            total_mutants: 0,
-            caught: 0,
-            excepted: 0,
-            survived: 0,
-            redundant_new_tests: 0,
-        };
-    };
-    let parsed = parse_mutants_outcomes_json(&raw).unwrap_or_default();
-    let total = parsed.len();
-    let caught = parsed
-        .iter()
-        .filter(|o| o.status == MutantStatus::Caught)
-        .count();
-    let survived = parsed
-        .iter()
-        .filter(|o| matches!(o.status, MutantStatus::Missed | MutantStatus::Timeout))
-        .count();
-    MutationSummary {
-        total_mutants: total,
-        caught,
-        excepted: 0,
-        survived,
-        redundant_new_tests: 0,
     }
 }
 
