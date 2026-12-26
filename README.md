@@ -50,6 +50,88 @@ flowchart LR
 
 ---
 
+## What ArchGate Checks Better (Tool Comparison)
+
+| Audit Criterion | `rustc + clippy` | `cargo-deny` | Pure Adversarial LLM Full-Review | ArchGate (Static + `FrontierReviewPacket`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Single-crate module DAG (incl. `PatStruct` / `PatTupleStruct` FQN paths)** | No | No (crate-level only) | Probabilistic | **Deterministic (`ARCH-001` / `RG-DAG-001`)** |
+| **Transitive crate bans + config drift sync** | No | Yes (bans only) | Probabilistic | **Deterministic (`cargo-deny` + `ARCH-DENY-SYNC`, rejects version-pinned drift)** |
+| **Public API & `*Error` type leakage (module-scoped `use` alias resolution)** | No | No | High recall, high token cost | **Deterministic (`ARCH-LEAK-001` / `RG-LEAK-001`, zero child shadowing FP)** |
+| **Module / crate SCC dependency cycles** | Partial (crate-level only) | No | Probabilistic | **Deterministic (`ARCH-002` / `RG-DAG-002`, `tarjan_scc`)** |
+| **Structural smells (banned names, pass-through, `Arc<Mutex>` / `Box<dyn>` at `pub`)** | Partial (`too_many_arguments`, etc.) | No | Good, noisy across reruns | **Deterministic (`RG-COH-001..005`, `ARCH-WARN-*`, opt-in `--fail-on-arch-warn`)** |
+| **Anti-reward-hacking & trust lock (`#[allow]`, test deletion, stubs, weak `.is_ok()` tests)** | Partial (`allow` only if forbidden) | No | Catchable, expensive to re-audit | **Deterministic (Tier 0 `RG-TRUST-001..004` + Tier 2-C `RG-HACK`/`RG-TEST` + `trust-lock`)** |
+| **Ping-pong suppression of approved trade-offs** | No | No | Weak (re-flags settled decisions) | **Deterministic (`approved_governance` embeds `[[decisions]]` & active `[[waivers]]`)** |
+| **Full-repo token cost per audit pass** | Low (raw JSON noisy) | Low | Very high (`~555,614` est. tok on this repo) | **Near-zero on static pass (`1–42` est. tok); packet capped `<= 12,000` tok** |
+| **Semantic residual (temporal decomposition, wrong business formula + matching wrong test)** | No | No | **Strong** | **Explicit hand-off via `FrontierReviewPacket` (`0/2` static; hybrid review required)** |
+
+---
+
+## Measured Token Savings vs. Pure Adversarial Full-Review
+
+Measured live on this repository at commit `34858d8` with `--stateless` (`src/`: **`168` `.rs` files / `55,768` LOC / `1,830,509` B**; `tests/`: **`18` `.rs` files / `10,816` LOC**; combined `src/` + `tests/`: **`186` `.rs` files / `66,584` LOC / `2,222,454` B**). Token estimates use `ceil(bytes / 4)` over UTF-8 output bytes.
+
+| Command / Baseline | Exit | Raw Output Bytes | Est. Tokens | Wall Time | Reduction vs. Full-Repo Raw (`2,222,454 B` / `~555,614` tok) |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| **Baseline: Full `src/` + `tests/` raw context** | — | `2,222,454 B` | `~555,614` | — | — |
+| **Baseline: `src/` raw context only** | — | `1,830,509 B` | `~457,628` | — | — |
+| **Baseline: Raw `cargo clippy --workspace --all-targets --message-format=json`** | `0` | `91,763 B` | `~22,941` | — | — |
+| `archgate boundary --full --stateless` | `0` | `4 B` (`OK\r\n`; `3 B` LF) | `~1` | — | **>99.99%** |
+| `archgate scan . --clippy off --format agent --no-cache` | `2` | `126 B` | `~32` | — | **99.99%** |
+| `archgate audit --full-repo --scip off --format agent --stateless` | `0` | `167 B` | `~42` | `8.2s` | **99.99%** |
+| `archgate fast --workspace --stateless` | `0` | `4 B` (`OK\r\n`; `3 B` LF) | `~1` | `16.4s` | **>99.99%** vs. clippy JSON (`91,763 B`) |
+| `archgate verify --workspace --stateless` | `0` | `4 B` (`OK\r\n`; `3 B` LF) | `~1` | `70.8s` | **>99.99%** |
+| `archgate check --full --fast-ast-only --stateless`\* | `12` | `1,646 B` | `~412` | — | **99.93%** (cap 10 inline + `1425` logged) |
+| `archgate review --skip-mutants --format markdown --stateless`\*\* | `11` | `2,132 B` | `~533` | — | **99.90%** |
+| `FrontierReviewPacket` hard cap (`max_packet_tokens`) | — | — | `<= 12,000` | — | **>=97.84%** |
+| `archgate report . --no-cache --format markdown`† | `0` | `437,863 B` | `~109,466` | `20.4s` | **80.30%** (human dump, not compact gate) |
+
+- \* Self-run `check --full --fast-ast-only` reports `1,435` items (primarily `RG-COH-003` on public config structs such as `AuditOptions`), capped at `10` inline with the remaining `1,425` written to `.rattle-gate/last_fail.log`.
+- \*\* Self-run `review --skip-mutants` hits `RG-CLIPPY-007` (`too_many_arguments` `6/5`) because `rattle-gate.toml` enforces stricter `fn_args_max = 5` than `clippy.toml`'s `6`.
+- † `report --format markdown` emits a full verbose human-readable audit report; use `audit --format agent`, `boundary`, `fast`, `verify`, `check`, or `FrontierReviewPacket` for agent loops.
+- **Overhead note on tiny fixtures:** On the 3-file `parity_demo` fixture (`2,504 B` / `~626` est. tok), the emitted `FrontierReviewPacket` JSON is `4,935 B` (`978` est. tok reported in `workspace_meta.estimated_tokens`). Packet slicing saves tokens only once the target codebase exceeds the fixed packet framing overhead.
+
+---
+
+## Empirical Detection Parity (Pure Adversarial LLM vs. ArchGate System)
+
+A controlled synthetic Rust fixture (`parity_demo`, `2,504 B` / `~626` est. tok) containing 10 defect groups (`D01..D10`), 2 intentional semantic/design residuals (`R01`, `R02`), and 3 benign controls (`C01..C03`) was audited independently by:
+1. A cold read-only `rust-ste-reviewer` subagent (zero prior ArchGate output), which returned `VERDICT: REJECTED` with **14 numbered findings** (`10 [BLOCKER]`, `4 [HIGH]`) and `0 / 3` false positives.
+2. ArchGate with **zero LLM** in two stages reflecting fail-fast execution: Stage 1 with hard blocks enabled (`boundary`, `check`, `report`), and Stage 2 with hard blocks removed (`review --skip-mutants --fail-on-arch-warn`, `4.4s`, `slm_status = "SKIPPED_ARCH_WARN"`).
+
+| Group | Defect / Control | Cold Reviewer (#) | ArchGate Static (0 LLM) | Result |
+| :--- | :--- | :---: | :--- | :---: |
+| `D01` | `domain -> infra` `DbConn` leak + `fetch_order` | #1 | `ARCH-001` (`domain.rs:3`) + `ARCH-LEAK-001` (`:11`) | Match |
+| `D02` | `crate::infra::Payload { .. }` `PatStruct` FQN edge | #2 | `ARCH-001` (`domain.rs:17`) | Match |
+| `D03` | `use sqlx as db;` `OrderError::Db` leak | #3 | `ARCH-001` (`:4`) + `ARCH-LEAK-001` (`:7`) | Match |
+| `D04` | `pub mod sub` `sqlx::Error` leak | #4 | `ARCH-001` (`:24`) + `ARCH-LEAK-001` (`:25`) | Match |
+| `D05` | `svc_a <-> svc_b` dependency cycle | #6 | `ARCH-002` (`svc_b.rs:1`) | Match |
+| `D06` | `src/utils.rs` horizontal utility dump | #12 | `ARCH-001` (`utils.rs:1`) | Match |
+| `D07` | `deny.toml` version-pinned `sqlx@0.7` drift | #5 | `ARCH-DENY-SYNC` (`deny.toml:1`, Stage 2) | Match |
+| `D08` | `forward_id -> internal_id` pass-through wrapper | #13 | `ARCH-WARN-PASSTHROUGH` (`:15`, Stage 2) | Match |
+| `D09` | `SharedState` (`Arc<Mutex<i32>>`) + `make_sink` (`Box<dyn Send>`) | #10 (grouped) | `ARCH-WARN-BOUNDARY-SYNC` (`:19`) + `ARCH-WARN-BOUNDARY-DYN` (`:21`, Stage 2) | Match |
+| `D10` | `parse_cents` silent `unwrap_or_default`, `compute_tax` hollow stub, `weak_oracle_test` `.is_ok()`-only | #8, #9, #14 | `RG-HACK-005` (`:53`), `RG-HACK-004` (`:56`), `RG-TEST-003` (`:90`) via `report` | Match |
+| `R01` | `init_tx` / `validate_tx` / `commit_tx` temporal decomposition | #11 | Static miss (`0/1`); queued in `business_logic_review_units` | Hybrid |
+| `R02` | `discounted_price` `saturating_add` sign bug + matching wrong-oracle test | #7 | Static miss (`0/1`); queued in `business_logic_review_units` + `paired_test_assertions` | Hybrid |
+| `C01..C03` | `load_path(impl AsRef<Path>)`, `parse_port(&str)` (`raw.parse()`), `pub mod shadowed` local `Error` | `0 / 3` FP | `0 / 3` FP | Clean |
+
+- **Mechanical defects (`D01..D10`, reviewer findings `#1..#6, #8..#10, #12..#14`):** **`12 / 12` (`100%` parity)** at `0` LLM tokens (`86–126 ms` Stage 1; `4.4s` Stage 2). Stage 1 `check` also flagged `RG-COH-003` on `src/infra.rs:3` (pub field `id`).
+- **Benign controls (`C01..C03`):** **`0 / 3` false positives** for both systems.
+- **Semantic/design residuals (`R01`, `R02`):** ArchGate static detection is **`0 / 2` by design** — both items plus `explicit_review_questions` were surfaced in `FrontierReviewPacket` (`978` est. tok).
+- **Hybrid (`ArchGate Static + Single-Shot FrontierReviewPacket`):** **`14 / 14` (`100%` parity)** when the packet is handed off to a frontier reviewer.
+
+### Prior Local 3B SLM Triage Benchmark (`Nanbeige4.3-3B-Q4_K_M`, Commit `7d2c1d2`)
+
+Historical 30-case balanced dataset (`15 VIOLATION / 15 BENIGN`) measured at commit `7d2c1d2` on **`NVIDIA GeForce RTX 3060 Laptop GPU`** (`6,144 MiB` VRAM, `1,954 -> 5,181 MiB`, boot `2.09s`, `ORPHAN_LLAMA=0`, `-c 8192 -fa on -ctk q8_0 -ctv q8_0 --reasoning-budget 384`). **These figures apply to `Nanbeige4.3-3B-Q4_K_M` only and were not re-measured on `Qwen4-35B-A3B`.**
+
+| Mode | Acc | EscAcc | FPR | FNR / EscFNR | Cited | FB | `T4_TCB` | `T4_zero_conf` | p50 Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| `A` (Before, no budget / old T4 rubric) | `73.3%` | `73.3%` | `53.3%` | `0.0% / 0.0%` | `100.0%` | `6` | `50.0%` (`FP 3`) | `0` | `2,958 ms` |
+| `A_fixed` (Default Hybrid) | `83.3%` | `83.3%` | `33.3%` | `0.0% / 0.0%` | `100.0%` | `0` | `100.0%` (`6/6`) | `0` | `3,058 ms` |
+| `B` (Before, budget `384` / old T4 rubric) | `80.0%` | `80.0%` | `40.0%` | `0.0% / 0.0%` | `100.0%` | `0` | `50.0%` (`FP 3`) | `1` | `10,867 ms` |
+| `B_fixed` (Full Thinking Opt-in) | `93.3%` | `96.7%` | `6.7%` | `6.7% / 0.0%` | `93.3%` | `0` | `83.3%` (`FP 0, U 1`) | `0` | `10,607 ms` |
+
+---
+
 ## Rule Specification (Tier 0 to Tier 4)
 
 The hard file-length cap is unified at **`<= 800` lines** (both production and total LOC) across `RG-COH-002`, `pre-edit`, and `audit` `file_bloat`. **`450` production LOC** remains the soft modularity target.
