@@ -1,21 +1,21 @@
 mod baseline_test_lock;
+mod hashing;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;
 
-use globset::{Glob, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use walkdir::WalkDir;
 
 use crate::policy::{
     RATTLE_SCHEMA_VERSION, RattleDiagnostic, RattleExitCode, RattleGateConfig,
-    check_cargo_toml_lock, normalize_rel_path,
+    check_cargo_toml_lock,
 };
 use crate::vcs::VcsBackend;
-use crate::workspace::{self, AgentEnv, WorkspacePaths, encode_hex};
+use crate::workspace::{self, AgentEnv, TerminalMode, WorkspacePaths};
 use baseline_test_lock::check_baseline_tests_removed_or_bypassed;
+pub(super) use hashing::sha256_file_checked;
+use hashing::{check_hostile_env, collect_protected_hashes, collect_spec_hashes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustLockDoc {
@@ -65,15 +65,17 @@ pub fn save_trust_lock(
     workspace::write_json_atomic(&lock_path, doc).map_err(|err| err.to_string())
 }
 
-pub fn seal_trust_substrate(
+pub fn seal_trust_substrate_with_tty(
     paths: &WorkspacePaths,
     cfg: &RattleGateConfig,
     agent_env: AgentEnv,
+    terminal_mode: TerminalMode,
     approved_test_removals: &[String],
 ) -> Result<TrustLockDoc, String> {
-    if agent_env.is_agent() {
+    if agent_env.is_agent() || terminal_mode == TerminalMode::NonInteractive {
         return Err(
-            "trust-lock is forbidden in agent mode (human operator TTY required)".to_owned(),
+            "trust-lock requires an interactive human operator TTY without agent env vars"
+                .to_owned(),
         );
     }
     let existing = load_trust_lock(&paths.root, cfg)?.unwrap_or_default();
@@ -104,6 +106,17 @@ pub fn verify_trust_substrate(
     cfg: &RattleGateConfig,
     dirty_files: &BTreeSet<String>,
 ) -> Vec<RattleDiagnostic> {
+    verify_trust_substrate_with_base(paths, vcs, cfg, "HEAD", dirty_files)
+}
+
+#[must_use]
+pub fn verify_trust_substrate_with_base(
+    paths: &WorkspacePaths,
+    vcs: &VcsBackend,
+    cfg: &RattleGateConfig,
+    base_ref: &str,
+    dirty_files: &BTreeSet<String>,
+) -> Vec<RattleDiagnostic> {
     let mut out = Vec::new();
     check_hostile_env(&mut out);
 
@@ -127,69 +140,139 @@ pub fn verify_trust_substrate(
     if let Some(lock) = &lock_opt {
         verify_locked_hashes(&paths.root, lock, &mut out);
     } else {
-        let head_had_lock = vcs
-            .head_file_contents(paths, &cfg.workspace().lock_file)
-            .ok()
-            .flatten()
-            .is_some();
-        let has_specs = cfg.mermaid().require_locked_hash
-            && !collect_spec_hashes(&paths.root, cfg)
-                .unwrap_or_default()
-                .is_empty();
-        if head_had_lock || has_specs {
-            push_trust(
-                &mut out,
-                TrustDiag {
-                    rule_id: "RG-TRUST-001",
-                    file: &cfg.workspace().lock_file,
-                    line: 1,
-                    message:
-                        "trust lock missing or deleted while protected specs or baseline lock exist"
-                            .to_owned(),
-                    fix: "restore .rattle-gate/trust.lock or re-seal via human operator 'archgate trust-lock'",
-                },
-            );
-        }
+        check_missing_trust_lock(paths, vcs, cfg, base_ref, &mut out);
     }
     if cfg.trust_boundary().lock_cargo_lints && vcs.has_baseline(paths) {
-        verify_dirty_cargo_manifests(paths, vcs, dirty_files, &mut out);
+        verify_dirty_cargo_manifests(paths, vcs, base_ref, dirty_files, &mut out);
     }
     if cfg.trust_boundary().lock_existing_tests && vcs.has_baseline(paths) {
         let approved = lock_opt.as_ref().map(|l| &l.approved_test_removals);
-        for rel in dirty_files {
-            if !Path::new(rel)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-            {
-                continue;
-            }
-            let before = match vcs.head_file_contents(paths, rel) {
-                Ok(Some(b)) => b,
-                Ok(None) => continue,
-                Err(err) => {
-                    push_trust(
-                        &mut out,
-                        TrustDiag {
-                            rule_id: "RG-TRUST-001",
-                            file: rel,
-                            line: 1,
-                            message: format!("failed to read baseline test file from VCS: {err}"),
-                            fix: "ensure VCS baseline is readable before running verification",
-                        },
-                    );
-                    continue;
-                }
-            };
-            let after = std::fs::read_to_string(paths.root.join(rel)).unwrap_or_default();
-            check_baseline_tests_removed_or_bypassed(rel, &before, &after, approved, &mut out);
-        }
+        verify_baseline_tests_against(paths, vcs, base_ref, dirty_files, approved, &mut out);
     }
     out
 }
 
+fn check_missing_trust_lock(
+    paths: &WorkspacePaths,
+    vcs: &VcsBackend,
+    cfg: &RattleGateConfig,
+    base_ref: &str,
+    out: &mut Vec<RattleDiagnostic>,
+) {
+    let base_had_lock = match vcs.ref_file_contents(paths, base_ref, &cfg.workspace().lock_file) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(err) => {
+            push_trust(
+                out,
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: &cfg.workspace().lock_file,
+                    line: 1,
+                    message: format!("failed to verify trust lock presence in {base_ref}: {err}"),
+                    fix: "ensure VCS baseline is readable before running verification",
+                },
+            );
+            false
+        }
+    };
+    let has_specs = if cfg.mermaid().require_locked_hash {
+        match collect_spec_hashes(&paths.root, cfg) {
+            Ok(map) => !map.is_empty(),
+            Err(err) => {
+                push_trust(
+                    out,
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: &cfg.mermaid().spec_dir,
+                        line: 1,
+                        message: format!("failed to scan specs directory: {err}"),
+                        fix: "fix unreadable or symlinked spec files before verification",
+                    },
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if base_had_lock || has_specs {
+        push_trust(
+            out,
+            TrustDiag {
+                rule_id: "RG-TRUST-001",
+                file: &cfg.workspace().lock_file,
+                line: 1,
+                message:
+                    "trust lock missing or deleted while protected specs or baseline lock exist"
+                        .to_owned(),
+                fix: "restore .rattle-gate/trust.lock or re-seal via human operator 'archgate trust-lock'",
+            },
+        );
+    }
+}
+
+fn verify_baseline_tests_against(
+    paths: &WorkspacePaths,
+    vcs: &VcsBackend,
+    base_ref: &str,
+    dirty_files: &BTreeSet<String>,
+    approved: Option<&BTreeSet<String>>,
+    out: &mut Vec<RattleDiagnostic>,
+) {
+    for rel in dirty_files {
+        if !Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        {
+            continue;
+        }
+        let before = match vcs.ref_file_contents(paths, base_ref, rel) {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(err) => {
+                push_trust(
+                    out,
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: rel,
+                        line: 1,
+                        message: format!("failed to read baseline test file from VCS: {err}"),
+                        fix: "ensure VCS baseline is readable before running verification",
+                    },
+                );
+                continue;
+            }
+        };
+        let after = match std::fs::read_to_string(paths.root.join(rel)) {
+            Ok(src) => src,
+            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                push_trust(
+                    out,
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: rel,
+                        line: 1,
+                        message: format!("failed to read modified test file: {err}"),
+                        fix: "restore readable UTF-8 test file before verification",
+                    },
+                );
+                continue;
+            }
+        };
+        check_baseline_tests_removed_or_bypassed(rel, &before, &after, approved, out);
+        if !after.is_empty() {
+            out.extend(
+                crate::graph::rattle_rules::check_baseline_test_monotonicity(rel, &before, &after),
+            );
+        }
+    }
+}
+
 fn verify_locked_hashes(root: &Path, lock: &TrustLockDoc, out: &mut Vec<RattleDiagnostic>) {
     for (rel, expected_hash) in &lock.file_hashes {
-        match sha256_file(&root.join(rel)) {
+        match sha256_file_checked(root, &root.join(rel)) {
             Ok(actual) if actual == *expected_hash => {}
             Ok(_) => push_trust(
                 out,
@@ -203,29 +286,39 @@ fn verify_locked_hashes(root: &Path, lock: &TrustLockDoc, out: &mut Vec<RattleDi
                     fix: "revert protected file to locked baseline",
                 },
             ),
-            Err(_) => push_trust(
+            Err(err) => push_trust(
                 out,
                 TrustDiag {
                     rule_id: "RG-TRUST-001",
                     file: rel,
                     line: 1,
-                    message: format!("locked trust substrate file deleted or unreadable: '{rel}'"),
-                    fix: "restore protected file from baseline",
+                    message: format!("locked trust substrate file invalid or unreadable: {err}"),
+                    fix: "restore protected regular file from baseline",
                 },
             ),
         }
     }
     for (spec_rel, expected_hash) in &lock.locked_specs {
-        match sha256_file(&root.join(spec_rel)) {
+        match sha256_file_checked(root, &root.join(spec_rel)) {
             Ok(actual) if actual == *expected_hash => {}
-            _ => push_trust(
+            Ok(_) => push_trust(
                 out,
                 TrustDiag {
                     rule_id: "RG-TRUST-001",
                     file: spec_rel,
                     line: 1,
-                    message: format!("locked Mermaid spec modified or deleted: '{spec_rel}'"),
+                    message: format!("locked Mermaid spec modified: '{spec_rel}'"),
                     fix: "revert spec or re-verify via human 'spec-lock'",
+                },
+            ),
+            Err(err) => push_trust(
+                out,
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: spec_rel,
+                    line: 1,
+                    message: format!("locked Mermaid spec invalid or deleted: {err}"),
+                    fix: "restore regular spec file or re-verify via human 'spec-lock'",
                 },
             ),
         }
@@ -235,6 +328,7 @@ fn verify_locked_hashes(root: &Path, lock: &TrustLockDoc, out: &mut Vec<RattleDi
 fn verify_dirty_cargo_manifests(
     paths: &WorkspacePaths,
     vcs: &VcsBackend,
+    base_ref: &str,
     dirty_files: &BTreeSet<String>,
     out: &mut Vec<RattleDiagnostic>,
 ) {
@@ -243,11 +337,56 @@ fn verify_dirty_cargo_manifests(
         if !fname.eq_ignore_ascii_case("Cargo.toml") {
             continue;
         }
-        let before = vcs.head_file_contents(paths, rel).ok().flatten();
-        let after = std::fs::read_to_string(paths.root.join(rel)).ok();
-        if let Some(after_str) = after
-            && let Err(err) = check_cargo_toml_lock(before.as_deref(), &after_str)
-        {
+        let before = match vcs.ref_file_contents(paths, base_ref, rel) {
+            Ok(b) => b,
+            Err(err) => {
+                push_trust(
+                    out,
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: rel,
+                        line: 1,
+                        message: format!(
+                            "failed to read baseline Cargo.toml from {base_ref}: {err}"
+                        ),
+                        fix: "ensure VCS baseline is readable before verification",
+                    },
+                );
+                continue;
+            }
+        };
+        let after = match std::fs::read_to_string(paths.root.join(rel)) {
+            Ok(src) => src,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                if before.is_some() {
+                    push_trust(
+                        out,
+                        TrustDiag {
+                            rule_id: "RG-TRUST-001",
+                            file: rel,
+                            line: 1,
+                            message: "locked Cargo.toml deleted relative to baseline".to_owned(),
+                            fix: "restore Cargo.toml from baseline",
+                        },
+                    );
+                }
+                continue;
+            }
+            Err(err) => {
+                push_trust(
+                    out,
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: rel,
+                        line: 1,
+                        message: format!("failed to read modified Cargo.toml: {err}"),
+                        fix: "restore readable UTF-8 Cargo.toml before verification",
+                    },
+                );
+                continue;
+            }
+        };
+        if let Err(err) = check_cargo_toml_lock(before.as_deref(), &after) {
             push_trust(
                 out,
                 TrustDiag {
@@ -260,128 +399,6 @@ fn verify_dirty_cargo_manifests(
             );
         }
     }
-}
-
-fn check_hostile_env(out: &mut Vec<RattleDiagnostic>) {
-    for (key, val) in std::env::vars() {
-        let is_rustflags = key == "RUSTFLAGS"
-            || key == "CARGO_ENCODED_RUSTFLAGS"
-            || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
-        if is_rustflags {
-            let tokens: Vec<&str> = if key == "CARGO_ENCODED_RUSTFLAGS" {
-                val.split('\x1f').collect()
-            } else {
-                val.split_whitespace().collect()
-            };
-            if tokens.iter().any(|t| is_lint_relaxing_flag(t)) {
-                push_trust(
-                    out,
-                    TrustDiag {
-                        rule_id: "RG-TRUST-001",
-                        file: "<env>",
-                        line: 1,
-                        message: format!("hostile lint-relaxing flag detected in {key}"),
-                        fix: "unset relaxing RUSTFLAGS before running verification",
-                    },
-                );
-            }
-        }
-    }
-    for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
-        if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
-            push_trust(
-                out,
-                TrustDiag {
-                    rule_id: "RG-TRUST-001",
-                    file: "<env>",
-                    line: 1,
-                    message: format!("unauthorized compiler wrapper set in {key}"),
-                    fix: "unset compiler wrapper environment variable",
-                },
-            );
-        }
-    }
-}
-
-fn is_lint_relaxing_flag(tok: &str) -> bool {
-    tok == "-A"
-        || tok == "-W"
-        || tok == "--allow"
-        || tok.starts_with("--allow=")
-        || tok == "--cap-lints"
-        || tok.starts_with("--cap-lints=")
-        || (tok.starts_with("-A")
-            && tok.len() > 2
-            && tok.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
-        || (tok.starts_with("-W")
-            && tok.len() > 2
-            && tok.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
-}
-
-fn collect_protected_hashes(
-    root: &Path,
-    cfg: &RattleGateConfig,
-) -> Result<BTreeMap<String, String>, String> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in &cfg.trust_boundary().protected_globs {
-        let glob = Glob::new(pat).map_err(|err| format!("invalid glob '{pat}': {err}"))?;
-        builder.add(glob);
-    }
-    let set = builder.build().map_err(|err| err.to_string())?;
-    let mut out = BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| {
-            let n = e.file_name();
-            !(e.depth() > 0
-                && e.file_type().is_dir()
-                && (n == ".git" || n == "target" || n == "models"))
-        })
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
-            continue;
-        };
-        let norm = normalize_rel_path(&rel.to_string_lossy());
-        if set.is_match(&norm) {
-            out.insert(norm, sha256_file(entry.path())?);
-        }
-    }
-    Ok(out)
-}
-
-fn collect_spec_hashes(
-    root: &Path,
-    cfg: &RattleGateConfig,
-) -> Result<BTreeMap<String, String>, String> {
-    let spec_root = root.join(&cfg.mermaid().spec_dir);
-    let mut out = BTreeMap::new();
-    if !spec_root.is_dir() {
-        return Ok(out);
-    }
-    for entry in WalkDir::new(spec_root).into_iter().flatten() {
-        if entry.file_type().is_file()
-            && entry
-                .path()
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("mmd"))
-            && let Ok(rel) = entry.path().strip_prefix(root)
-        {
-            let norm = normalize_rel_path(&rel.to_string_lossy());
-            out.insert(norm, sha256_file(entry.path())?);
-        }
-    }
-    Ok(out)
-}
-
-pub(super) fn sha256_file(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Ok(encode_hex(&hasher.finalize()))
 }
 
 struct TrustDiag<'a> {
@@ -425,6 +442,69 @@ mod tests {
         assert!(
             out.iter()
                 .any(|d| d.rule_id == "RG-TRUST-002" && d.message.contains("early return"))
+        );
+    }
+
+    #[test]
+    fn trust_lock_enforces_tty_ci_agent_and_config_hardening() {
+        use super::seal_trust_substrate_with_tty;
+        use crate::compressor::clippy_force::render_snapshot_clippy_toml;
+        use crate::policy::{PolicyError, RattleGateConfig, parse_rattle_gate_toml};
+        use crate::workspace::{AgentEnv, TerminalMode, WorkspacePaths};
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"tl_tty\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub fn ok() -> i32 { 1 }\n").unwrap();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(tmp.path())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+        let cfg = RattleGateConfig::default();
+        let non_tty = seal_trust_substrate_with_tty(
+            &paths,
+            &cfg,
+            AgentEnv::new(false),
+            TerminalMode::NonInteractive,
+            &[],
+        )
+        .unwrap_err();
+        assert!(non_tty.contains("interactive human operator TTY"));
+        let agent = seal_trust_substrate_with_tty(
+            &paths,
+            &cfg,
+            AgentEnv::new(true),
+            TerminalMode::InteractiveTty,
+            &[],
+        )
+        .unwrap_err();
+        assert!(agent.contains("interactive human operator TTY"));
+        let relax_err =
+            parse_rattle_gate_toml("[trust_boundary]\nreject_env_rustflags_relaxation = false\n")
+                .unwrap_err();
+        assert!(matches!(relax_err, PolicyError::InvalidPolicy(_)));
+        let strict_cfg =
+            parse_rattle_gate_toml("[clippy_force]\nallow_unwrap_in_tests = false\n").unwrap();
+        assert!(
+            render_snapshot_clippy_toml(strict_cfg.clippy_force())
+                .contains("allow-unwrap-in-tests = false")
         );
     }
 }

@@ -1,4 +1,5 @@
 mod http_loopback;
+mod model_assets;
 mod prompt_rubric;
 mod server_guard;
 
@@ -109,6 +110,16 @@ pub fn triage_candidates_with_log(
     autostart: bool,
     audit_log_rel: &str,
 ) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
+    triage_candidates_optional_log(root, cfg, candidates, autostart, Some(audit_log_rel))
+}
+
+pub fn triage_candidates_optional_log(
+    root: &Path,
+    cfg: &SlmSidecarCfg,
+    candidates: &[SlmSliceCandidate],
+    autostart: bool,
+    audit_log_rel: Option<&str>,
+) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
     let endpoint = LoopbackEndpoint::parse(&cfg.endpoint)?;
     let _session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
     let cap = cfg.max_slices_per_audit.min(candidates.len());
@@ -120,19 +131,7 @@ pub fn triage_candidates_with_log(
         } else {
             cfg.timeout_ms
         });
-        let primary_think = if is_tcb {
-            cfg.tcb_enable_thinking
-        } else {
-            cfg.enable_thinking
-        };
-        let response = match call_single(&endpoint, cfg, cand, primary_think, timeout) {
-            Ok(resp) => resp,
-            Err(SlmClientError::Protocol(_)) if primary_think => {
-                // Fallback when GBNF strict JSON collides with <think> generation.
-                call_single(&endpoint, cfg, cand, false, timeout)?
-            }
-            Err(err) => return Err(err),
-        };
+        let response = call_single(&endpoint, cfg, cand, timeout)?;
         let escalated = should_escalate(cand.task_kind, &response, cfg);
         records.push(SlmTriageRecord {
             candidate: cand.clone(),
@@ -140,7 +139,9 @@ pub fn triage_candidates_with_log(
             escalated,
         });
     }
-    append_slm_audit_log(root, audit_log_rel, &records)?;
+    if let Some(rel) = audit_log_rel {
+        append_slm_audit_log(root, rel, &records)?;
+    }
     Ok(records)
 }
 
@@ -148,10 +149,9 @@ fn call_single(
     endpoint: &LoopbackEndpoint,
     cfg: &SlmSidecarCfg,
     cand: &SlmSliceCandidate,
-    enable_thinking: bool,
     timeout: Duration,
 ) -> Result<SlmTriageResponse, SlmClientError> {
-    let body = prompt_rubric::build_chat_request_json(cfg, cand, enable_thinking)?;
+    let body = prompt_rubric::build_chat_request_json(cfg, cand)?;
     let raw_http = endpoint.post_chat_completions(&body, timeout)?;
     prompt_rubric::parse_chat_completion_response(&raw_http, cand)
 }

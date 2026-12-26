@@ -44,6 +44,23 @@ pub struct ArchitectureSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchitectureWarning {
+    pub rule_id: String,
+    pub category: String,
+    pub file: String,
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovedGovernanceNote {
+    pub kind: String,
+    pub id: String,
+    pub scope: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSignature {
     pub symbol_path: String,
     pub defined_at: String,
@@ -70,15 +87,28 @@ pub struct BusinessLogicUnit {
     pub paired_test_assertions: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusinessLogicReviewUnit {
+    pub symbol_path: String,
+    pub file_range: String,
+    pub static_facts: StaticFacts,
+    pub unified_diff_or_slice: String,
+    pub paired_test_assertions: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrontierReviewPacket {
     pub schema_version: String,
     workspace_meta: WorkspaceMeta,
     gate_attestation: GateAttestation,
     architecture_and_mermaid_summary: ArchitectureSummary,
+    #[serde(default)]
+    pub architecture_warnings: Vec<ArchitectureWarning>,
+    #[serde(default)]
+    pub approved_governance: Vec<ApprovedGovernanceNote>,
     pub resolved_signatures: Vec<ResolvedSignature>,
     pub escalated_suspicious_slices: Vec<EscalatedSlice>,
-    pub business_logic_review_units: Vec<BusinessLogicUnit>,
+    pub business_logic_review_units: Vec<BusinessLogicReviewUnit>,
     pub explicit_review_questions: Vec<String>,
 }
 
@@ -91,6 +121,17 @@ impl FrontierReviewPacket {
     #[must_use]
     pub const fn estimated_tokens(&self) -> usize {
         self.workspace_meta.estimated_tokens
+    }
+
+    pub fn apply_governance_and_rebudget(
+        &mut self,
+        warnings: Vec<ArchitectureWarning>,
+        governance: Vec<ApprovedGovernanceNote>,
+        max_tokens: usize,
+    ) {
+        self.architecture_warnings = warnings;
+        self.approved_governance = governance;
+        enforce_token_budget(self, max_tokens.max(512));
     }
 }
 
@@ -126,6 +167,17 @@ pub fn build_frontier_packet(input: PacketBuildInput) -> FrontierReviewPacket {
 pub fn build_frontier_packet_with_budget(
     input: PacketBuildInput,
     max_tokens: usize,
+    arch: ArchitectureSummary,
+    tier_statuses: (&str, &str, &str),
+) -> FrontierReviewPacket {
+    build_frontier_packet_with_facts(input, Vec::new(), max_tokens, arch, tier_statuses)
+}
+
+#[must_use]
+pub fn build_frontier_packet_with_facts(
+    input: PacketBuildInput,
+    biz_facts: Vec<StaticFacts>,
+    max_tokens: usize,
     mut arch: ArchitectureSummary,
     tier_statuses: (&str, &str, &str),
 ) -> FrontierReviewPacket {
@@ -142,6 +194,19 @@ pub fn build_frontier_packet_with_budget(
             cited_lines: r.response.cited_lines,
             static_facts: r.candidate.static_facts,
             code_slice: r.candidate.code_slice,
+        })
+        .collect();
+
+    let mut facts_iter = biz_facts.into_iter();
+    let business_logic_review_units: Vec<BusinessLogicReviewUnit> = input
+        .business_logic_review_units
+        .into_iter()
+        .map(|u| BusinessLogicReviewUnit {
+            symbol_path: u.symbol_path,
+            file_range: u.file_range,
+            static_facts: facts_iter.next().unwrap_or_default(),
+            unified_diff_or_slice: u.unified_diff_or_slice,
+            paired_test_assertions: u.paired_test_assertions,
         })
         .collect();
 
@@ -171,9 +236,11 @@ pub fn build_frontier_packet_with_budget(
             mutation_summary: input.mutation_summary,
         },
         architecture_and_mermaid_summary: arch,
+        architecture_warnings: Vec::new(),
+        approved_governance: Vec::new(),
         resolved_signatures: input.resolved_signatures,
         escalated_suspicious_slices,
-        business_logic_review_units: input.business_logic_review_units,
+        business_logic_review_units,
         explicit_review_questions,
     };
 
@@ -225,24 +292,22 @@ pub fn render_packet_markdown(packet: &FrontierReviewPacket) -> String {
         ),
     );
     push_ln(&mut md, "\n# Architecture & Mermaid Graph Diff Proof");
+    let arch = &packet.architecture_and_mermaid_summary;
     push_ln(
         &mut md,
         &format!(
-            "- specs_checked: `{}` | spec_minus_code: `{}` | code_minus_spec: `{}`",
-            packet
-                .architecture_and_mermaid_summary
-                .mermaid_specs_checked
-                .join(", "),
-            packet
-                .architecture_and_mermaid_summary
-                .spec_minus_code
-                .len(),
-            packet
-                .architecture_and_mermaid_summary
-                .code_minus_spec
-                .len()
+            "- layer_edges_added: `{}` | specs_checked: `{}` | spec_minus_code: `{}` | code_minus_spec: `{}`",
+            if arch.layer_edges_added.is_empty() {
+                "none".to_owned()
+            } else {
+                arch.layer_edges_added.join(", ")
+            },
+            arch.mermaid_specs_checked.join(", "),
+            arch.spec_minus_code.len(),
+            arch.code_minus_spec.len()
         ),
     );
+    append_md_governance_sections(&mut md, packet);
     push_ln(&mut md, "\n# Resolved External Signatures");
     for sig in &packet.resolved_signatures {
         push_ln(
@@ -255,6 +320,40 @@ pub fn render_packet_markdown(packet: &FrontierReviewPacket) -> String {
     }
     append_md_slices_and_questions(&mut md, packet);
     md
+}
+
+fn append_md_governance_sections(md: &mut String, packet: &FrontierReviewPacket) {
+    push_ln(
+        md,
+        "\n# Architecture & Boundary Warnings (Action Required: Fix or Human-Approved Waiver)",
+    );
+    if packet.architecture_warnings.is_empty() {
+        push_ln(md, "- None");
+    } else {
+        for w in &packet.architecture_warnings {
+            push_ln(
+                md,
+                &format!(
+                    "- [{}] `{}` `{}:{}` — {}",
+                    w.category, w.rule_id, w.file, w.line, w.message
+                ),
+            );
+        }
+    }
+    push_ln(
+        md,
+        "\n# Approved Governance Decisions & Active Waivers (Do Not Re-Flag)",
+    );
+    if packet.approved_governance.is_empty() {
+        push_ln(md, "- None");
+    } else {
+        for g in &packet.approved_governance {
+            push_ln(
+                md,
+                &format!("- [{}] `{}` ({}) — {}", g.kind, g.id, g.scope, g.summary),
+            );
+        }
+    }
 }
 
 fn append_md_slices_and_questions(md: &mut String, packet: &FrontierReviewPacket) {
@@ -279,11 +378,18 @@ fn append_md_slices_and_questions(md: &mut String, packet: &FrontierReviewPacket
     }
     push_ln(md, "\n# Business Logic Review Units");
     for unit in &packet.business_logic_review_units {
+        let sf = &unit.static_facts;
         push_ln(
             md,
             &format!(
-                "\n## `{}` ({})\n```rust\n{}\n```",
-                unit.symbol_path, unit.file_range, unit.unified_diff_or_slice
+                "\n## `{}` ({})\n- signature: `{}` | early_returns: `{:?}` | mutated: `{:?}` | param_to_return: `{}`\n```rust\n{}\n```",
+                unit.symbol_path,
+                unit.file_range,
+                sf.fn_signature,
+                sf.early_return_lines,
+                sf.mutated_places,
+                sf.param_to_return_connected,
+                unit.unified_diff_or_slice
             ),
         );
     }
@@ -299,11 +405,29 @@ fn push_ln(buf: &mut String, line: &str) {
 }
 
 pub fn write_packet_bundle(out_dir: &Path, packet: &FrontierReviewPacket) -> Result<(), String> {
-    let json_path = out_dir.join("frontier_packet.json");
-    let md_path = out_dir.join("frontier_packet.md");
-    workspace::write_json_atomic(&json_path, packet).map_err(|err| err.to_string())?;
-    let md = render_packet_markdown(packet);
-    workspace::write_bytes_atomic(&md_path, md.as_bytes()).map_err(|err| err.to_string())
+    let default_formats = ["json".to_owned(), "markdown".to_owned()];
+    write_packet_bundle_with_formats(out_dir, packet, &default_formats)
+}
+
+pub fn write_packet_bundle_with_formats(
+    out_dir: &Path,
+    packet: &FrontierReviewPacket,
+    formats: &[String],
+) -> Result<(), String> {
+    let want_json = formats.iter().any(|f| f.eq_ignore_ascii_case("json"));
+    let want_md = formats
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case("markdown") || f.eq_ignore_ascii_case("md"));
+    if want_json {
+        let json_path = out_dir.join("frontier_packet.json");
+        workspace::write_json_atomic(&json_path, packet).map_err(|err| err.to_string())?;
+    }
+    if want_md {
+        let md_path = out_dir.join("frontier_packet.md");
+        let md = render_packet_markdown(packet);
+        workspace::write_bytes_atomic(&md_path, md.as_bytes()).map_err(|err| err.to_string())?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -313,7 +437,7 @@ mod tests {
         use super::{
             MutationSummary, PacketBuildInput, build_frontier_packet, render_packet_markdown,
         };
-        let packet = build_frontier_packet(PacketBuildInput {
+        let mut packet = build_frontier_packet(PacketBuildInput {
             base_oid: "abc".to_owned(),
             head_oid: "def".to_owned(),
             trust_lock_sha256: "0000".to_owned(),
@@ -331,9 +455,29 @@ mod tests {
             slm_records: Vec::new(),
             business_logic_review_units: Vec::new(),
         });
+        packet.apply_governance_and_rebudget(
+            vec![super::ArchitectureWarning {
+                rule_id: "ARCH-WARN-PASSTHROUGH".to_owned(),
+                category: "Shallow Pass-Through".to_owned(),
+                file: "src/core.rs".to_owned(),
+                line: 10,
+                message: "direct forward".to_owned(),
+            }],
+            vec![super::ApprovedGovernanceNote {
+                kind: "decision".to_owned(),
+                id: "D1".to_owned(),
+                scope: "workspace".to_owned(),
+                summary: "keep facade".to_owned(),
+            }],
+            12_000,
+        );
         assert!(packet.workspace_meta.estimated_tokens > 0);
         let md = render_packet_markdown(&packet);
         assert!(md.contains("# Gate Attestation & Workspace Meta"));
+        assert!(md.contains("# Architecture & Boundary Warnings"));
+        assert!(md.contains("ARCH-WARN-PASSTHROUGH"));
+        assert!(md.contains("# Approved Governance Decisions & Active Waivers"));
+        assert!(md.contains("keep facade"));
         assert!(md.contains("# Explicit Frontier Review Questions"));
     }
 }

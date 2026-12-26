@@ -1,9 +1,7 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::boundary::{self, trust_lock};
 use crate::compressor::{self, MutantsOptions, StrictVerifyMode, clippy_force};
-use crate::graph::rattle_rules::check_baseline_test_monotonicity;
 use crate::graph::{self, WorkspaceGraph};
 use crate::policy::{NetworkMode, RattleExitCode, RattleGateConfig, ToolStrictness};
 use crate::scip::{ScipMode, ScipRunOptions, ScipStatus, ScipSymbolLookup, run_rust_analyzer_scip};
@@ -25,8 +23,11 @@ struct Tier2GateCtx<'a> {
     ctx: &'a WorkspaceContext,
     cfg: &'a RattleGateConfig,
     graph: &'a WorkspaceGraph,
+    pkg_map: &'a BTreeMap<String, (String, String)>,
+    diff_lines_by_file: &'a BTreeMap<String, BTreeSet<usize>>,
     opts: &'a RattleCheckOptions,
     target_files: &'a BTreeSet<String>,
+    scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
     defer_slm_swallows: bool,
 }
 
@@ -35,6 +36,10 @@ pub(super) struct CheckGateOutcome {
     pub(super) specs_checked: Vec<String>,
     pub(super) target_files: BTreeSet<String>,
     pub(super) graph: Option<WorkspaceGraph>,
+    pub(super) pkg_map: BTreeMap<String, (String, String)>,
+    pub(super) diff_lines_by_file: BTreeMap<String, BTreeSet<usize>>,
+    pub(super) scip_idx: Option<crate::scip::ScipIndex>,
+    pub(super) deferred_swallow_diags: Vec<crate::policy::RattleDiagnostic>,
 }
 
 pub(super) fn run_check_gates_with_ctx(
@@ -42,6 +47,7 @@ pub(super) fn run_check_gates_with_ctx(
     ctx: &WorkspaceContext,
     cfg: &RattleGateConfig,
     opts: &RattleCheckOptions,
+    base_ref: &str,
     defer_slm_swallows: bool,
 ) -> Result<CheckGateOutcome, String> {
     let target_files = match opts.scope {
@@ -51,60 +57,135 @@ pub(super) fn run_check_gates_with_ctx(
             .map_err(|err| format!("error: {err}"))?,
         RattleScopeMode::Diff | RattleScopeMode::Full => ctx
             .vcs
-            .dirty_files(paths)
+            .dirty_files_since(paths, base_ref)
             .map_err(|err| format!("error: {err}"))?,
     };
-    if let Some(fail) = run_tier0_and_tier1(paths, ctx, cfg, opts, &target_files)? {
+    if let Some(fail) = run_tier0_and_tier1(paths, ctx, cfg, opts, base_ref, &target_files)? {
         return Ok(CheckGateOutcome {
             output: fail,
             specs_checked: Vec::new(),
             target_files,
             graph: None,
+            pkg_map: BTreeMap::new(),
+            diff_lines_by_file: BTreeMap::new(),
+            scip_idx: None,
+            deferred_swallow_diags: Vec::new(),
         });
     }
     let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)
         .map_err(|err| format!("error: {err}"))?;
+    let pkg_map = boundary::resolve_file_packages(&paths.root, &ctx.metadata, &graph);
+    let diff_lines_by_file = ctx
+        .vcs
+        .changed_lines_by_file_since(paths, base_ref, &target_files)
+        .map_err(|err| format!("error: {err}"))?;
+    let net = if opts.offline {
+        NetworkMode::Offline
+    } else {
+        NetworkMode::Online
+    };
+    let scip_idx = load_optional_scip(paths, opts.fast_ast_only, net);
+    let scip_lookup = scip_idx.as_ref().map(ScipSymbolLookup::new);
     let t2_ctx = Tier2GateCtx {
         paths,
         ctx,
         cfg,
         graph: &graph,
+        pkg_map: &pkg_map,
+        diff_lines_by_file: &diff_lines_by_file,
         opts,
         target_files: &target_files,
+        scip_lookup: scip_lookup.as_ref(),
         defer_slm_swallows,
     };
-    if let Some(fail) = run_tier2_gates(&t2_ctx) {
-        return Ok(CheckGateOutcome {
-            output: fail,
-            specs_checked: Vec::new(),
-            target_files,
-            graph: Some(graph),
-        });
-    }
-    let (mmd_diags, specs_checked) = run_mermaid_diff_checks(&paths.root, ctx, cfg, &graph);
-    if !mmd_diags.is_empty() {
-        return Ok(CheckGateOutcome {
-            output: format_failure_output(
-                paths,
-                cfg,
-                RattleExitCode::MermaidMismatch,
-                opts.hook_exit_code,
-                &mmd_diags,
-            ),
-            specs_checked,
-            target_files,
-            graph: Some(graph),
-        });
-    }
-    Ok(CheckGateOutcome {
-        output: RattleRunOutput {
-            exit_code: RattleExitCode::Pass.code(),
-            stdout: "OK\n".to_owned(),
-        },
-        specs_checked,
+    let (tier2_fail, deferred_swallow_diags) = run_tier2_gates(&t2_ctx);
+    let mmd_outcome = tier2_fail
+        .is_none()
+        .then(|| run_mermaid_diff_checks(&paths.root, &pkg_map, cfg, &graph, scip_lookup.as_ref()));
+    drop(scip_lookup);
+    let state = GateBuildState {
+        specs_checked: Vec::new(),
         target_files,
         graph: Some(graph),
+        pkg_map,
+        diff_lines_by_file,
+        scip_idx,
+        deferred_swallow_diags,
+    };
+    Ok(finalize_gate_outcome(
+        paths,
+        cfg,
+        opts.hook_exit_code,
+        state,
+        tier2_fail,
+        mmd_outcome,
+    ))
+}
+
+fn finalize_gate_outcome(
+    paths: &WorkspacePaths,
+    cfg: &RattleGateConfig,
+    hook_exit_code: Option<u8>,
+    state: GateBuildState,
+    tier2_fail: Option<RattleRunOutput>,
+    mmd_outcome: Option<(Vec<crate::policy::RattleDiagnostic>, Vec<String>)>,
+) -> CheckGateOutcome {
+    if let Some(fail) = tier2_fail {
+        return GateBuildState {
+            deferred_swallow_diags: Vec::new(),
+            ..state
+        }
+        .with_output(fail);
+    }
+    let (mmd_diags, specs_checked) = mmd_outcome.unwrap_or_default();
+    if !mmd_diags.is_empty() {
+        let out = format_failure_output(
+            paths,
+            cfg,
+            RattleExitCode::MermaidMismatch,
+            hook_exit_code,
+            &mmd_diags,
+        );
+        return GateBuildState {
+            specs_checked,
+            deferred_swallow_diags: Vec::new(),
+            ..state
+        }
+        .with_output(out);
+    }
+    GateBuildState {
+        specs_checked,
+        ..state
+    }
+    .with_output(RattleRunOutput {
+        exit_code: RattleExitCode::Pass.code(),
+        stdout: "OK\n".to_owned(),
     })
+}
+
+struct GateBuildState {
+    specs_checked: Vec<String>,
+    target_files: BTreeSet<String>,
+    graph: Option<WorkspaceGraph>,
+    pkg_map: BTreeMap<String, (String, String)>,
+    diff_lines_by_file: BTreeMap<String, BTreeSet<usize>>,
+    scip_idx: Option<crate::scip::ScipIndex>,
+    deferred_swallow_diags: Vec<crate::policy::RattleDiagnostic>,
+}
+
+impl GateBuildState {
+    fn with_output(self, output: RattleRunOutput) -> CheckGateOutcome {
+        CheckGateOutcome {
+            output,
+            specs_checked: self.specs_checked,
+            target_files: self.target_files,
+            graph: self.graph,
+            pkg_map: self.pkg_map,
+            diff_lines_by_file: self.diff_lines_by_file,
+            scip_idx: self.scip_idx,
+            deferred_swallow_diags: self.deferred_swallow_diags,
+        }
+    }
 }
 
 fn run_tier0_and_tier1(
@@ -112,21 +193,11 @@ fn run_tier0_and_tier1(
     ctx: &WorkspaceContext,
     cfg: &RattleGateConfig,
     opts: &RattleCheckOptions,
+    base_ref: &str,
     target_files: &BTreeSet<String>,
 ) -> Result<Option<RattleRunOutput>, String> {
-    let mut tier0 = trust_lock::verify_trust_substrate(paths, &ctx.vcs, cfg, target_files);
-    if cfg.trust_boundary().lock_existing_tests && ctx.vcs.has_baseline(paths) {
-        for rel in target_files {
-            if Path::new(rel)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-                && let Ok(Some(before)) = ctx.vcs.head_file_contents(paths, rel)
-                && let Ok(after) = std::fs::read_to_string(paths.root.join(rel))
-            {
-                tier0.extend(check_baseline_test_monotonicity(rel, &before, &after));
-            }
-        }
-    }
+    let tier0 =
+        trust_lock::verify_trust_substrate_with_base(paths, &ctx.vcs, cfg, base_ref, target_files);
     if !tier0.is_empty() {
         return Ok(Some(format_failure_output(
             paths,
@@ -159,7 +230,12 @@ fn run_tier0_and_tier1(
     Ok(None)
 }
 
-fn run_tier2_gates(t2: &Tier2GateCtx<'_>) -> Option<RattleRunOutput> {
+fn run_tier2_gates(
+    t2: &Tier2GateCtx<'_>,
+) -> (
+    Option<RattleRunOutput>,
+    Vec<crate::policy::RattleDiagnostic>,
+) {
     let scope_opt = (t2.opts.scope != RattleScopeMode::Full).then_some(t2.target_files);
     let dag_diags = boundary::check_rattle_dag_and_sccs(
         &t2.paths.root,
@@ -168,40 +244,38 @@ fn run_tier2_gates(t2: &Tier2GateCtx<'_>) -> Option<RattleRunOutput> {
         t2.graph,
         scope_opt,
     );
-    let diff_lines_by_file = t2
-        .ctx
-        .vcs
-        .changed_lines_by_file(t2.paths, t2.target_files)
-        .unwrap_or_default();
-    let net = if t2.opts.offline {
-        NetworkMode::Offline
-    } else {
-        NetworkMode::Online
-    };
-    let scip_idx = load_optional_scip(t2.paths, t2.opts.fast_ast_only, net);
-    let scip_lookup = scip_idx.as_ref().map(ScipSymbolLookup::new);
     let (mut tier2, _) = run_tier2_static(&Tier2RunInput {
         paths: t2.paths,
-        ctx: t2.ctx,
+        pkg_map: t2.pkg_map,
         cfg: t2.cfg,
         graph: t2.graph,
         scope: t2.opts.scope,
         target_files: t2.target_files,
-        diff_lines_by_file: &diff_lines_by_file,
-        scip_lookup: scip_lookup.as_ref(),
+        diff_lines_by_file: t2.diff_lines_by_file,
+        scip_lookup: t2.scip_lookup,
     });
+    let mut deferred_swallow_diags = Vec::new();
     if t2.defer_slm_swallows {
-        tier2.retain(|d| d.rule_id != "RG-HACK-005");
+        let mut kept = Vec::with_capacity(tier2.len());
+        for d in tier2 {
+            if d.rule_id == "RG-HACK-005" {
+                deferred_swallow_diags.push(d);
+            } else {
+                kept.push(d);
+            }
+        }
+        tier2 = kept;
     }
     tier2.extend(dag_diags);
     tier2.sort_by_key(|d| (d.exit_code, d.file.clone(), d.line, d.rule_id.clone()));
-    tier2.first().map(|first| {
+    let fail = tier2.first().map(|first| {
         let code = exit_code_from_u8(first.exit_code);
         format_failure_output(t2.paths, t2.cfg, code, t2.opts.hook_exit_code, &tier2)
-    })
+    });
+    (fail, deferred_swallow_diags)
 }
 
-pub(super) fn load_optional_scip(
+fn load_optional_scip(
     paths: &WorkspacePaths,
     skip: bool,
     network: NetworkMode,
@@ -224,20 +298,25 @@ pub(super) fn run_review_mutants(
     paths: &WorkspacePaths,
     cfg: &RattleGateConfig,
     opts: &RattleReviewOptions,
+    base_ref: &str,
 ) -> Result<Result<MutationSummary, RattleRunOutput>, String> {
-    if opts.skip_mutants {
+    if opts.skip_mutants || !cfg.mutation().enabled_in_audit {
         return Ok(Ok(empty_mutation_summary()));
     }
+    let mult_hundredths = multiplier_to_hundredths(cfg.mutation().timeout_multiplier);
     let mut_res = compressor::run_mutants_summary(
         paths,
         &MutantsOptions {
             jobs: None,
             timeout_secs: 60,
+            timeout_multiplier_hundredths: mult_hundredths,
             max_mutants: 0,
             strict_tools: ToolStrictness::Lenient,
             strict_verify: StrictVerifyMode::Strict,
             network: opts.network,
             git_mode: GitMode::Auto,
+            base_ref: Some(base_ref.to_owned()),
+            flag_redundant_zero_kill_tests: cfg.mutation().flag_redundant_zero_kill_tests,
         },
         &cfg.mutant_exceptions,
     )
@@ -248,7 +327,7 @@ pub(super) fn run_review_mutants(
             stdout: "[RG-TEST-004] cargo-mutants:1:1: cargo-mutants not installed | fix: cargo install cargo-mutants or pass --skip-mutants\n".to_owned(),
         }));
     }
-    if mut_res.survived > 0 {
+    if mut_res.survived > 0 || mut_res.redundant_new_tests > 0 {
         return Ok(Err(RattleRunOutput {
             exit_code: RattleExitCode::MutationFailure.code(),
             stdout: mut_res.output,
@@ -259,6 +338,15 @@ pub(super) fn run_review_mutants(
         caught: mut_res.caught,
         excepted: mut_res.excepted,
         survived: mut_res.survived,
-        redundant_new_tests: 0,
+        redundant_new_tests: mut_res.redundant_new_tests,
     }))
+}
+
+fn multiplier_to_hundredths(mult: f64) -> Option<u32> {
+    if !mult.is_finite() || mult <= 0.0 {
+        return None;
+    }
+    let scaled = (mult * 100.0).round();
+    let clamped = scaled.clamp(10.0, 10_000.0);
+    format!("{clamped:.0}").parse::<u32>().ok()
 }

@@ -47,6 +47,10 @@ fn collect_items_facts(
                     .entry(name.clone())
                     .or_default()
                     .insert((crate_name.to_owned(), mod_stem.to_owned()));
+                let variants = facts.pub_enum_variants.entry(name.clone()).or_default();
+                for v in &en.variants {
+                    variants.insert(v.ident.to_string());
+                }
                 if attrs_have_derive_named(&en.attrs, &["Error"]) {
                     facts.thiserror_enums.insert(name.clone());
                 }
@@ -203,6 +207,7 @@ pub(super) struct CohesionCheckCtx<'a> {
     pub(super) facts: &'a RattleWorkspaceFacts,
     pub(super) in_tcb: bool,
     pub(super) role: LayerRole,
+    pub(super) scip_enums: Option<&'a super::ScipEnumMap>,
 }
 
 pub(super) fn check_file_cohesion(ctx: &CohesionCheckCtx<'_>, out: &mut Vec<RattleDiagnostic>) {
@@ -228,6 +233,7 @@ pub(super) fn check_file_cohesion(ctx: &CohesionCheckCtx<'_>, out: &mut Vec<Ratt
             cfg: ctx.cfg,
             facts: ctx.facts,
             role: ctx.role,
+            scip_enums: ctx.scip_enums,
         },
         out,
     );

@@ -8,14 +8,16 @@ use crate::compressor::{self, FastOptions};
 use crate::scaffold::{self, ScaffoldMode};
 use crate::vcs::{self, WorkspaceContext};
 use crate::workspace::{
-    AgentEnv, ArtifactPersistence, PrivilegedAction, WorkspacePaths, strip_windows_verbatim_prefix,
+    AgentEnv, ArtifactPersistence, PrivilegedAction, TerminalMode, WorkspacePaths,
+    strip_windows_verbatim_prefix,
 };
 
 use super::analysis_args::{AuditArgs, DenyArgs, FastArgs, VerifyArgs};
 use super::args::{BoundaryArgs, Command, InitArgs};
 use super::rattle_cmd::rattle_out;
 use super::{
-    intel_cmd, rattle_check_cmd, rattle_cmd, rattle_review_cmd, rattle_trust_cmd, scan_cmd,
+    intel_cmd, rattle_check_cmd, rattle_cmd, rattle_review_cmd, rattle_trust_cmd, report_cmd,
+    scan_cmd,
 };
 
 pub(super) struct GlobalCliOpts<'a> {
@@ -24,6 +26,7 @@ pub(super) struct GlobalCliOpts<'a> {
     pub(super) baseline: Option<PathBuf>,
     pub(super) offline: bool,
     pub(super) stateless: bool,
+    pub(super) terminal_mode: TerminalMode,
 }
 
 pub(super) struct CommandOutput {
@@ -65,9 +68,18 @@ struct InitSummary {
 }
 
 pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> CommandOutput {
-    if let Command::Scan(scan_args) = command {
-        return dispatch_scan(opts, scan_args);
+    match command {
+        Command::Scan(a) => dispatch_standalone(opts, a.path.as_deref(), a.no_cache(), |p| {
+            scan_cmd::run_scan(p, a, opts.offline).map(|o| (o.exit_code, o.stdout))
+        }),
+        Command::Report(a) => dispatch_standalone(opts, a.path.as_deref(), a.no_cache(), |p| {
+            report_cmd::run_report(p, a, opts.offline).map(|o| (o.exit_code, o.stdout))
+        }),
+        _ => dispatch_workspace_cmd(opts, command),
     }
+}
+
+fn dispatch_workspace_cmd(opts: &GlobalCliOpts<'_>, command: &Command) -> CommandOutput {
     let resolved_cfg = resolve_cli_optional_path(opts.root, opts.config.clone());
     let resolved_base = resolve_cli_optional_path(opts.root, opts.baseline.clone());
     let mut paths = match WorkspacePaths::new(opts.root, resolved_cfg) {
@@ -89,7 +101,9 @@ pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> Com
 
     let agent_env = AgentEnv::from_process_env();
     match command {
-        Command::Scan(_) => err_output("error: unreachable scan dispatch"),
+        Command::Scan(_) | Command::Report(_) => {
+            err_output("error: unreachable standalone dispatch")
+        }
         Command::Infer(args) => {
             match intel_cmd::run_infer_cmd(&paths, args, agent_env, opts.offline) {
                 Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
@@ -131,7 +145,7 @@ pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> Com
             CommandOutput::from_parts(rattle_out(rattle_cmd::run_spec_lock_cmd(&paths, args)))
         }
         Command::TrustLock(args) => CommandOutput::from_parts(rattle_out(
-            rattle_trust_cmd::run_trust_lock_cmd(&paths, args, agent_env),
+            rattle_trust_cmd::run_trust_lock_cmd(&paths, args, agent_env, opts.terminal_mode),
         )),
         Command::Review(args) => CommandOutput::from_parts(rattle_out(
             rattle_review_cmd::run_review_cmd(&paths, args, opts.offline),
@@ -140,30 +154,34 @@ pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> Com
     }
 }
 
-fn dispatch_scan(opts: &GlobalCliOpts<'_>, scan_args: &scan_cmd::ScanArgs) -> CommandOutput {
-    let target_root = scan_args.path.as_deref().unwrap_or(opts.root);
-    let resolved_cfg = resolve_cli_optional_path(target_root, opts.config.clone());
-    let resolved_base = resolve_cli_optional_path(target_root, opts.baseline.clone());
-    let cache_mode = if opts.stateless || scan_args.no_cache() {
+fn dispatch_standalone(
+    opts: &GlobalCliOpts<'_>,
+    explicit_root: Option<&Path>,
+    stateless: bool,
+    run: impl FnOnce(&WorkspacePaths) -> Result<(u8, String), String>,
+) -> CommandOutput {
+    let target_root = explicit_root.unwrap_or(opts.root);
+    let cache = if opts.stateless || stateless {
         ArtifactPersistence::Stateless
     } else {
         ArtifactPersistence::ExternalCache
     };
-    let paths =
-        match WorkspacePaths::standalone(target_root, resolved_cfg, resolved_base, cache_mode) {
-            Ok(p) => p,
-            Err(err) => {
-                return err_output(&format!(
-                    "error: invalid workspace root {}: {err}",
-                    target_root.display()
-                ));
-            }
-        };
+    let resolved_cfg = resolve_cli_optional_path(target_root, opts.config.clone());
+    let resolved_base = resolve_cli_optional_path(target_root, opts.baseline.clone());
+    let paths = match WorkspacePaths::standalone(target_root, resolved_cfg, resolved_base, cache) {
+        Ok(p) => p,
+        Err(err) => {
+            return err_output(&format!(
+                "error: invalid workspace root {}: {err}",
+                target_root.display()
+            ));
+        }
+    };
     if let Some(err) = validate_explicit_files(&paths) {
         return err;
     }
-    match scan_cmd::run_scan(&paths, scan_args, opts.offline) {
-        Ok(out) => CommandOutput::new(out.exit_code, out.stdout, String::new()),
+    match run(&paths) {
+        Ok((code, stdout)) => CommandOutput::new(code, stdout, String::new()),
         Err(msg) => err_output(&msg),
     }
 }

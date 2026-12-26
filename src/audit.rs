@@ -17,6 +17,7 @@ mod rm_signals;
 mod shotgun;
 mod signals;
 pub mod slm_sidecar;
+pub mod standalone_report;
 mod survivability_signals;
 mod triangle_filter;
 mod truncate_flow;

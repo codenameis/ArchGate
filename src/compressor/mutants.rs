@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::graph::WorkspaceGraph;
-use crate::policy::FileRole;
 
 use super::MutantRunSummary;
+use super::mutants_log::{diff_intersects_prod_fn_body, extract_killing_tests_from_log};
 use super::scope::StrictVerifyMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -39,6 +39,12 @@ pub struct MutantOutcome {
     pub line: usize,
     pub status: MutantStatus,
     pub package: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MutantOutcomeWithKillers {
+    pub(super) outcome: MutantOutcome,
+    pub(super) killed_by_tests: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +81,16 @@ pub fn is_mutant_excepted(outcome: &MutantOutcome, exceptions: &[MutantException
 }
 
 pub fn parse_mutants_outcomes_json(raw: &str) -> Result<Vec<MutantOutcome>, serde_json::Error> {
+    Ok(parse_mutants_outcomes_json_with_logs(raw, None)?
+        .into_iter()
+        .map(|item| item.outcome)
+        .collect())
+}
+
+pub(super) fn parse_mutants_outcomes_json_with_logs(
+    raw: &str,
+    mutants_out_dir: Option<&std::path::Path>,
+) -> Result<Vec<MutantOutcomeWithKillers>, serde_json::Error> {
     let root: Value = serde_json::from_str(raw)?;
     let items = if let Some(arr) = root.get("outcomes").and_then(Value::as_array) {
         arr.as_slice()
@@ -86,8 +102,24 @@ pub fn parse_mutants_outcomes_json(raw: &str) -> Result<Vec<MutantOutcome>, serd
 
     let mut out = Vec::new();
     for entry in items {
-        if let Some(parsed) = parse_single_outcome(entry) {
-            out.push(parsed);
+        if let Some(outcome) = parse_single_outcome(entry) {
+            let mut killed_by_tests = extract_inline_killed_by(entry);
+            if outcome.status == MutantStatus::Caught
+                && killed_by_tests.is_empty()
+                && let Some(dir) = mutants_out_dir
+                && let Some(log_rel) = entry.get("log_path").and_then(Value::as_str)
+            {
+                let direct = dir.join(log_rel);
+                let nested = dir.join("mutants.out").join(log_rel);
+                let log_file = if direct.is_file() { direct } else { nested };
+                if let Ok(log_text) = std::fs::read_to_string(log_file) {
+                    killed_by_tests = extract_killing_tests_from_log(&log_text);
+                }
+            }
+            out.push(MutantOutcomeWithKillers {
+                outcome,
+                killed_by_tests,
+            });
         }
     }
     Ok(out)
@@ -161,6 +193,18 @@ fn parse_single_outcome(entry: &Value) -> Option<MutantOutcome> {
     })
 }
 
+fn extract_inline_killed_by(entry: &Value) -> BTreeSet<String> {
+    entry
+        .get("killed_by")
+        .and_then(Value::as_array)
+        .map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+}
+
 fn extract_function_name(val: &Value) -> Option<String> {
     if let Some(s) = val.as_str() {
         return Some(s.to_owned());
@@ -178,119 +222,6 @@ fn parse_status(raw: &str) -> Option<MutantStatus> {
         "unviable" => Some(MutantStatus::Unviable),
         _ => None,
     }
-}
-
-#[must_use]
-pub fn diff_intersects_prod_fn_body(diff: &str, graph: &WorkspaceGraph) -> bool {
-    let touched = collect_touched_code_lines(diff);
-    for (file, lines) in touched {
-        let Some(analyzed) = graph.files.get(&file) else {
-            continue;
-        };
-        if analyzed.role != FileRole::Prod {
-            continue;
-        }
-        for span in &analyzed.summary.fn_spans {
-            if span.is_test {
-                continue;
-            }
-            if lines
-                .iter()
-                .any(|&ln| ln >= span.start_line && ln <= span.end_line)
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn collect_touched_code_lines(diff: &str) -> BTreeMap<String, BTreeSet<usize>> {
-    let mut map: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
-    let mut current_file: Option<String> = None;
-    let mut old_line = 0usize;
-    let mut new_line = 0usize;
-
-    for raw_line in diff.lines() {
-        if let Some(plus_path) = raw_line.strip_prefix("+++ ") {
-            let trimmed = plus_path.trim().trim_matches('"');
-            if trimmed == "/dev/null" {
-                continue;
-            }
-            let norm = trimmed.strip_prefix("b/").unwrap_or(trimmed);
-            current_file = Some(normalize_path(norm));
-            continue;
-        }
-        if raw_line.starts_with("--- ") {
-            if let Some(minus_path) = raw_line.strip_prefix("--- ") {
-                let trimmed = minus_path.trim().trim_matches('"');
-                if trimmed != "/dev/null" {
-                    let norm = trimmed.strip_prefix("a/").unwrap_or(trimmed);
-                    current_file = Some(normalize_path(norm));
-                }
-            }
-            continue;
-        }
-        if let Some((o_start, n_start)) = parse_hunk_starts(raw_line) {
-            old_line = o_start;
-            new_line = n_start;
-            continue;
-        }
-        let Some(ref rel) = current_file else {
-            continue;
-        };
-        if let Some(added) = raw_line.strip_prefix('+') {
-            if is_executable_code_line(added) {
-                map.entry(rel.clone()).or_default().insert(new_line);
-            }
-            new_line += 1;
-        } else if let Some(removed) = raw_line.strip_prefix('-') {
-            if is_executable_code_line(removed) {
-                map.entry(rel.clone()).or_default().insert(old_line);
-            }
-            old_line += 1;
-        } else if raw_line.starts_with(' ') {
-            old_line += 1;
-            new_line += 1;
-        }
-    }
-    map
-}
-
-fn parse_hunk_starts(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let (old_part, after_space) = rest.split_once(" +")?;
-    let (new_part, _) = after_space.split_once(" @@")?;
-    let old_start = old_part
-        .split_once(',')
-        .map_or(old_part, |(s, _)| s)
-        .parse::<usize>()
-        .ok()?;
-    let new_start = new_part
-        .split_once(',')
-        .map_or(new_part, |(s, _)| s)
-        .parse::<usize>()
-        .ok()?;
-    Some((old_start, new_start))
-}
-
-fn is_executable_code_line(line_body: &str) -> bool {
-    let trimmed = line_body.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("/*")
-        || trimmed.starts_with("*/")
-        || trimmed.starts_with("use ")
-        || trimmed.starts_with("pub use ")
-    {
-        return false;
-    }
-    if let Some(after_star) = trimmed.strip_prefix('*')
-        && (after_star.is_empty() || after_star.starts_with(' ') || after_star.starts_with('/'))
-    {
-        return false;
-    }
-    true
 }
 
 #[must_use]
@@ -424,6 +355,8 @@ pub(super) fn summarize_mutant_outcomes(
         caught,
         excepted,
         survived,
+        redundant_new_tests: 0,
+        redundant_diagnostics: Vec::new(),
         output,
     }
 }

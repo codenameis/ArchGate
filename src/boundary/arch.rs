@@ -91,6 +91,16 @@ pub(super) fn check_arch_and_ddd(input: &ArchCheckInput<'_>) -> Vec<Diagnostic> 
         },
         &mut diagnostics,
     );
+    super::api_boundary::check_pub_api_leaks(
+        &super::api_boundary::ApiLeakInput {
+            policy: input.policy,
+            graph: input.graph,
+            pkgs: &pkgs,
+            file_map: &file_map,
+            scope_files: input.scope_files,
+        },
+        &mut diagnostics,
+    );
     diagnostics
 }
 
@@ -310,6 +320,7 @@ fn inspect_file_use_edges(ctx: &mut UseCheckCtx<'_>) {
         .map(|d| d.name.as_str())
         .collect();
 
+    let mut reported = BTreeSet::new();
     for edge in &ctx.analyzed.summary.use_edges {
         if edge.in_test_context || edge.segments.is_empty() {
             continue;
@@ -336,6 +347,7 @@ fn inspect_file_use_edges(ctx: &mut UseCheckCtx<'_>) {
             let target_comp = target_mod.split("::").next().unwrap_or(&target_mod);
             if let Some(sz) = ctx.src_zone
                 && let Some(dz) = resolve_zone(ctx.policy, &ctx.pkg.name, target_comp)
+                && reported.insert((line, target_comp.to_owned()))
             {
                 check_zone_transition(
                     &ZoneTransitionLoc {
@@ -351,8 +363,7 @@ fn inspect_file_use_edges(ctx: &mut UseCheckCtx<'_>) {
             }
             continue;
         }
-
-        if ctx.in_scope {
+        if ctx.in_scope && reported.insert((line, edge.root_segment.clone())) {
             check_external_use_edge(ctx, edge.root_segment.as_str(), line);
         }
     }
@@ -515,5 +526,94 @@ mod tests {
         );
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule_id, "ARCH-001");
+    }
+
+    fn test_zone(name: &str, profile: ZoneProfile, allow: &[&str]) -> ZoneConfig {
+        ZoneConfig {
+            name: name.to_owned(),
+            profile,
+            modules: vec![name.to_owned()],
+            crates: Vec::new(),
+            allow_depends_on: allow.iter().map(|s| (*s).to_owned()).collect(),
+            forbid_crates: Vec::new(),
+            allow_intra_zone: true,
+            allow_unsafe: false,
+        }
+    }
+
+    #[test]
+    fn inline_full_path_in_pattern_triggers_zone_violation_once() {
+        use super::{ArchCheckInput, check_arch_and_ddd};
+        use crate::graph::{AnalyzedFile, WorkspaceGraph, parse_local_ast_summary};
+        use crate::policy::{BoundariesPolicy, FileRole};
+        use std::collections::BTreeMap;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"inl\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        let domain_src = "pub fn check_state(val: i32) -> bool {\n    let _ = val;\n    if let crate::infra::State::Ready = crate::infra::current() { return true; }\n    false\n}\npub fn match_pat<T>(v: T) -> bool {\n    if let crate::infra::Payload { .. } = v { return true; }\n    false\n}\n#[cfg(test)]\nmod tests { #[test] fn t() { let _ = crate::infra::current(); } }\n";
+        let sources = [
+            ("src/lib.rs", "pub mod domain;\npub mod infra;\n"),
+            ("src/domain.rs", domain_src),
+            (
+                "src/infra.rs",
+                "pub enum State { Ready }\npub struct Payload { pub n: i32 }\npub fn current() -> State { State::Ready }\n",
+            ),
+        ];
+        let files: BTreeMap<_, _> = sources
+            .into_iter()
+            .map(|(rel, src)| {
+                std::fs::write(tmp.path().join(rel), src).unwrap();
+                let af = AnalyzedFile {
+                    rel_path: rel.to_owned(),
+                    sha256: String::new(),
+                    role: FileRole::Prod,
+                    summary: parse_local_ast_summary(src).unwrap(),
+                };
+                (rel.to_owned(), af)
+            })
+            .collect();
+        let graph = WorkspaceGraph {
+            files,
+            cache_hits: 0,
+            cache_misses: 0,
+        };
+        let metadata = cargo_metadata::MetadataCommand::new()
+            .manifest_path(tmp.path().join("Cargo.toml"))
+            .no_deps()
+            .exec()
+            .unwrap();
+        let policy = BoundariesPolicy {
+            policy_mode: crate::policy::PolicyMode::default(),
+            allow_prelude_glob: true,
+            allow_mod_rs: false,
+            receipt_extra_globs: Vec::new(),
+            zones: vec![
+                test_zone("domain", ZoneProfile::DomainModel, &[]),
+                test_zone("infra", ZoneProfile::Application, &["domain"]),
+            ],
+            decisions: Vec::new(),
+            waivers: Vec::new(),
+            zone_governance: BTreeMap::new(),
+        };
+        let diags = check_arch_and_ddd(&ArchCheckInput {
+            root: tmp.path(),
+            metadata: &metadata,
+            policy: &policy,
+            graph: &graph,
+            scope_files: None,
+        });
+        let hits: Vec<_> = diags
+            .iter()
+            .filter(|d| {
+                d.rule_id == "ARCH-001" && d.message.contains("cannot depend on zone `infra`")
+            })
+            .collect();
+        assert_eq!(hits.len(), 2, "{diags:?}");
     }
 }

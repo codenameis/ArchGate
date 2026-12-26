@@ -1,3 +1,4 @@
+mod boundary_facts;
 mod dual_loc;
 mod evasion_facts;
 mod extract;
@@ -38,12 +39,13 @@ use crate::workspace::{
 
 pub use extract::parse_local_ast_summary;
 pub use summary::{
-    DeadSilencerFact, DirectCallFact, FileContentKind, FnEffectsFact, FnMutProfile, FnSpan,
-    FsWriteCallFact, HelperShatteringMetric, LocalAstSummary, ModDecl, MutationEventFact,
-    ProdFnFact, ProdItemKindFact, PubStructField, ReexportEntry, RestrictedPubSymbol,
-    ReturnTypeKind, RuleViolation, SansIoFact, SelfReceiverKind, StructuralExpectFact,
-    TestAstLockFact, TestOnlyImportFact, TupleSmuggleFact, TypeMutSummary, UnderscoreUseFact,
-    UnsafeDocStatus, UnsafeSurfaceFact, UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
+    BoundaryWrapperKind, DeadSilencerFact, DirectCallFact, FileContentKind, FnEffectsFact,
+    FnMutProfile, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary, ModDecl,
+    MutationEventFact, ProdFnFact, ProdItemKindFact, PubApiTypeRef, PubBoundaryWrapperFact,
+    PubPassThroughFact, PubStructField, ReexportEntry, RestrictedPubSymbol, ReturnTypeKind,
+    RuleViolation, SansIoFact, SelfReceiverKind, StructuralExpectFact, TestAstLockFact,
+    TestOnlyImportFact, TupleSmuggleFact, TypeMutSummary, UnderscoreUseFact, UnsafeDocStatus,
+    UnsafeSurfaceFact, UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
 };
 
 #[derive(Debug, Error)]
@@ -72,7 +74,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 11;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {

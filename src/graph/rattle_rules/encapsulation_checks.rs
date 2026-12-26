@@ -20,6 +20,7 @@ pub(super) struct EncapCheckInput<'a> {
     pub(super) cfg: &'a RattleGateConfig,
     pub(super) facts: &'a RattleWorkspaceFacts,
     pub(super) role: LayerRole,
+    pub(super) scip_enums: Option<&'a super::ScipEnumMap>,
 }
 
 pub(super) fn check_struct_fields_and_enums(
@@ -48,6 +49,8 @@ pub(super) fn check_struct_fields_and_enums(
         facts: input.facts,
         aliases: &aliases,
         glob_enums: &glob_enums,
+        scip_enums: input.scip_enums,
+        in_branch_pat_depth: 0,
         out,
     }
     .visit_file(input.ast);
@@ -165,31 +168,62 @@ struct EnumBranchVisitor<'a> {
     facts: &'a RattleWorkspaceFacts,
     aliases: &'a BTreeMap<String, String>,
     glob_enums: &'a BTreeMap<String, String>,
+    scip_enums: Option<&'a super::ScipEnumMap>,
+    in_branch_pat_depth: usize,
     out: &'a mut Vec<RattleDiagnostic>,
 }
 
 impl EnumBranchVisitor<'_> {
-    fn check_pat(&mut self, pat: &Pat) {
-        let path_opt = match pat {
-            Pat::TupleStruct(ts) => Some(&ts.path),
-            Pat::Struct(ps) => Some(&ps.path),
-            Pat::Path(pp) => Some(&pp.path),
-            _ => None,
+    fn lookup_scip_enum(&self, line: usize, col: usize) -> Option<(String, String)> {
+        self.scip_enums
+            .and_then(|map| map.get(&(line, col)).or_else(|| map.get(&(line, col + 1))))
+            .cloned()
+    }
+
+    fn resolve_pat_target(&self, pat: &Pat) -> Option<(usize, usize, Option<String>, String)> {
+        if let Pat::Ident(pi) = pat {
+            if pi.by_ref.is_some() || pi.mutability.is_some() || pi.subpat.is_some() {
+                return None;
+            }
+            let start = pi.ident.span().start();
+            let (line, col) = (start.line, start.column);
+            if let Some((sm, en)) = self.lookup_scip_enum(line, col) {
+                return Some((line, col, Some(sm), en));
+            }
+            if self.in_branch_pat_depth == 0 || self.glob_enums.is_empty() {
+                return None;
+            }
+            let matched = self.disambiguate_glob_enum(&pi.ident.to_string())?;
+            return Some((line, col, None, matched));
+        }
+        let path = match pat {
+            Pat::TupleStruct(ts) => &ts.path,
+            Pat::Struct(ps) => &ps.path,
+            Pat::Path(pp) => &pp.path,
+            _ => return None,
         };
-        let Some(path) = path_opt else {
-            return;
-        };
-        let raw_enum = if path.segments.len() >= 2 {
-            let Some(enum_seg) = path.segments.iter().rev().nth(1) else {
-                return;
-            };
+        let start = path.span().start();
+        let (line, col) = (start.line, start.column);
+        if let Some((sm, en)) = self.lookup_scip_enum(line, col) {
+            return Some((line, col, Some(sm), en));
+        }
+        if path.segments.len() >= 2 {
+            let enum_seg = path.segments.iter().rev().nth(1)?;
             let raw = enum_seg.ident.to_string();
-            self.aliases.get(&raw).cloned().unwrap_or(raw)
-        } else if path.segments.len() == 1
-            && let Some(first_glob) = self.glob_enums.keys().next()
+            let resolved = self.aliases.get(&raw).cloned().unwrap_or(raw);
+            return Some((line, col, None, resolved));
+        }
+        if path.segments.len() == 1
+            && let Some(var_seg) = path.segments.first()
         {
-            first_glob.clone()
-        } else {
+            let matched = self.disambiguate_glob_enum(&var_seg.ident.to_string())?;
+            return Some((line, col, None, matched));
+        }
+        None
+    }
+
+    fn check_pat(&mut self, pat: &Pat) {
+        let Some((line, col, scip_mod_opt, raw_enum)) = self.resolve_pat_target(pat) else {
             return;
         };
         if STD_OPEN_ENUMS.contains(&raw_enum.as_str())
@@ -201,9 +235,23 @@ impl EnumBranchVisitor<'_> {
         let Some(def_sites) = self.facts.pub_enums.get(&raw_enum) else {
             return;
         };
-        let same_vertical = def_sites
-            .iter()
-            .any(|(dc, dm)| dc == self.crate_name && is_vertical_ancestor(self.caller_mod, dm));
+        let same_vertical = if let Some(sm) = &scip_mod_opt {
+            def_sites.iter().any(|(dc, dm)| {
+                let expected_full = format!("{dc}::{dm}");
+                let expected_alt = if dm == "lib" || dm == "main" {
+                    dc.as_str()
+                } else {
+                    expected_full.as_str()
+                };
+                dc == self.crate_name
+                    && (sm == &expected_full || sm == expected_alt)
+                    && is_vertical_ancestor(self.caller_mod, dm)
+            })
+        } else {
+            def_sites
+                .iter()
+                .any(|(dc, dm)| dc == self.crate_name && is_vertical_ancestor(self.caller_mod, dm))
+        };
         if !same_vertical {
             let display_mod = def_sites.iter().next().map_or("?", |(_, m)| m.as_str());
             push_diag(
@@ -212,13 +260,27 @@ impl EnumBranchVisitor<'_> {
                     rule_id: "RG-COH-004",
                     exit_code: RattleExitCode::ArchOrAntipattern.code(),
                     file: self.rel_path,
-                    line: path.span().start().line,
-                    col: path.span().start().column + 1,
+                    line,
+                    col: col + 1,
                 },
                 format!("external branching on domain enum '{raw_enum}' outside '{display_mod}'"),
                 format!("delegate behavior to a method on 'impl {raw_enum}'"),
             );
         }
+    }
+
+    fn disambiguate_glob_enum(&self, variant_ident: &str) -> Option<String> {
+        let mut hits = self.glob_enums.keys().filter(|enum_name| {
+            self.facts
+                .pub_enum_variants
+                .get(*enum_name)
+                .is_some_and(|vars| vars.contains(variant_ident))
+        });
+        let first = hits.next()?;
+        if hits.next().is_some() {
+            return None;
+        }
+        Some(first.clone())
     }
 }
 
@@ -228,6 +290,21 @@ impl<'ast> Visit<'ast> for EnumBranchVisitor<'_> {
             return;
         }
         visit::visit_item_mod(self, node);
+    }
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.in_branch_pat_depth += 1;
+        self.visit_pat(&node.pat);
+        self.in_branch_pat_depth = self.in_branch_pat_depth.saturating_sub(1);
+        if let Some((_, guard)) = &node.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&node.body);
+    }
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        self.in_branch_pat_depth += 1;
+        self.visit_pat(&node.pat);
+        self.in_branch_pat_depth = self.in_branch_pat_depth.saturating_sub(1);
+        self.visit_expr(&node.expr);
     }
     fn visit_pat(&mut self, node: &'ast Pat) {
         self.check_pat(node);

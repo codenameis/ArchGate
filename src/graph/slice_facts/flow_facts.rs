@@ -4,8 +4,6 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Block, Expr, Signature, Stmt};
 
-use super::NumberedCodeSlice;
-
 const OPTION_METHODS: [&str; 44] = [
     "get",
     "get_mut",
@@ -260,53 +258,6 @@ fn collect_returns_idents(block: &Block, out: &mut BTreeSet<String>) {
         fn visit_expr_closure(&mut self, _node: &'ast syn::ExprClosure) {}
     }
     RetIdV(out).visit_block(block);
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct SliceWindow {
-    pub(super) fn_start: usize,
-    pub(super) fn_end: usize,
-    pub(super) target_line: usize,
-    pub(super) max_lines: usize,
-}
-
-pub(super) fn build_centered_slice(
-    rel_path: &str,
-    lines: &[&str],
-    win: SliceWindow,
-) -> NumberedCodeSlice {
-    let SliceWindow {
-        fn_start,
-        fn_end,
-        target_line,
-        max_lines,
-    } = win;
-    let total = lines.len().max(1);
-    let s = fn_start.max(1).min(total);
-    let e = fn_end.min(total).max(s);
-    if e.saturating_sub(s) < max_lines {
-        return build_slice_range(rel_path, lines, s, e);
-    }
-    let half = max_lines / 2;
-    let clamped_target = target_line.clamp(s, e);
-    let win_start = clamped_target.saturating_sub(half).max(s);
-    let win_end = (win_start + max_lines.saturating_sub(1)).min(e);
-    let adj_start = win_end.saturating_sub(max_lines.saturating_sub(1)).max(s);
-    build_slice_range(rel_path, lines, adj_start, win_end)
-}
-
-fn build_slice_range(rel_path: &str, lines: &[&str], s: usize, e: usize) -> NumberedCodeSlice {
-    let rendered: Vec<String> = (s..=e)
-        .filter_map(|ln| lines.get(ln - 1).map(|txt| format!("{ln}: {txt}")))
-        .collect();
-    let line_count = rendered.len();
-    NumberedCodeSlice {
-        file: rel_path.to_owned(),
-        start_line: s,
-        end_line: e,
-        line_count,
-        numbered_code: rendered.join("\n"),
-    }
 }
 
 pub(in crate::graph) fn is_mutating_method(m: &str) -> bool {

@@ -1,114 +1,32 @@
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
-use thiserror::Error;
+use crate::policy::{self, BoundariesPolicy, NetworkMode, ToolStrictness};
+use crate::vcs::{self, GitMode, WorkspaceContext};
+use crate::workspace::{self, WorkspacePaths, summarize_packages};
 
-use crate::graph::GraphError;
-use crate::policy::{self, BoundariesPolicy, NetworkMode, PolicyError, ToolStrictness};
-use crate::vcs::{self, GitMode, VcsError, WorkspaceContext};
-use crate::workspace::{self, WorkspaceError, WorkspacePaths, summarize_packages};
-
-use super::mutants::{MutantOutcome, MutantStatus, parse_mutants_outcomes_json};
-
+use super::mutants::{
+    MutantOutcomeWithKillers, MutantStatus, parse_mutants_outcomes_json_with_logs,
+};
+use super::options::CompressorError;
 use super::scope::{
     CargoScope, ScopeInput, ScopeKind, StrictVerifyMode, WorkspaceScopeMode,
     append_mutants_offline_args, compress_ast_grep_json, resolve_cargo_scope,
 };
 
-#[derive(Debug, Error)]
-pub enum CompressorError {
-    #[error("compressor I/O error at {path}: {source}")]
-    Io {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(transparent)]
-    Workspace(#[from] WorkspaceError),
-    #[error(transparent)]
-    Vcs(#[from] VcsError),
-    #[error(transparent)]
-    Policy(#[from] PolicyError),
-    #[error(transparent)]
-    Graph(#[from] GraphError),
-    #[error("cargo metadata failed: {0}")]
-    Metadata(#[from] cargo_metadata::Error),
-    #[error("glob error: {0}")]
-    Glob(#[from] globset::Error),
-    #[error("TOML error: {0}")]
-    Toml(#[from] toml::de::Error),
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("cargo mutants --list failed (status {status:?}): {output}")]
-    MutantsListFailed { status: Option<i32>, output: String },
-    #[error("cargo mutants did not produce outcomes.json at {path}: {stderr}")]
-    MutantsOutputMissing { path: PathBuf, stderr: String },
-    #[error("command `{cmd}` failed to start: {source}")]
-    Spawn {
-        cmd: String,
-        #[source]
-        source: std::io::Error,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FastOptions {
-    pub max_issues: usize,
-    pub scope_mode: WorkspaceScopeMode,
-    pub git_mode: GitMode,
-    pub strict_tools: ToolStrictness,
-    pub network: NetworkMode,
-    pub enable_ast_grep: bool,
-}
-
-impl Default for FastOptions {
-    fn default() -> Self {
-        Self {
-            max_issues: 12,
-            scope_mode: WorkspaceScopeMode::DiffDirty,
-            git_mode: GitMode::Auto,
-            strict_tools: ToolStrictness::Lenient,
-            network: NetworkMode::Offline,
-            enable_ast_grep: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifyOptions {
-    pub max_issues: usize,
-    pub max_fail_lines: usize,
-    pub max_assert_chars: usize,
-    pub scope_mode: WorkspaceScopeMode,
-    pub git_mode: GitMode,
-    pub strict_tools: ToolStrictness,
-    pub network: NetworkMode,
-}
-
-impl Default for VerifyOptions {
-    fn default() -> Self {
-        Self {
-            max_issues: 12,
-            max_fail_lines: 15,
-            max_assert_chars: 200,
-            scope_mode: WorkspaceScopeMode::DiffDirty,
-            git_mode: GitMode::Auto,
-            strict_tools: ToolStrictness::Lenient,
-            network: NetworkMode::Offline,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutantsOptions {
     pub jobs: Option<usize>,
     pub timeout_secs: u64,
+    pub timeout_multiplier_hundredths: Option<u32>,
     pub max_mutants: usize,
     pub strict_tools: ToolStrictness,
     pub strict_verify: StrictVerifyMode,
     pub network: NetworkMode,
     pub git_mode: GitMode,
+    pub base_ref: Option<String>,
+    pub flag_redundant_zero_kill_tests: bool,
 }
 
 impl Default for MutantsOptions {
@@ -116,35 +34,16 @@ impl Default for MutantsOptions {
         Self {
             jobs: None,
             timeout_secs: 60,
+            timeout_multiplier_hundredths: None,
             max_mutants: 0,
             strict_tools: ToolStrictness::Lenient,
             strict_verify: StrictVerifyMode::Lenient,
             network: NetworkMode::Offline,
             git_mode: GitMode::Auto,
+            base_ref: None,
+            flag_redundant_zero_kill_tests: false,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DenyOptions {
-    pub strict_tools: ToolStrictness,
-    pub network: NetworkMode,
-}
-
-impl Default for DenyOptions {
-    fn default() -> Self {
-        Self {
-            strict_tools: ToolStrictness::Lenient,
-            network: NetworkMode::Offline,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompressorResult {
-    pub exit_code: u8,
-    pub output: String,
-    pub skipped_tools: Vec<String>,
 }
 
 pub(super) fn resolve_context_with_ctx(
@@ -250,21 +149,28 @@ pub(super) fn execute_mutants_cmd(
     ctx: &MutantsRunCtx<'_>,
     out_dir: &Path,
     retry_filter: Option<&str>,
-) -> Result<Vec<MutantOutcome>, CompressorError> {
-    execute_mutants_with(
-        ctx.diff_path,
-        out_dir,
-        ctx.opts,
-        retry_filter,
-        |base_args| {
-            if ctx.packages.is_empty() {
-                return run_cmd_owned(ctx.paths, "cargo", base_args, None);
-            }
-            let mut args = base_args.to_vec();
-            append_mutants_package_args(&mut args, ctx.packages);
-            run_cmd_owned(ctx.paths, "cargo", &args, None)
-        },
-    )
+) -> Result<Vec<MutantOutcomeWithKillers>, CompressorError> {
+    let run_cargo = |base_args: &[String]| {
+        if ctx.packages.is_empty() {
+            return run_cmd_owned(ctx.paths, "cargo", base_args, None);
+        }
+        let mut args = base_args.to_vec();
+        append_mutants_package_args(&mut args, ctx.packages);
+        run_cmd_owned(ctx.paths, "cargo", &args, None)
+    };
+    if ctx.opts.flag_redundant_zero_kill_tests {
+        execute_mutants_with_killers(ctx.diff_path, out_dir, ctx.opts, retry_filter, run_cargo)
+    } else {
+        Ok(
+            execute_mutants_with(ctx.diff_path, out_dir, ctx.opts, retry_filter, run_cargo)?
+                .into_iter()
+                .map(|outcome| MutantOutcomeWithKillers {
+                    outcome,
+                    killed_by_tests: std::collections::BTreeSet::new(),
+                })
+                .collect(),
+        )
+    }
 }
 
 fn execute_mutants_with<F>(
@@ -272,8 +178,26 @@ fn execute_mutants_with<F>(
     out_dir: &Path,
     opts: &MutantsOptions,
     retry_filter: Option<&str>,
+    run_cargo: F,
+) -> Result<Vec<super::mutants::MutantOutcome>, CompressorError>
+where
+    F: FnMut(&[String]) -> Result<Output, CompressorError>,
+{
+    Ok(
+        execute_mutants_with_killers(diff_path, out_dir, opts, retry_filter, run_cargo)?
+            .into_iter()
+            .map(|item| item.outcome)
+            .collect(),
+    )
+}
+
+fn execute_mutants_with_killers<F>(
+    diff_path: &Path,
+    out_dir: &Path,
+    opts: &MutantsOptions,
+    retry_filter: Option<&str>,
     mut run_cargo: F,
-) -> Result<Vec<MutantOutcome>, CompressorError>
+) -> Result<Vec<MutantOutcomeWithKillers>, CompressorError>
 where
     F: FnMut(&[String]) -> Result<Output, CompressorError>,
 {
@@ -361,7 +285,12 @@ fn build_mutants_cmd_args(
     args.extend(["mutants", "--in-diff"].map(str::to_owned));
     args.push(diff_path.to_string_lossy().into_owned());
     args.extend(["-o".to_owned(), out_dir.to_string_lossy().into_owned()]);
-    args.extend(["--timeout".to_owned(), opts.timeout_secs.to_string()]);
+    if let Some(mult_h) = opts.timeout_multiplier_hundredths {
+        args.push("--timeout-multiplier".to_owned());
+        args.push(format!("{}.{:02}", mult_h / 100, mult_h % 100));
+    } else {
+        args.extend(["--timeout".to_owned(), opts.timeout_secs.to_string()]);
+    }
     if retry_filter.is_some() {
         args.extend(["-j".to_owned(), "1".to_owned()]);
     } else if let Some(jobs) = opts.jobs {
@@ -380,18 +309,23 @@ fn build_mutants_cmd_args(
 pub(super) fn retry_timed_out_mutants(
     ctx: &MutantsRunCtx<'_>,
     tmp_root: &Path,
-    outcomes: &mut [MutantOutcome],
+    outcomes: &mut [MutantOutcomeWithKillers],
 ) -> Result<(), CompressorError> {
     for (idx, item) in outcomes.iter_mut().enumerate() {
-        if item.status != MutantStatus::Timeout {
+        if item.outcome.status != MutantStatus::Timeout {
             continue;
         }
         let retry_dir = tmp_root.join(format!("retry_{idx}"));
-        let retried = execute_mutants_cmd(ctx, &retry_dir, Some(&item.function))?;
+        let retried = execute_mutants_cmd(ctx, &retry_dir, Some(&item.outcome.function))?;
         if let Some(updated) = retried.into_iter().find(|r| {
-            r.file == item.file && r.function == item.function && r.replacement == item.replacement
+            r.outcome.file == item.outcome.file
+                && r.outcome.function == item.outcome.function
+                && r.outcome.replacement == item.outcome.replacement
         }) {
-            item.status = updated.status;
+            item.outcome.status = updated.outcome.status;
+            if !updated.killed_by_tests.is_empty() {
+                item.killed_by_tests = updated.killed_by_tests;
+            }
         }
     }
     Ok(())
@@ -400,7 +334,7 @@ pub(super) fn retry_timed_out_mutants(
 fn read_mutants_outcomes(
     out_dir: &Path,
     out: &Output,
-) -> Result<Vec<MutantOutcome>, CompressorError> {
+) -> Result<Vec<MutantOutcomeWithKillers>, CompressorError> {
     let nested = out_dir.join("mutants.out").join("outcomes.json");
     let direct = out_dir.join("outcomes.json");
     let target = if nested.is_file() { nested } else { direct };
@@ -419,7 +353,10 @@ fn read_mutants_outcomes(
             });
         }
     };
-    Ok(parse_mutants_outcomes_json(&raw)?)
+    Ok(parse_mutants_outcomes_json_with_logs(
+        &raw,
+        target.parent(),
+    )?)
 }
 
 #[cfg(test)]

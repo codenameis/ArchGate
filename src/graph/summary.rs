@@ -259,6 +259,39 @@ pub struct TestAstLockFact {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoundaryWrapperKind {
+    ArcMutex,
+    ArcRwLock,
+    BoxDynTrait,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubApiTypeRef {
+    pub item_name: String,
+    pub item_kind: String,
+    pub type_segments: Vec<String>,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubBoundaryWrapperFact {
+    pub item_name: String,
+    pub kind: BoundaryWrapperKind,
+    pub detail: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubPassThroughFact {
+    pub fn_name: String,
+    pub owner_type: Option<String>,
+    pub callee: String,
+    pub param_count: usize,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
     pub prod_lines: usize,
@@ -312,6 +345,12 @@ pub struct LocalAstSummary {
     pub short_duration_consts: BTreeMap<String, String>,
     #[serde(default)]
     pub test_ast_locks: Vec<TestAstLockFact>,
+    #[serde(default)]
+    pub pub_api_type_refs: Vec<PubApiTypeRef>,
+    #[serde(default)]
+    pub pub_boundary_wrappers: Vec<PubBoundaryWrapperFact>,
+    #[serde(default)]
+    pub pub_pass_throughs: Vec<PubPassThroughFact>,
 }
 
 impl LocalAstSummary {

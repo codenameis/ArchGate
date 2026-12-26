@@ -1,5 +1,7 @@
+mod api_boundary;
 mod arch;
 mod cycles;
+mod deny_sync;
 mod feat_dag;
 mod governance_gate;
 mod layout;
@@ -24,6 +26,7 @@ use crate::workspace::{
 };
 
 pub use crate::policy::{NetworkMode, ToolStrictness};
+pub(crate) use api_boundary::{ArchWarningInput, collect_architecture_warnings};
 use arch::ArchCheckInput;
 pub(crate) use feat_dag::check_feature_sliced_deps;
 pub use rattle_dag::{check_rattle_dag_and_sccs, resolve_file_packages};

@@ -3,43 +3,42 @@ use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
 
-use crate::boundary::{self, mermaid_spec};
+use crate::boundary::mermaid_spec;
 use crate::graph::WorkspaceGraph;
 use crate::graph::rattle_rules::{
-    RattleFileInput, check_file_rattle_rules_with_context, check_workspace_data_clumps,
-    collect_workspace_facts,
+    RattleFileInput, RuleSemanticCtx, check_file_rattle_rules_with_semantic,
+    check_workspace_data_clumps, collect_workspace_facts,
 };
 use crate::policy::{
     FileRole, RattleDiagnostic, RattleExitCode, RattleGateConfig, normalize_rel_path,
 };
 use crate::scip::ScipSymbolLookup;
-use crate::vcs::WorkspaceContext;
 use crate::workspace::{self, WorkspacePaths};
 
 use super::super::frontier_packet::FrontierReviewPacket;
+use super::mermaid_facts::collect_mermaid_code_facts;
 use super::packet_collect::build_scip_result_map;
 use super::{RattleRunOutput, RattleScopeMode};
 
-pub(super) struct Tier2RunInput<'a> {
-    pub(super) paths: &'a WorkspacePaths,
-    pub(super) ctx: &'a WorkspaceContext,
-    pub(super) cfg: &'a RattleGateConfig,
-    pub(super) graph: &'a WorkspaceGraph,
-    pub(super) scope: RattleScopeMode,
-    pub(super) target_files: &'a BTreeSet<String>,
-    pub(super) diff_lines_by_file: &'a BTreeMap<String, BTreeSet<usize>>,
-    pub(super) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
+pub(crate) struct Tier2RunInput<'a> {
+    pub(crate) paths: &'a WorkspacePaths,
+    pub(crate) pkg_map: &'a BTreeMap<String, (String, String)>,
+    pub(crate) cfg: &'a RattleGateConfig,
+    pub(crate) graph: &'a WorkspaceGraph,
+    pub(crate) scope: RattleScopeMode,
+    pub(crate) target_files: &'a BTreeSet<String>,
+    pub(crate) diff_lines_by_file: &'a BTreeMap<String, BTreeSet<usize>>,
+    pub(crate) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
 }
 
-pub(super) fn run_tier2_static(input: &Tier2RunInput<'_>) -> (Vec<RattleDiagnostic>, usize) {
-    let pkg_map =
-        boundary::resolve_file_packages(&input.paths.root, &input.ctx.metadata, input.graph);
+pub(crate) fn run_tier2_static(input: &Tier2RunInput<'_>) -> (Vec<RattleDiagnostic>, usize) {
     let mut loaded: Vec<(String, String, String, bool)> = Vec::new();
     for (rel, analyzed) in &input.graph.files {
         let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel)) else {
             continue;
         };
-        let pkg = pkg_map
+        let pkg = input
+            .pkg_map
             .get(rel)
             .map_or_else(|| "workspace".to_owned(), |(p, _)| p.clone());
         loaded.push((rel.clone(), pkg, src, analyzed.role == FileRole::Test));
@@ -63,173 +62,109 @@ pub(super) fn run_tier2_static(input: &Tier2RunInput<'_>) -> (Vec<RattleDiagnost
         let scip_map = input
             .scip_lookup
             .map(|lk| build_scip_result_map(lk, inp.rel_path, inp.source));
-        diags.extend(check_file_rattle_rules_with_context(
+        let scip_enums = input
+            .scip_lookup
+            .map(|lk| build_scip_enum_map(lk, inp.rel_path, inp.source));
+        diags.extend(check_file_rattle_rules_with_semantic(
             inp,
             input.cfg,
             &facts,
-            input.diff_lines_by_file.get(inp.rel_path),
-            scip_map.as_ref(),
+            &RuleSemanticCtx {
+                diff_added_lines: input.diff_lines_by_file.get(inp.rel_path),
+                scip_result_lines: scip_map.as_ref(),
+                scip_enums: scip_enums.as_ref(),
+            },
         ));
     }
-    if input.scope == RattleScopeMode::Full {
-        diags.extend(check_workspace_data_clumps(input.cfg, &facts));
+    let mut clump_and_tramp = check_workspace_data_clumps(input.cfg, &facts);
+    if input.scope != RattleScopeMode::Full {
+        clump_and_tramp.retain(|d| input.target_files.contains(&d.file));
     }
+    diags.extend(clump_and_tramp);
     (diags, inputs.len())
 }
 
-pub(super) fn run_mermaid_diff_checks(
+fn build_scip_enum_map(
+    lookup: &ScipSymbolLookup<'_>,
+    rel_path: &str,
+    src: &str,
+) -> BTreeMap<(usize, usize), (String, String)> {
+    let mut map = BTreeMap::new();
+    for (idx, line) in src.lines().enumerate() {
+        if !line.contains("::") {
+            continue;
+        }
+        let line_1based = idx + 1;
+        let mut search_from = 0usize;
+        while let Some(pos) = line.get(search_from..).and_then(|s| s.find("::")) {
+            let abs = search_from + pos;
+            let start_col = line
+                .get(..abs)
+                .and_then(|head| {
+                    head.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .map(|i| i + 1)
+                })
+                .unwrap_or(0);
+            if let Some(resolved) = lookup.resolve_enum_at(rel_path, line_1based, start_col) {
+                map.insert((line_1based, start_col), resolved);
+            }
+            search_from = abs + 2;
+        }
+    }
+    map
+}
+
+pub(crate) fn run_mermaid_diff_checks(
     root: &Path,
-    ctx: &WorkspaceContext,
+    pkg_map: &BTreeMap<String, (String, String)>,
     cfg: &RattleGateConfig,
     graph: &WorkspaceGraph,
+    scip_lookup: Option<&ScipSymbolLookup<'_>>,
 ) -> (Vec<RattleDiagnostic>, Vec<String>) {
     let specs = resolve_spec_list(root, cfg, &[]);
     if specs.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let (module_edges, enum_variants, parsed_files) = collect_mermaid_graph_facts(root, ctx, graph);
-    let fn_variants = collect_fn_constructed_variants(&parsed_files, &enum_variants);
+    let facts = match collect_mermaid_code_facts(root, pkg_map, graph, scip_lookup) {
+        Ok(f) => f,
+        Err(msg) => {
+            return (
+                vec![RattleDiagnostic {
+                    rule_id: "RG-MMD-001".to_owned(),
+                    exit_code: RattleExitCode::MermaidMismatch.code(),
+                    file: specs.first().cloned().unwrap_or_default(),
+                    line: 1,
+                    col: 1,
+                    message: msg,
+                    fix: "ensure all Rust source files are valid UTF-8 and parseable".to_owned(),
+                }],
+                specs,
+            );
+        }
+    };
     let mut out = Vec::new();
     for rel in &specs {
-        if let Ok(raw) = std::fs::read_to_string(root.join(rel))
-            && let Ok(spec) = mermaid_spec::parse_mermaid_spec(rel, &raw)
-        {
-            out.extend(mermaid_spec::check_mermaid_code_diff(
-                &spec,
-                &module_edges,
-                &enum_variants,
-                &fn_variants,
-            ));
+        let raw = match std::fs::read_to_string(root.join(rel)) {
+            Ok(text) => text,
+            Err(err) => {
+                out.push(RattleDiagnostic {
+                    rule_id: "RG-MMD-001".to_owned(),
+                    exit_code: RattleExitCode::MermaidMismatch.code(),
+                    file: rel.clone(),
+                    line: 1,
+                    col: 1,
+                    message: format!("failed to read Mermaid spec: {err}"),
+                    fix: "restore a valid UTF-8 .mmd file".to_owned(),
+                });
+                continue;
+            }
+        };
+        match mermaid_spec::parse_mermaid_spec(rel, &raw) {
+            Ok(spec) => out.extend(mermaid_spec::check_mermaid_code_diff_full(&spec, &facts)),
+            Err(diag) => out.push(diag),
         }
     }
     (out, specs)
-}
-
-type MermaidFacts = (
-    BTreeSet<(String, String)>,
-    BTreeMap<String, BTreeSet<String>>,
-    Vec<syn::File>,
-);
-
-fn collect_mermaid_graph_facts(
-    root: &Path,
-    ctx: &WorkspaceContext,
-    graph: &WorkspaceGraph,
-) -> MermaidFacts {
-    let pkg_map = boundary::resolve_file_packages(root, &ctx.metadata, graph);
-    let mut module_edges = BTreeSet::new();
-    let mut enum_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut parsed_files = Vec::new();
-    for (rel, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Prod {
-            continue;
-        }
-        let (pkg_name, mod_path) = pkg_map
-            .get(rel)
-            .map_or(("workspace", ""), |(p, m)| (p.as_str(), m.as_str()));
-        let full_src_mod = format!("{pkg_name}::{mod_path}");
-        for edge in &analyzed.summary.use_edges {
-            if let Some(first) = edge.segments.first() {
-                let target_mod = if first == "crate" {
-                    let tail = edge
-                        .segments
-                        .get(1..edge.segments.len().saturating_sub(1))
-                        .unwrap_or(&[])
-                        .join("::");
-                    if tail.is_empty() {
-                        pkg_name.to_owned()
-                    } else {
-                        format!("{pkg_name}::{tail}")
-                    }
-                } else {
-                    edge.segments.join("::")
-                };
-                module_edges.insert((full_src_mod.clone(), target_mod.clone()));
-                module_edges.insert((mod_path.to_owned(), target_mod));
-            }
-        }
-        if let Ok(src) = std::fs::read_to_string(root.join(rel))
-            && let Ok(ast) = syn::parse_file(&src)
-        {
-            for item in &ast.items {
-                if let syn::Item::Enum(en) = item {
-                    let set = enum_variants.entry(en.ident.to_string()).or_default();
-                    for v in &en.variants {
-                        set.insert(v.ident.to_string());
-                    }
-                }
-            }
-            parsed_files.push(ast);
-        }
-    }
-    (module_edges, enum_variants, parsed_files)
-}
-
-fn collect_fn_constructed_variants(
-    parsed_files: &[syn::File],
-    enum_variants: &BTreeMap<String, BTreeSet<String>>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut fn_variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut record = |name: &syn::Ident, block: &syn::Block| {
-        let mut created = BTreeSet::new();
-        let mut ctor_v = VariantCtorVisitor {
-            enum_variants,
-            out: &mut created,
-        };
-        syn::visit::Visit::visit_block(&mut ctor_v, block);
-        fn_variants.insert(name.to_string(), created);
-    };
-    for ast in parsed_files {
-        for item in &ast.items {
-            match item {
-                syn::Item::Fn(f) => record(&f.sig.ident, &f.block),
-                syn::Item::Impl(imp) => {
-                    for ii in &imp.items {
-                        if let syn::ImplItem::Fn(f) = ii {
-                            record(&f.sig.ident, &f.block);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    fn_variants
-}
-
-struct VariantCtorVisitor<'a> {
-    enum_variants: &'a BTreeMap<String, BTreeSet<String>>,
-    out: &'a mut BTreeSet<String>,
-}
-
-impl<'ast> syn::visit::Visit<'ast> for VariantCtorVisitor<'_> {
-    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if node.path.segments.len() >= 2
-            && let Some(ename) = node.path.segments.iter().rev().nth(1)
-            && let Some(vname) = node.path.segments.last()
-            && self
-                .enum_variants
-                .get(&ename.ident.to_string())
-                .is_some_and(|set| set.contains(&vname.ident.to_string()))
-        {
-            self.out.insert(vname.ident.to_string());
-        }
-        syn::visit::visit_expr_path(self, node);
-    }
-
-    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
-        if node.path.segments.len() >= 2
-            && let Some(ename) = node.path.segments.iter().rev().nth(1)
-            && let Some(vname) = node.path.segments.last()
-            && self
-                .enum_variants
-                .get(&ename.ident.to_string())
-                .is_some_and(|set| set.contains(&vname.ident.to_string()))
-        {
-            self.out.insert(vname.ident.to_string());
-        }
-        syn::visit::visit_expr_struct(self, node);
-    }
 }
 
 pub(super) fn resolve_spec_list(
@@ -295,15 +230,28 @@ pub(super) fn format_failure_output(
 }
 
 pub(super) fn format_compact_review_summary(packet: &FrontierReviewPacket) -> String {
+    let warn_count = packet.architecture_warnings.len();
+    let warn_suffix = if warn_count > 0 {
+        format!(" arch_warns={warn_count}")
+    } else {
+        String::new()
+    };
     if packet.escalated_suspicious_slices.is_empty() {
-        return format!(
-            "OK slm={} escalated=0 est_tokens={}\n",
+        let mut lines = vec![format!(
+            "OK slm={} escalated=0{warn_suffix} est_tokens={}",
             packet.slm_status(),
             packet.estimated_tokens()
-        );
+        )];
+        for w in &packet.architecture_warnings {
+            lines.push(format!(
+                "[{}] {}:{}: {}",
+                w.rule_id, w.file, w.line, w.message
+            ));
+        }
+        return lines.join("\n") + "\n";
     }
     let mut lines = vec![format!(
-        "ESCALATED slm={} count={} est_tokens={}",
+        "ESCALATED slm={} count={}{warn_suffix} est_tokens={}",
         packet.slm_status(),
         packet.escalated_suspicious_slices.len(),
         packet.estimated_tokens()
@@ -319,6 +267,12 @@ pub(super) fn format_compact_review_summary(packet: &FrontierReviewPacket) -> St
             esc.slm_rationale
         ));
     }
+    for w in &packet.architecture_warnings {
+        lines.push(format!(
+            "[{}] {}:{}: {}",
+            w.rule_id, w.file, w.line, w.message
+        ));
+    }
     lines.join("\n") + "\n"
 }
 
@@ -331,5 +285,63 @@ pub(super) const fn exit_code_from_u8(code: u8) -> RattleExitCode {
         15 => RattleExitCode::MermaidMismatch,
         16 => RattleExitCode::SlmEscalation,
         _ => RattleExitCode::ArchOrAntipattern,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tramp_method_chain_runs_in_diff_scope() {
+        use crate::audit::rattle_pipeline::{
+            RattleCheckOptions, RattleScopeMode, run_rattle_check,
+        };
+        use crate::workspace::WorkspacePaths;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"tramp_m\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(tmp.path().join("src/lib.rs"), "pub mod svc;\n").unwrap();
+        std::fs::write(
+            tmp.path().join("src/svc.rs"),
+            "pub struct Svc;\nimpl Svc {\n  pub fn entry(&self, v: i32) -> i32 { self.mid(v) }\n  fn mid(&self, v: i32) -> i32 { self.leaf(v) }\n  fn leaf(&self, v: i32) -> i32 { v + 1 }\n}\n",
+        )
+        .unwrap();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "t"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = Command::new("git")
+                .args(&args)
+                .current_dir(tmp.path())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        std::fs::write(
+            tmp.path().join("src/svc.rs"),
+            "pub struct Svc;\nimpl Svc {\n  pub fn entry(&self, v: i32) -> i32 { self.mid(v) }\n  fn mid(&self, v: i32) -> i32 { self.leaf(v) }\n  fn leaf(&self, v: i32) -> i32 { v + 2 }\n}\n",
+        )
+        .unwrap();
+        let out = run_rattle_check(
+            &WorkspacePaths::new(tmp.path(), None).unwrap(),
+            &RattleCheckOptions {
+                scope: RattleScopeMode::Diff,
+                fast_ast_only: true,
+                hook_exit_code: None,
+                offline: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 12, "stdout={}", out.stdout);
+        assert!(out.stdout.contains("RG-COH-005"), "stdout={}", out.stdout);
     }
 }

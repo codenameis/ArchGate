@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use clap::{Args, ValueEnum};
 
 use crate::audit::rattle_pipeline::{
-    RattleOutputFormat, RattleReviewOptions, RattleRunOutput, SlmRunPolicy,
+    ArchWarnPolicy, RattleOutputFormat, RattleReviewOptions, RattleRunOutput, SlmRunPolicy,
     run_rattle_review_with_base,
 };
 use crate::policy::NetworkMode;
@@ -50,6 +50,8 @@ pub(super) struct ReviewArgs {
     behavior: ReviewBehaviorFlags,
     #[arg(long)]
     skip_mutants: bool,
+    #[arg(long)]
+    fail_on_arch_warn: bool,
     #[arg(long, value_name = "DIR")]
     emit_packet: Option<PathBuf>,
     #[arg(long, value_name = "REV")]
@@ -85,6 +87,11 @@ pub(super) fn run_review_cmd(
             slm_policy,
             skip_mutants: args.skip_mutants,
             fail_on_escalation: args.behavior.fail_on_escalation,
+            arch_warn_policy: if args.fail_on_arch_warn {
+                ArchWarnPolicy::Fail
+            } else {
+                ArchWarnPolicy::ReportOnly
+            },
             emit_packet_dir: args.emit_packet.clone(),
             format: args.format.into(),
             network,

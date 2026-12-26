@@ -1,6 +1,7 @@
 mod lookup;
 mod proto;
 mod signature;
+mod symbol_paths;
 
 use std::path::PathBuf;
 use std::process::Command;

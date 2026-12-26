@@ -1,14 +1,13 @@
 use serde_json::{Value, json};
 
 use crate::graph::slice_facts::{SlmSliceCandidate, SlmTaskKind};
-use crate::policy::SlmSidecarCfg;
+use crate::policy::{REQUIRED_REASONING_EFFORT, SlmSidecarCfg};
 
 use super::{SlmClientError, SlmTriageResponse, SlmVerdict};
 
 pub(super) fn build_chat_request_json(
     cfg: &SlmSidecarCfg,
     cand: &SlmSliceCandidate,
-    enable_thinking: bool,
 ) -> Result<String, SlmClientError> {
     let max_tokens = if cand.task_kind == SlmTaskKind::UnsafeSafetyCommentAlignment {
         cfg.tcb_max_completion_tokens
@@ -40,12 +39,15 @@ pub(super) fn build_chat_request_json(
 
     let payload = json!({
         "model": cfg.model,
-        "temperature": 0.0,
-        "top_p": 1.0,
-        "repeat_penalty": 1.05,
-        "seed": 42,
+        "temperature": cfg.temperature,
+        "top_p": cfg.top_p,
+        "repeat_penalty": cfg.repeat_penalty,
+        "seed": cfg.seed,
         "max_tokens": max_tokens,
-        "chat_template_kwargs": { "enable_thinking": enable_thinking },
+        "chat_template_kwargs": {
+            "enable_thinking": true,
+            "reasoning_effort": REQUIRED_REASONING_EFFORT
+        },
         "response_format": {
             "type": "json_schema",
             "json_schema": {
@@ -287,21 +289,25 @@ mod tests {
             "}\n",
         );
         let tcb_cands = extract_slm_candidates("src/simd.rs", tcb_src, "app_shell", 80, 0);
-        let tcb_body: Value = serde_json::from_str(
-            &build_chat_request_json(&cfg, &tcb_cands[0], cfg.tcb_enable_thinking).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(tcb_body["max_tokens"], 768);
+        let tcb_body: Value =
+            serde_json::from_str(&build_chat_request_json(&cfg, &tcb_cands[0]).unwrap()).unwrap();
+        assert_eq!(tcb_body["max_tokens"], 4_096);
         assert_eq!(tcb_body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(
+            tcb_body["chat_template_kwargs"]["reasoning_effort"],
+            "xhigh"
+        );
 
         let err_src =
             "pub fn parse_port(raw: &str) -> u16 { raw.parse::<u16>().unwrap_or_default() }\n";
         let err_cands = extract_slm_candidates("src/lib.rs", err_src, "domain", 80, 0);
-        let err_body: Value = serde_json::from_str(
-            &build_chat_request_json(&cfg, &err_cands[0], cfg.enable_thinking).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(err_body["max_tokens"], 256);
-        assert_eq!(err_body["chat_template_kwargs"]["enable_thinking"], false);
+        let err_body: Value =
+            serde_json::from_str(&build_chat_request_json(&cfg, &err_cands[0]).unwrap()).unwrap();
+        assert_eq!(err_body["max_tokens"], 4_096);
+        assert_eq!(err_body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(
+            err_body["chat_template_kwargs"]["reasoning_effort"],
+            "xhigh"
+        );
     }
 }

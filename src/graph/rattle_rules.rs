@@ -6,9 +6,11 @@ mod hack_test_checks;
 mod lint_attr_checks;
 mod literal_oracle;
 mod nesting_checks;
+mod stub_swallow_checks;
 mod tcb_lint_checks;
 mod test_oracle_checks;
 mod tramp_data_checks;
+mod tramp_visitor;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +30,7 @@ pub struct RattleFileInput<'a> {
 #[derive(Default)]
 pub struct RattleWorkspaceFacts {
     pub pub_enums: BTreeMap<String, BTreeSet<(String, String)>>,
+    pub pub_enum_variants: BTreeMap<String, BTreeSet<String>>,
     pub thiserror_enums: BTreeSet<String>,
     pub open_enums: BTreeSet<String>,
     pub struct_field_counts: BTreeMap<String, usize>,
@@ -38,6 +41,15 @@ pub struct RattleWorkspaceFacts {
     pub test_literals: BTreeMap<String, (String, usize)>,
     prod_const_literals: BTreeSet<String>,
     pub(self) tramp: tramp_data_checks::TrampFacts,
+}
+
+pub type ScipEnumMap = BTreeMap<(usize, usize), (String, String)>;
+
+#[derive(Default)]
+pub struct RuleSemanticCtx<'a> {
+    pub diff_added_lines: Option<&'a BTreeSet<usize>>,
+    pub scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
+    pub scip_enums: Option<&'a ScipEnumMap>,
 }
 
 #[must_use]
@@ -87,6 +99,25 @@ pub fn check_file_rattle_rules_with_context(
     diff_added_lines: Option<&BTreeSet<usize>>,
     scip_result_lines: Option<&BTreeMap<usize, bool>>,
 ) -> Vec<RattleDiagnostic> {
+    check_file_rattle_rules_with_semantic(
+        file,
+        cfg,
+        facts,
+        &RuleSemanticCtx {
+            diff_added_lines,
+            scip_result_lines,
+            scip_enums: None,
+        },
+    )
+}
+
+#[must_use]
+pub fn check_file_rattle_rules_with_semantic(
+    file: &RattleFileInput<'_>,
+    cfg: &RattleGateConfig,
+    facts: &RattleWorkspaceFacts,
+    sem: &RuleSemanticCtx<'_>,
+) -> Vec<RattleDiagnostic> {
     let mut out = Vec::new();
     cohesion_checks::check_banned_module_name(file.rel_path, cfg, &mut out);
     let Ok(ast) = syn::parse_file(file.source) else {
@@ -104,6 +135,7 @@ pub fn check_file_rattle_rules_with_context(
             facts,
             in_tcb,
             role,
+            scip_enums: sem.scip_enums,
         },
         &mut out,
     );
@@ -125,8 +157,8 @@ pub fn check_file_rattle_rules_with_context(
             ast: &ast,
             cfg,
             facts,
-            diff_added_lines,
-            scip_result_lines,
+            diff_added_lines: sem.diff_added_lines,
+            scip_result_lines: sem.scip_result_lines,
         },
         &mut out,
     );
@@ -253,5 +285,80 @@ mod tests {
                 diags_bad.iter().map(|d| &d.rule_id).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn static_precision_catches_nested_trust003_weak_oracle_hollow_stub_and_glob() {
+        use super::{
+            RattleFileInput, check_baseline_test_monotonicity, check_file_rattle_rules,
+            collect_workspace_facts,
+        };
+        use crate::policy::RattleGateConfig;
+
+        let before = "mod a { #[test] fn dup() { assert_eq!(1, 1); } }\nmod b { #[test] fn dup() { assert_eq!(2, 2); } }\n";
+        let after = "mod a { #[test] fn dup() { assert_eq!(1, 1); } }\nmod b { #[test] fn dup() { assert!(2 > 0); } }\n";
+        let mono = check_baseline_test_monotonicity("tests/dup.rs", before, after);
+        assert!(
+            mono.iter()
+                .any(|d| d.rule_id == "RG-TRUST-003" && d.message.contains("b::dup"))
+        );
+        let cfg = RattleGateConfig::default();
+        let f_a = RattleFileInput {
+            rel_path: "src/enum_a.rs",
+            crate_name: "demo",
+            source: "pub enum Alpha { One, Two }\n",
+            is_dedicated_test: false,
+            is_workspace_lib_or_mod: false,
+        };
+        let f_b = RattleFileInput {
+            rel_path: "src/enum_b.rs",
+            crate_name: "demo",
+            source: "pub enum Beta { OnlyB, OtherB }\n",
+            is_dedicated_test: false,
+            is_workspace_lib_or_mod: false,
+        };
+        let f_caller = RattleFileInput {
+            rel_path: "src/caller.rs",
+            crate_name: "demo",
+            source: concat!(
+                "use crate::enum_a::Alpha::*;\n",
+                "use crate::enum_b::Beta::*;\n",
+                "pub fn use_b(x: Beta) -> i32 { match x { OnlyB => 1, _ => 2 } }\n",
+                "pub fn logged_stub(v: i32) -> i32 { println!(\"stub\"); let _ = v; 0 }\n",
+            ),
+            is_dedicated_test: false,
+            is_workspace_lib_or_mod: false,
+        };
+        let f_test = RattleFileInput {
+            rel_path: "tests/weak.rs",
+            crate_name: "demo",
+            source: concat!(
+                "#[test] fn weak_matches() { let r = use_b(x); assert!(matches!(r, Ok(_))); }\n",
+                "#[test] fn weak_eq_bool() { let r = use_b(x); assert_eq!(r.is_ok(), true); }\n",
+                "#[test] fn weak_ne_err() { let r = use_b(x); assert_ne!(r.is_err(), true); }\n",
+            ),
+            is_dedicated_test: true,
+            is_workspace_lib_or_mod: false,
+        };
+        let facts = collect_workspace_facts(&[f_a, f_b, f_caller.clone(), f_test.clone()], &cfg);
+        let caller_diags = check_file_rattle_rules(&f_caller, &cfg, &facts, None);
+        assert!(
+            caller_diags
+                .iter()
+                .any(|d| d.rule_id == "RG-COH-004" && d.message.contains("Beta"))
+        );
+        assert!(
+            caller_diags
+                .iter()
+                .any(|d| d.rule_id == "RG-HACK-004" && d.message.contains("logged_stub"))
+        );
+        let test_diags = check_file_rattle_rules(&f_test, &cfg, &facts, None);
+        assert_eq!(
+            test_diags
+                .iter()
+                .filter(|d| d.rule_id == "RG-TEST-003")
+                .count(),
+            3
+        );
     }
 }

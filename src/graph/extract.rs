@@ -45,6 +45,7 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
     super::evasion_facts::extract_evasion_facts(&ast, &mut summary);
     summary.test_ast_locks = super::test_checks::collect_test_ast_locks(&ast);
     super::v04_facts::extract_v04_facts(&ast, &mut summary);
+    super::boundary_facts::extract_boundary_facts(&ast, &mut summary);
     summary.structural_expects =
         super::test_checks::collect_structural_expects(&ast, super::rules::parse_expect_list);
     Ok(summary)
@@ -282,6 +283,20 @@ impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
         if !attrs_have_cfg_test(&node.attrs) {
             self.record_qualified_path(&node.path);
             visit::visit_expr_struct(self, node);
+        }
+    }
+
+    fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            self.record_qualified_path(&node.path);
+            visit::visit_pat_struct(self, node);
+        }
+    }
+
+    fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
+        if !attrs_have_cfg_test(&node.attrs) {
+            self.record_qualified_path(&node.path);
+            visit::visit_pat_tuple_struct(self, node);
         }
     }
 

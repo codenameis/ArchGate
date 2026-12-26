@@ -1,19 +1,19 @@
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use crate::policy::SlmSidecarCfg;
 
-use crate::policy::{DEFAULT_MODEL_FILENAME, SlmSidecarCfg};
-use crate::workspace::encode_hex;
-
+use super::model_assets::{
+    ResolvedSidecarAssets, locate_local_sidecar_assets, verify_assets_sha256,
+};
 use super::{LoopbackEndpoint, SlmClientError};
 
 const HEALTH_PROBE_TIMEOUT_MS: u64 = 450;
-const STARTUP_WAIT_SECS: u64 = 45;
+const STARTUP_WAIT_SECS: u64 = 120;
 
 enum ReadySignal {
     Listening,
@@ -55,17 +55,13 @@ pub(super) fn ensure_sidecar_session(
         ));
     }
 
-    let (models_dir, exe_path, gguf_name) = locate_local_sidecar_files(root, cfg)?;
-    verify_model_sha256(
-        &models_dir,
-        &gguf_name,
-        cfg.expected_model_sha256.as_deref(),
-    )?;
+    let assets = locate_local_sidecar_assets(root, cfg)?;
+    verify_assets_sha256(&assets, cfg)?;
 
     let host_ip = endpoint.host_ip_str();
-    let args = build_llama_server_args(&gguf_name, &host_ip, endpoint.port(), cfg);
-    let mut child = Command::new(&exe_path)
-        .current_dir(&models_dir)
+    let args = build_llama_server_args(&assets, &host_ip, endpoint.port(), cfg);
+    let mut child = Command::new(&assets.exe_path)
+        .current_dir(&assets.models_dir)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -78,31 +74,65 @@ pub(super) fn ensure_sidecar_session(
     await_sidecar_ready(child, &rx, endpoint)
 }
 
+fn effective_reasoning_budget(raw: i32) -> i32 {
+    match raw.cmp(&0) {
+        std::cmp::Ordering::Equal => 3_072,
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Greater => raw.clamp(1, 65_536),
+    }
+}
+
 fn build_llama_server_args(
-    gguf_name: &str,
+    assets: &ResolvedSidecarAssets,
     host_ip: &str,
     port: u16,
     cfg: &SlmSidecarCfg,
 ) -> Vec<String> {
     let ctx_arg = cfg.context_size.clamp(512, 524_288).to_string();
-    let budget_arg = cfg.reasoning_budget.clamp(-1, 65_536).to_string();
+    let budget_arg = effective_reasoning_budget(cfg.reasoning_budget).to_string();
     let port_arg = port.to_string();
-    [
-        "-m",
-        gguf_name,
-        "--alias",
-        &cfg.model,
-        "--host",
-        host_ip,
-        "--port",
-        &port_arg,
+    let fit_target_arg = cfg.fit_target_mib.clamp(256, 8_192).to_string();
+    let temp_arg = if cfg.temperature == 0.0 {
+        "0".to_owned()
+    } else {
+        format!("{}", cfg.temperature)
+    };
+    let top_p_arg = if (cfg.top_p - 1.0).abs() < f64::EPSILON {
+        "1.0".to_owned()
+    } else {
+        format!("{}", cfg.top_p)
+    };
+    let seed_arg = cfg.seed.to_string();
+    let mut args = vec!["-m".to_owned(), assets.gguf_rel.clone()];
+    if let Some(lora_rel) = &assets.lora_rel {
+        args.push("--lora".to_owned());
+        args.push(lora_rel.clone());
+    }
+    let placement: Vec<&str> = if assets.is_sharded_moe {
+        vec![
+            "--load-mode",
+            "mmap",
+            "--lazy-mode",
+            "on",
+            "--fit",
+            "on",
+            "--fit-target",
+            &fit_target_arg,
+            "--fit-ctx",
+            "8192",
+        ]
+    } else {
+        vec!["-ngl", "99"]
+    };
+    let fixed = [
+        "--alias", &cfg.model, "--host", host_ip, "--port", &port_arg,
+    ];
+    let tail = [
         "--jinja",
         "--reasoning-format",
         "deepseek",
         "--reasoning-budget",
         &budget_arg,
-        "-ngl",
-        "99",
         "-c",
         &ctx_arg,
         "-np",
@@ -116,15 +146,20 @@ fn build_llama_server_args(
         "-ctv",
         "q8_0",
         "--temp",
-        "0",
+        &temp_arg,
         "--top-p",
-        "1.0",
+        &top_p_arg,
         "--seed",
-        "42",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
+        &seed_arg,
+    ];
+    args.extend(
+        fixed
+            .into_iter()
+            .chain(placement)
+            .chain(tail)
+            .map(str::to_owned),
+    );
+    args
 }
 
 fn spawn_stderr_watcher(child: &mut Child, tx: mpsc::SyncSender<ReadySignal>) {
@@ -188,103 +223,11 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
-fn candidate_models_dirs(root: &Path, cfg: &SlmSidecarCfg) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(configured) = cfg.models_dir.as_deref().map(str::trim)
-        && !configured.is_empty()
-    {
-        let p = PathBuf::from(configured);
-        dirs.push(if p.is_relative() { root.join(p) } else { p });
-    }
-    if let Some(env_dir) = std::env::var_os("ARCHGATE_MODELS_DIR")
-        && !env_dir.is_empty()
-    {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    dirs.push(root.join("models"));
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        dirs.push(PathBuf::from(home).join(".archgate").join("models"));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().skip(1).take(8) {
-            dirs.push(ancestor.join("models"));
-        }
-    }
-    dirs
-}
-
-fn locate_local_sidecar_files(
-    root: &Path,
-    cfg: &SlmSidecarCfg,
-) -> Result<(PathBuf, PathBuf, String), SlmClientError> {
-    let candidates = candidate_models_dirs(root, cfg);
-    for models_dir in &candidates {
-        let exe = models_dir.join("llama-cpp").join("llama-server.exe");
-        let gguf = models_dir.join(DEFAULT_MODEL_FILENAME);
-        if exe.is_file() && gguf.is_file() {
-            return Ok((models_dir.clone(), exe, DEFAULT_MODEL_FILENAME.to_owned()));
-        }
-    }
-    let searched = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("; ");
-    Err(SlmClientError::Unreachable(format!(
-        "missing local sidecar binaries; searched: {searched}"
-    )))
-}
-
-fn verify_model_sha256(
-    models_dir: &Path,
-    gguf_name: &str,
-    explicit_expected: Option<&str>,
-) -> Result<(), SlmClientError> {
-    let expected = explicit_expected
-        .map(str::to_owned)
-        .or_else(|| read_expected_hash_from_sums(models_dir, gguf_name));
-    let Some(expected_hex) = expected else {
-        return Err(SlmClientError::Integrity(format!(
-            "missing SHA-256 checksum for {gguf_name}; configure expected_model_sha256 or SHA256SUMS.txt"
-        )));
-    };
-    let gguf_path = models_dir.join(gguf_name);
-    let mut file = std::fs::File::open(&gguf_path)
-        .map_err(|err| SlmClientError::Integrity(format!("open model: {err}")))?;
-    let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)
-        .map_err(|err| SlmClientError::Integrity(format!("hash model: {err}")))?;
-    let actual_hex = encode_hex(&hasher.finalize());
-    if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
-        return Err(SlmClientError::Integrity(format!(
-            "SHA-256 mismatch for {gguf_name}: expected={expected_hex} actual={actual_hex}"
-        )));
-    }
-    Ok(())
-}
-
-fn read_expected_hash_from_sums(models_dir: &Path, gguf_name: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(models_dir.join("SHA256SUMS.txt")).ok()?;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?;
-        if name == gguf_name {
-            return Some(hash.to_owned());
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
     fn locates_models_via_config_override_and_manifest_fallback() {
-        use super::locate_local_sidecar_files;
+        use super::super::model_assets::locate_local_sidecar_assets;
         use crate::policy::{DEFAULT_MODEL_FILENAME, SlmSidecarCfg};
         use tempfile::TempDir;
 
@@ -299,11 +242,11 @@ mod tests {
             models_dir: Some("custom_models".to_owned()),
             ..SlmSidecarCfg::default()
         };
-        let (found_dir, found_exe, found_gguf) =
-            locate_local_sidecar_files(tmp.path(), &cfg).unwrap();
-        assert_eq!(found_dir, custom_dir);
-        assert_eq!(found_exe, bin_dir.join("llama-server.exe"));
-        assert_eq!(found_gguf, DEFAULT_MODEL_FILENAME);
+        let assets = locate_local_sidecar_assets(tmp.path(), &cfg).unwrap();
+        assert_eq!(assets.models_dir, custom_dir);
+        assert_eq!(assets.exe_path, bin_dir.join("llama-server.exe"));
+        assert_eq!(assets.gguf_rel, DEFAULT_MODEL_FILENAME);
+        assert!(!assets.is_sharded_moe);
 
         let fallback_cfg = SlmSidecarCfg::default();
         let manifest_models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
@@ -314,29 +257,31 @@ mod tests {
                 .is_file()
         {
             let empty_root = TempDir::new().unwrap();
-            let (fb_dir, _, _) =
-                locate_local_sidecar_files(empty_root.path(), &fallback_cfg).unwrap();
-            assert_eq!(fb_dir, manifest_models);
+            let fb_assets = locate_local_sidecar_assets(empty_root.path(), &fallback_cfg).unwrap();
+            assert_eq!(fb_assets.models_dir, manifest_models);
         }
     }
 
     #[test]
-    fn build_args_includes_reasoning_budget_flag() {
+    fn build_args_enforces_xhigh_budget_for_single_file_model() {
+        use super::super::model_assets::ResolvedSidecarAssets;
         use super::build_llama_server_args;
         use crate::policy::SlmSidecarCfg;
 
+        let nanbeige = ResolvedSidecarAssets::single_file("model.gguf");
         let default_args =
-            build_llama_server_args("model.gguf", "127.0.0.1", 8091, &SlmSidecarCfg::default());
+            build_llama_server_args(&nanbeige, "127.0.0.1", 8091, &SlmSidecarCfg::default());
         assert!(default_args.windows(4).any(|w| w
             == [
                 "--reasoning-format",
                 "deepseek",
                 "--reasoning-budget",
-                "384"
+                "3072"
             ]));
+        assert!(default_args.windows(2).any(|w| w == ["-ngl", "99"]));
 
         for (budget, expected) in [
-            (0, "0"),
+            (0, "3072"),
             (-1, "-1"),
             (-99, "-1"),
             (65_536, "65536"),
@@ -346,11 +291,68 @@ mod tests {
                 reasoning_budget: budget,
                 ..SlmSidecarCfg::default()
             };
-            let args = build_llama_server_args("model.gguf", "127.0.0.1", 8091, &cfg);
+            let args = build_llama_server_args(&nanbeige, "127.0.0.1", 8091, &cfg);
             assert!(
                 args.windows(2)
                     .any(|w| w == ["--reasoning-budget", expected])
             );
         }
+    }
+
+    #[test]
+    fn locates_qwen4_multishard_lora_verifies_sha256_and_uses_fit() {
+        use super::super::model_assets::{locate_local_sidecar_assets, verify_assets_sha256};
+        use super::build_llama_server_args;
+        use crate::policy::{
+            DEFAULT_QWEN4_LORA_FILENAME, DEFAULT_QWEN4_MODEL_FILENAME, SlmSidecarCfg,
+        };
+        use crate::workspace::encode_hex;
+        use sha2::{Digest, Sha256};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let mdir = tmp.path().join("models");
+        let qdir = mdir.join("qwen4-opencode");
+        std::fs::create_dir_all(mdir.join("llama-cpp")).unwrap();
+        std::fs::create_dir_all(&qdir).unwrap();
+        std::fs::write(mdir.join("llama-cpp/llama-server.exe"), b"exe").unwrap();
+        let s1 = b"shard1";
+        let s2 = b"shard2";
+        let lr = b"lora";
+        std::fs::write(mdir.join(DEFAULT_QWEN4_MODEL_FILENAME), s1).unwrap();
+        let s2_rel = "qwen4-opencode/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf";
+        std::fs::write(mdir.join(s2_rel), s2).unwrap();
+        std::fs::write(mdir.join(DEFAULT_QWEN4_LORA_FILENAME), lr).unwrap();
+        let h = |b: &[u8]| encode_hex(&Sha256::digest(b));
+        let sums = format!(
+            "{}  Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf\n{}  Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf\n{}  Qwen4-35B-A3B-opencode-adapted-lora-F16.gguf\n",
+            h(s1),
+            h(s2),
+            h(lr)
+        );
+        std::fs::write(qdir.join("SHA256SUMS.txt"), sums).unwrap();
+
+        let cfg = SlmSidecarCfg::default();
+        let qassets = locate_local_sidecar_assets(tmp.path(), &cfg).unwrap();
+        assert!(qassets.is_sharded_moe);
+        assert_eq!(qassets.extra_shards(), &[s2_rel]);
+        assert_eq!(
+            qassets.lora_rel.as_deref(),
+            Some(DEFAULT_QWEN4_LORA_FILENAME)
+        );
+        verify_assets_sha256(&qassets, &cfg).unwrap();
+
+        let qargs = build_llama_server_args(&qassets, "127.0.0.1", 8091, &cfg);
+        assert!(qargs.windows(2).any(|w| w == ["--fit", "on"]));
+        assert!(qargs.windows(2).any(|w| w == ["--lazy-mode", "on"]));
+        assert!(
+            qargs
+                .windows(2)
+                .any(|w| w == ["--lora", DEFAULT_QWEN4_LORA_FILENAME])
+        );
+        assert!(!qargs.contains(&"-ot".to_owned()));
+
+        std::fs::write(mdir.join(s2_rel), b"tampered").unwrap();
+        assert!(verify_assets_sha256(&qassets, &cfg).is_err());
     }
 }

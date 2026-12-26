@@ -320,11 +320,11 @@ fn rattle_e2e_spec_lock_and_mermaid_graph_diff() {
     assert!(diff.stdout.contains("RG-MMD-005"), "stdout={}", diff.stdout);
 }
 
-#[test]
-fn rattle_e2e_review_loopback_slm_and_frontier_packet() {
-    use archgate::audit::rattle_pipeline::*;
-    use archgate::policy::NetworkMode;
-    use archgate::workspace::WorkspacePaths;
+fn spawn_mock_slm_server() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::thread::JoinHandle<()>,
+) {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
@@ -357,6 +357,16 @@ fn rattle_e2e_review_loopback_slm_and_frontier_packet() {
             s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pay}", pay.len()).as_bytes()).unwrap();
         }
     });
+    (addr, captured, server)
+}
+
+#[test]
+fn rattle_e2e_review_loopback_slm_and_frontier_packet() {
+    use archgate::audit::rattle_pipeline::*;
+    use archgate::policy::NetworkMode;
+    use archgate::workspace::WorkspacePaths;
+
+    let (addr, captured, server) = spawn_mock_slm_server();
     let tmp = TempDir::new().unwrap();
     std::fs::create_dir_all(tmp.path().join("src")).unwrap();
     std::fs::write(
@@ -375,6 +385,7 @@ fn rattle_e2e_review_loopback_slm_and_frontier_packet() {
         slm_policy: SlmRunPolicy::RequiredNoAutostart,
         skip_mutants: true,
         fail_on_escalation: true,
+        arch_warn_policy: ArchWarnPolicy::ReportOnly,
         emit_packet_dir: Some(pdir.clone()),
         format: RattleOutputFormat::Compact,
         network: NetworkMode::Offline,
@@ -383,9 +394,11 @@ fn rattle_e2e_review_loopback_slm_and_frontier_packet() {
     server.join().unwrap();
     assert_eq!(res.exit_code, 16, "stdout={}", res.stdout);
     let sent = captured.lock().unwrap().clone();
+    let sent_json: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(sent_json["chat_template_kwargs"]["enable_thinking"], true);
     assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&sent).unwrap()["chat_template_kwargs"]["enable_thinking"],
-        false
+        sent_json["chat_template_kwargs"]["reasoning_effort"],
+        "xhigh"
     );
     assert!(sent.contains("[STATIC_FACTS]") && res.stdout.contains("VIOLATION"));
     let pjson: serde_json::Value =
@@ -628,6 +641,7 @@ fn rattle_reg_mermaid_layer_dag_review_gate_and_deep_flow_timeout() {
         slm_policy: SlmRunPolicy::Disabled,
         skip_mutants: true,
         fail_on_escalation: false,
+        arch_warn_policy: archgate::audit::rattle_pipeline::ArchWarnPolicy::ReportOnly,
         emit_packet_dir: None,
         format: RattleOutputFormat::Compact,
         network: NetworkMode::Offline,

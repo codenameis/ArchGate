@@ -76,16 +76,20 @@ fn build_encoded_flags(level_flag: &str, cfg: &ClippyForceCfg) -> String {
 #[must_use]
 pub fn render_snapshot_clippy_toml(cfg: &ClippyForceCfg) -> String {
     format!(
-        "allow-unwrap-in-tests = true\n\
-allow-expect-in-tests = true\n\
-allow-panic-in-tests = true\n\
-allow-indexing-slicing-in-tests = true\n\
+        "allow-unwrap-in-tests = {}\n\
+allow-expect-in-tests = {}\n\
+allow-panic-in-tests = {}\n\
+allow-indexing-slicing-in-tests = {}\n\
 allow-dbg-in-tests = false\n\
 cognitive-complexity-threshold = {}\n\
 too-many-lines-threshold = {}\n\
 too-many-arguments-threshold = {}\n\
 max-fn-params-bools = {}\n\
 max-struct-bools = {}\n",
+        cfg.allow_unwrap_in_tests(),
+        cfg.allow_expect_in_tests(),
+        cfg.allow_panic_in_tests(),
+        cfg.allow_indexing_slicing_in_tests(),
         cfg.cognitive_complexity_max,
         cfg.fn_lines_max,
         cfg.fn_args_max,

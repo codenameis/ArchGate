@@ -57,6 +57,11 @@ pub fn check_rattle_dag_and_sccs(
                 || d.message.contains("ghost unlinked"))
         {
             continue;
+        } else if d.rule_id == "ARCH-LEAK-001" {
+            (
+                "RG-LEAK-001",
+                "hide forbidden or disallowed-zone type behind a domain abstraction or boundary error variant",
+            )
         } else if d.rule_id.starts_with("ARCH-00")
             || d.rule_id.starts_with("ARCH-FORBID")
             || d.rule_id.starts_with("ARCH-DAG")

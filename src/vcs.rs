@@ -1,3 +1,4 @@
+mod git_ref;
 mod nogit;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -153,6 +154,21 @@ impl VcsBackend {
         }
     }
 
+    pub fn dirty_files_since(
+        &self,
+        paths: &WorkspacePaths,
+        base_ref: &str,
+    ) -> Result<BTreeSet<String>, VcsError> {
+        let trimmed = base_ref.trim();
+        if trimmed.is_empty() || trimmed == "HEAD" {
+            return self.dirty_files(paths);
+        }
+        match self {
+            Self::Git(_) => git_ref::git_dirty_files_since(&paths.root, trimmed),
+            Self::NoGit => nogit::nogit_dirty_files(paths).map_err(VcsError::from),
+        }
+    }
+
     pub fn staged_files(&self, paths: &WorkspacePaths) -> Result<BTreeSet<String>, VcsError> {
         match self {
             Self::Git(_) => git_staged_files(&paths.root),
@@ -165,22 +181,47 @@ impl VcsBackend {
         paths: &WorkspacePaths,
         rel_path: &str,
     ) -> Result<Option<String>, VcsError> {
+        self.ref_file_contents(paths, "HEAD", rel_path)
+    }
+
+    pub fn ref_file_contents(
+        &self,
+        paths: &WorkspacePaths,
+        base_ref: &str,
+        rel_path: &str,
+    ) -> Result<Option<String>, VcsError> {
         let norm = normalize_rel(rel_path);
         match self {
             Self::Git(env) => {
                 if env.is_unborn {
                     return Ok(None);
                 }
-                let spec = format!("HEAD:{norm}");
-                let exists = run_git(&paths.root, &["cat-file", "-e", &spec], None)?;
-                if !exists.status.success() {
-                    return Ok(None);
-                }
-                let text = run_git_checked(&paths.root, &["show", &spec], None)?;
-                Ok(Some(text))
+                let rev = if base_ref.trim().is_empty() {
+                    "HEAD"
+                } else {
+                    base_ref.trim()
+                };
+                git_ref::git_ref_file_contents(&paths.root, rev, &norm)
             }
             Self::NoGit => nogit::read_optional_utf8(&paths.nogit_snapshots_dir.join(&norm))
                 .map_err(VcsError::from),
+        }
+    }
+
+    pub fn resolve_ref_oid(&self, paths: &WorkspacePaths, rev: &str) -> Result<String, VcsError> {
+        match self {
+            Self::Git(env) => {
+                if env.is_unborn {
+                    return Ok(EMPTY_TREE_OID.to_owned());
+                }
+                let target = if rev.trim().is_empty() {
+                    "HEAD"
+                } else {
+                    rev.trim()
+                };
+                git_ref::git_resolve_oid(&paths.root, target)
+            }
+            Self::NoGit => Ok("nogit".to_owned()),
         }
     }
 
@@ -191,13 +232,44 @@ impl VcsBackend {
         }
     }
 
+    pub fn unified_diff_since(
+        &self,
+        paths: &WorkspacePaths,
+        base_ref: &str,
+    ) -> Result<String, VcsError> {
+        let trimmed = base_ref.trim();
+        if trimmed.is_empty() || trimmed == "HEAD" {
+            return self.unified_diff(paths);
+        }
+        match self {
+            Self::Git(env) => {
+                let effective = if env.is_unborn {
+                    EMPTY_TREE_OID
+                } else {
+                    trimmed
+                };
+                git_ref::git_unified_diff_since(&paths.root, env, effective)
+            }
+            Self::NoGit => nogit::nogit_unified_diff(paths).map_err(VcsError::from),
+        }
+    }
+
     pub fn changed_lines_by_file(
         &self,
         paths: &WorkspacePaths,
         target_files: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, BTreeSet<usize>>, VcsError> {
+        self.changed_lines_by_file_since(paths, "HEAD", target_files)
+    }
+
+    pub fn changed_lines_by_file_since(
+        &self,
+        paths: &WorkspacePaths,
+        base_ref: &str,
+        target_files: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, BTreeSet<usize>>, VcsError> {
         nogit::collect_changed_lines(&paths.root, target_files, |norm| {
-            self.head_file_contents(paths, norm)
+            self.ref_file_contents(paths, base_ref, norm)
         })
     }
 }

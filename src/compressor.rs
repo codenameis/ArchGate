@@ -2,6 +2,9 @@ mod clippy;
 pub mod clippy_force;
 pub mod deep_flow;
 mod mutants;
+mod mutants_log;
+mod mutants_redundancy;
+mod options;
 mod process;
 mod scope;
 mod test_slicer;
@@ -19,13 +22,12 @@ pub use crate::policy::{NetworkMode, ToolStrictness};
 pub use clippy::{CompressedDiagnostics, compress_cargo_json};
 use mutants::summarize_mutant_outcomes;
 pub use mutants::{
-    MutantEvalReport, MutantException, MutantOutcome, MutantStatus, diff_intersects_prod_fn_body,
-    evaluate_mutant_outcomes, is_mutant_excepted, parse_mutant_exceptions,
-    parse_mutants_outcomes_json,
+    MutantEvalReport, MutantException, MutantOutcome, MutantStatus, evaluate_mutant_outcomes,
+    is_mutant_excepted, parse_mutant_exceptions, parse_mutants_outcomes_json,
 };
-pub use process::{
-    CompressorError, CompressorResult, DenyOptions, FastOptions, MutantsOptions, VerifyOptions,
-};
+pub use mutants_log::diff_intersects_prod_fn_body;
+pub use options::{CompressorError, CompressorResult, DenyOptions, FastOptions, VerifyOptions};
+pub use process::MutantsOptions;
 pub use scope::{
     CargoScope, ScopeInput, ScopeKind, StrictVerifyMode, WorkspaceScopeMode,
     append_cargo_offline_args, append_deny_offline_args, append_mutants_offline_args,
@@ -202,7 +204,7 @@ pub fn run_mutants_check(
         return Ok(missing_tool_result("cargo-mutants", opts.strict_tools));
     }
     Ok(CompressorResult {
-        exit_code: u8::from(summary.survived > 0),
+        exit_code: u8::from(summary.survived > 0 || summary.redundant_new_tests > 0),
         output: ensure_trailing_newline(summary.output),
         skipped_tools: Vec::new(),
     })
@@ -217,7 +219,8 @@ pub fn run_mutants_summary(
         return Ok(MutantRunSummary::missing_tool());
     }
     let ctx = vcs::build_workspace_context(paths, opts.git_mode, opts.network)?;
-    let dirty_files = ctx.vcs.dirty_files(paths)?;
+    let base_ref = opts.base_ref.as_deref().unwrap_or("HEAD");
+    let dirty_files = ctx.vcs.dirty_files_since(paths, base_ref)?;
     let dirty_pkgs =
         vcs::dirty_packages_and_rdeps_with_metadata(paths, &ctx.metadata, &dirty_files)?;
     let mutants_pkgs = match resolve_cargo_scope(&ScopeInput {
@@ -232,7 +235,7 @@ pub fn run_mutants_summary(
         CargoScope::Packages(pkgs) => pkgs,
         CargoScope::Workspace => Vec::new(),
     };
-    let diff = ctx.vcs.unified_diff(paths)?;
+    let diff = ctx.vcs.unified_diff_since(paths, base_ref)?;
     let tmp = TempDir::new().map_err(|source| CompressorError::Io {
         path: paths.root.clone(),
         source,
@@ -249,8 +252,12 @@ pub fn run_mutants_summary(
         opts,
         packages: &mutants_pkgs,
     };
-    let mut outcomes = execute_mutants_cmd(&mut_ctx, &out_dir, None)?;
-    retry_timed_out_mutants(&mut_ctx, tmp.path(), &mut outcomes)?;
+    let mut outcomes_with_killers = execute_mutants_cmd(&mut_ctx, &out_dir, None)?;
+    retry_timed_out_mutants(&mut_ctx, tmp.path(), &mut outcomes_with_killers)?;
+    let outcomes: Vec<MutantOutcome> = outcomes_with_killers
+        .iter()
+        .map(|item| item.outcome.clone())
+        .collect();
     let exceptions_path = paths.root.join(".archgate").join("mutant_exceptions.toml");
     let mut exceptions = match std::fs::read_to_string(&exceptions_path) {
         Ok(raw) => parse_mutant_exceptions(&raw)?,
@@ -266,11 +273,45 @@ pub fn run_mutants_summary(
     let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)?;
     let report =
         evaluate_mutant_outcomes(&outcomes, &exceptions, &diff, &graph, opts.strict_verify);
-    Ok(summarize_mutant_outcomes(
-        &outcomes,
-        &exceptions,
-        report.output,
-    ))
+    let mut summary = summarize_mutant_outcomes(&outcomes, &exceptions, report.output);
+    if opts.flag_redundant_zero_kill_tests && summary.survived == 0 {
+        attach_redundant_new_tests(
+            paths,
+            &ctx,
+            base_ref,
+            &dirty_files,
+            &outcomes_with_killers,
+            &mut summary,
+        )?;
+    }
+    Ok(summary)
+}
+
+fn attach_redundant_new_tests(
+    paths: &WorkspacePaths,
+    ctx: &vcs::WorkspaceContext,
+    base_ref: &str,
+    dirty_files: &std::collections::BTreeSet<String>,
+    outcomes: &[mutants::MutantOutcomeWithKillers],
+    summary: &mut MutantRunSummary,
+) -> Result<(), CompressorError> {
+    let added = mutants_redundancy::collect_added_tests_in_diff(paths, ctx, base_ref, dirty_files)?;
+    let redundant = mutants_redundancy::detect_redundant_zero_kill_tests(outcomes, &added);
+    if !redundant.is_empty() {
+        let lines: Vec<String> = redundant
+            .iter()
+            .map(|t| {
+                format!(
+                    "[RG-TEST-004] {}:{}:1: redundant new test '{}' uniquely kills 0 mutants | fix: strengthen assertions to cover an uncovered mutant or remove duplicate test",
+                    t.file, t.line, t.qualified
+                )
+            })
+            .collect();
+        summary.redundant_new_tests = lines.len();
+        summary.output = lines.join("\n") + "\n";
+        summary.redundant_diagnostics = lines;
+    }
+    Ok(())
 }
 
 pub fn run_deny_check(
@@ -398,6 +439,8 @@ pub struct MutantRunSummary {
     pub caught: usize,
     pub excepted: usize,
     pub survived: usize,
+    pub redundant_new_tests: usize,
+    pub redundant_diagnostics: Vec<String>,
     pub output: String,
 }
 
@@ -410,6 +453,8 @@ impl MutantRunSummary {
             caught: 0,
             excepted: 0,
             survived: 0,
+            redundant_new_tests: 0,
+            redundant_diagnostics: Vec::new(),
             output: "missing required tool: cargo-mutants\n".to_owned(),
         }
     }

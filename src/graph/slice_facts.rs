@@ -1,3 +1,4 @@
+mod dominator_fold;
 mod flow_facts;
 mod visitor;
 
@@ -9,8 +10,9 @@ use syn::visit::Visit;
 use syn::{Block, ImplItem, Item, Signature};
 
 use super::rules::{attrs_have_cfg_test, is_test_fn_attr};
+use dominator_fold::{FoldSliceWindow, build_dominator_folded_slice};
+use flow_facts::compute_param_to_return_connected;
 pub(super) use flow_facts::is_mutating_method;
-use flow_facts::{SliceWindow, build_centered_slice, compute_param_to_return_connected};
 pub use flow_facts::{is_likely_result_swallow, render_receiver_chain};
 use visitor::{FnFactVisitor, render_signature_line};
 
@@ -57,7 +59,7 @@ impl SlmTaskKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticFacts {
     pub enclosing_fn: String,
     pub layer_role: String,
@@ -94,6 +96,7 @@ pub struct SlmSliceCandidate {
 
 pub struct SlmExtractOptions<'a> {
     pub layer_role: &'a str,
+    pub min_slice_lines: usize,
     pub max_slice_lines: usize,
     pub start_seq: usize,
     pub scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
@@ -114,6 +117,7 @@ pub fn extract_slm_candidates(
         source,
         &SlmExtractOptions {
             layer_role,
+            min_slice_lines: 1,
             max_slice_lines,
             start_seq,
             scip_result_lines: None,
@@ -121,6 +125,117 @@ pub fn extract_slm_candidates(
             result_returning_fns: None,
         },
     )
+}
+
+#[must_use]
+pub fn extract_fn_static_facts(
+    source: &str,
+    layer_role: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Option<(String, StaticFacts)> {
+    let ast = syn::parse_file(source).ok()?;
+    let lines: Vec<&str> = source.lines().collect();
+    let empty_fns = BTreeSet::new();
+    find_fn_facts_in_items(
+        &ast.items,
+        None,
+        &lines,
+        layer_role,
+        (start_line, end_line),
+        &empty_fns,
+    )
+}
+
+fn find_fn_facts_in_items(
+    items: &[Item],
+    owner: Option<&str>,
+    lines: &[&str],
+    layer_role: &str,
+    span: (usize, usize),
+    result_fns: &BTreeSet<String>,
+) -> Option<(String, StaticFacts)> {
+    for item in items {
+        match item {
+            Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
+                if let Some((_, inner)) = &m.content
+                    && let Some(hit) =
+                        find_fn_facts_in_items(inner, owner, lines, layer_role, span, result_fns)
+                {
+                    return Some(hit);
+                }
+            }
+            Item::Fn(f)
+                if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
+            {
+                let fs = f.sig.span().start().line;
+                let fe = f.block.span().end().line;
+                if fs <= span.1 && fe >= span.0 {
+                    return Some(build_one_fn_facts(
+                        owner, &f.sig, &f.block, lines, layer_role, result_fns,
+                    ));
+                }
+            }
+            Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
+                let ty = match &*imp.self_ty {
+                    syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                    _ => None,
+                };
+                for ii in &imp.items {
+                    if let ImplItem::Fn(f) = ii
+                        && !attrs_have_cfg_test(&f.attrs)
+                        && !f.attrs.iter().any(is_test_fn_attr)
+                    {
+                        let fs = f.sig.span().start().line;
+                        let fe = f.block.span().end().line;
+                        if fs <= span.1 && fe >= span.0 {
+                            return Some(build_one_fn_facts(
+                                ty.as_deref(),
+                                &f.sig,
+                                &f.block,
+                                lines,
+                                layer_role,
+                                result_fns,
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn build_one_fn_facts(
+    owner: Option<&str>,
+    sig: &Signature,
+    block: &Block,
+    lines: &[&str],
+    layer_role: &str,
+    result_fns: &BTreeSet<String>,
+) -> (String, StaticFacts) {
+    let fn_start = sig.span().start().line.max(1);
+    let enclosing_fn = match owner {
+        Some(ty) => format!("{ty}::{}", sig.ident),
+        None => sig.ident.to_string(),
+    };
+    let fn_signature = render_signature_line(lines, fn_start, block.span().start().line);
+    let param_connected = compute_param_to_return_connected(sig, block);
+    let mut visitor = FnFactVisitor::new(lines, None, result_fns, param_connected);
+    visitor.visit_block(block);
+    let facts = StaticFacts {
+        enclosing_fn: enclosing_fn.clone(),
+        layer_role: layer_role.to_owned(),
+        fn_signature,
+        mutated_places: visitor.mutated_places,
+        early_return_lines: visitor.early_return_lines,
+        param_to_return_connected: visitor.param_return_connected,
+        preceding_guards: visitor.guards.into_iter().map(|(_, g)| g).collect(),
+        callee_signatures: visitor.callee_names,
+        pointer_width_facts: visitor.pointer_width_facts,
+    };
+    (enclosing_fn, facts)
 }
 
 #[must_use]
@@ -139,10 +254,12 @@ pub fn extract_slm_candidates_with_opts(
         _ => MAX_SLM_SLICE_LINES,
     };
     let empty_fns = BTreeSet::new();
+    let min_lo = 1usize;
     let mut ctx = ExtractCtx {
         rel_path,
         lines: &lines,
         layer_role: opts.layer_role,
+        min_cap: opts.min_slice_lines.clamp(min_lo, cap.max(min_lo)),
         cap,
         seq: opts.start_seq,
         cur_in_diff: false,
@@ -193,6 +310,7 @@ struct ExtractCtx<'a> {
     rel_path: &'a str,
     lines: &'a [&'a str],
     layer_role: &'a str,
+    min_cap: usize,
     cap: usize,
     seq: usize,
     cur_in_diff: bool,
@@ -248,20 +366,38 @@ fn inspect_fn(owner: Option<&str>, sig: &Signature, block: &Block, ctx: &mut Ext
     visitor.visit_block(block);
     emit_fn_candidates(
         ctx,
-        (fn_start, fn_end, sig),
-        (&enclosing_fn, &fn_signature),
+        &FnEmitTarget {
+            fn_start,
+            fn_end,
+            sig,
+            block,
+            enclosing_fn: &enclosing_fn,
+            fn_signature: &fn_signature,
+        },
         &visitor,
     );
 }
 
+struct FnEmitTarget<'a> {
+    fn_start: usize,
+    fn_end: usize,
+    sig: &'a Signature,
+    block: &'a Block,
+    enclosing_fn: &'a str,
+    fn_signature: &'a str,
+}
+
 fn emit_fn_candidates(
     ctx: &mut ExtractCtx<'_>,
-    span_sig: (usize, usize, &Signature),
-    names: (&str, &str),
+    target: &FnEmitTarget<'_>,
     visitor: &FnFactVisitor<'_>,
 ) {
-    let (fn_start, fn_end, sig) = span_sig;
-    let (enclosing_fn, fn_signature) = names;
+    let fn_start = target.fn_start;
+    let fn_end = target.fn_end;
+    let sig = target.sig;
+    let block = target.block;
+    let enclosing_fn = target.enclosing_fn;
+    let fn_signature = target.fn_signature;
     let make_facts = |target_line: usize| StaticFacts {
         enclosing_fn: enclosing_fn.to_owned(),
         layer_role: ctx.layer_role.to_owned(),
@@ -279,13 +415,15 @@ fn emit_fn_candidates(
         pointer_width_facts: visitor.pointer_width_facts.clone(),
     };
     let mut push_kind = |task_kind: SlmTaskKind, target_line: usize, fact_line: usize| {
-        let slice = build_centered_slice(
+        let slice = build_dominator_folded_slice(
             ctx.rel_path,
+            block,
             ctx.lines,
-            SliceWindow {
+            FoldSliceWindow {
                 fn_start,
                 fn_end,
                 target_line,
+                min_lines: ctx.min_cap,
                 max_lines: ctx.cap,
             },
         );

@@ -9,6 +9,7 @@ mod rattle_check_cmd;
 mod rattle_cmd;
 mod rattle_review_cmd;
 mod rattle_trust_cmd;
+mod report_cmd;
 mod scan_cmd;
 
 use std::ffi::OsString;
@@ -97,6 +98,11 @@ where
             (outcome.exit_code, outcome.stdout, outcome.stderr)
         }
         other => {
+            let terminal_mode = if stdin_is_tty {
+                crate::workspace::TerminalMode::InteractiveTty
+            } else {
+                crate::workspace::TerminalMode::NonInteractive
+            };
             let out = dispatch::run_subcommand(
                 &dispatch::GlobalCliOpts {
                     root: cli.root(),
@@ -104,6 +110,7 @@ where
                     baseline: cli.baseline().cloned(),
                     offline: cli.offline(),
                     stateless: cli.stateless(),
+                    terminal_mode,
                 },
                 other,
             );

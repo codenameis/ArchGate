@@ -1,8 +1,9 @@
 use super::{
-    ClippyForceCfg, CohesionCfg, DEFAULT_FAIL_LOG, DEFAULT_LOCK_FILE, DEFAULT_SLM_AUDIT_LOG,
-    DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL, FrontierPacketCfg, MermaidCfg, MutationCfg,
-    RATTLE_SCHEMA_VERSION, RattleGateConfig, RattleWorkspaceCfg, RewardHackingCfg,
-    RustAntipatternsCfg, SlmSidecarCfg, TcbCfg, TrustBoundaryCfg,
+    ChatTemplateKwargsCfg, ClippyForceCfg, ClippyTestAllowances, CohesionCfg, DEFAULT_FAIL_LOG,
+    DEFAULT_LOCK_FILE, DEFAULT_SLM_AUDIT_LOG, DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL,
+    FrontierPacketCfg, MermaidCfg, MutationCfg, RATTLE_SCHEMA_VERSION, REQUIRED_REASONING_EFFORT,
+    RattleGateConfig, RattleWorkspaceCfg, RewardHackingCfg, RustAntipatternsCfg, SlmSidecarCfg,
+    TcbCfg, TrustBoundaryCfg,
 };
 
 impl Default for RattleGateConfig {
@@ -60,6 +61,7 @@ impl Default for ClippyForceCfg {
             fn_bool_params_max: default_fn_bools(),
             struct_bool_fields_max: default_struct_bools(),
             extra_forbid: Vec::new(),
+            test_allowances: ClippyTestAllowances::default(),
         }
     }
 }
@@ -144,17 +146,31 @@ impl Default for MermaidCfg {
     }
 }
 
+impl Default for ChatTemplateKwargsCfg {
+    fn default() -> Self {
+        Self {
+            enable_thinking: true,
+            reasoning_effort: default_reasoning_effort(),
+        }
+    }
+}
+
 impl Default for SlmSidecarCfg {
     fn default() -> Self {
         Self {
             endpoint: default_slm_endpoint(),
             model: default_slm_model(),
             models_dir: None,
+            model_filename: None,
+            lora_filename: None,
             expected_model_sha256: None,
-            enable_thinking: false,
+            expected_lora_sha256: None,
+            enable_thinking: true,
+            reasoning_effort: default_reasoning_effort(),
             chat_template_kwargs: None,
             tcb_enable_thinking: true,
             reasoning_budget: default_reasoning_budget(),
+            fit_target_mib: default_fit_target_mib(),
             timeout_ms: default_timeout_ms(),
             tcb_timeout_ms: default_tcb_timeout_ms(),
             max_slices_per_audit: default_max_slices(),
@@ -212,6 +228,7 @@ pub(super) const fn default_max_inline() -> usize {
 pub(super) fn default_protected_globs() -> Vec<String> {
     [
         "rattle-gate.toml",
+        "boundaries.toml",
         "clippy.toml",
         ".clippy.toml",
         ".cargo/config.toml",
@@ -308,13 +325,19 @@ pub(super) fn default_slm_model() -> String {
     DEFAULT_SLM_MODEL.to_owned()
 }
 pub(super) const fn default_reasoning_budget() -> i32 {
-    384
+    3_072
+}
+pub(super) fn default_reasoning_effort() -> String {
+    REQUIRED_REASONING_EFFORT.to_owned()
+}
+pub(super) const fn default_fit_target_mib() -> usize {
+    1_024
 }
 pub(super) const fn default_timeout_ms() -> u64 {
-    8_000
+    240_000
 }
 pub(super) const fn default_tcb_timeout_ms() -> u64 {
-    30_000
+    300_000
 }
 pub(super) const fn default_max_slices() -> usize {
     8
@@ -341,16 +364,16 @@ pub(super) fn default_output_formats() -> Vec<String> {
     vec!["json".to_owned(), "markdown".to_owned()]
 }
 pub(super) const fn default_context_size() -> usize {
-    8_192
+    16_384
 }
 pub(super) const fn default_max_input_tok() -> usize {
     6_144
 }
 pub(super) const fn default_max_comp_tok() -> usize {
-    256
+    4_096
 }
 pub(super) const fn default_tcb_comp_tok() -> usize {
-    768
+    4_096
 }
 pub(super) const fn default_esc_conf() -> f64 {
     0.78

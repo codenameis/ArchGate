@@ -10,6 +10,7 @@ mod git_history_suite;
 mod graph_rules_suite;
 mod guard_suite;
 mod policy_workspace;
+mod report_suite;
 mod scaffold_suite;
 mod scip_suite;
 mod vcs_suite;

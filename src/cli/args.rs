@@ -65,6 +65,7 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
     Scan(super::scan_cmd::ScanArgs),
+    Report(super::report_cmd::ReportArgs),
     Infer(super::intel_cmd::InferArgs),
     Vet(super::intel_cmd::VetArgs),
     Contract(super::intel_cmd::ContractArgs),

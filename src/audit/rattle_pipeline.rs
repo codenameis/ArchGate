@@ -1,26 +1,27 @@
 mod collectors;
 mod gates;
+mod mermaid_facts;
+mod mermaid_transitions;
 mod packet_collect;
+mod slm_stage;
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::boundary::{mermaid_spec, trust_lock};
-use crate::graph::WorkspaceGraph;
-use crate::graph::slice_facts::SlmSliceCandidate;
-use crate::policy::{FileRole, NetworkMode, RattleExitCode, RattleGateConfig, load_rattle_config};
+use crate::policy::{NetworkMode, RattleExitCode, RattleGateConfig, load_rattle_config};
 use crate::scip::ScipSymbolLookup;
 use crate::vcs::{self, GitMode, WorkspaceContext};
-use crate::workspace::{AgentEnv, WorkspacePaths, summarize_packages};
+use crate::workspace::{AgentEnv, TerminalMode, WorkspacePaths, summarize_packages};
 
-use super::frontier_packet::{
-    ArchitectureSummary, BusinessLogicUnit, FrontierReviewPacket, MutationSummary,
-    PacketBuildInput, ResolvedSignature, build_frontier_packet_with_budget, write_packet_bundle,
+pub(crate) use collectors::{Tier2RunInput, run_mermaid_diff_checks, run_tier2_static};
+use collectors::{format_failure_output, resolve_spec_list};
+use gates::{run_check_gates_with_ctx, run_review_mutants};
+pub(crate) use packet_collect::{PacketCollectInput, collect_slm_candidates_and_context};
+use slm_stage::{
+    ReviewPacketInput, assemble_review_packet, empty_mutation_summary, finalize_review_output,
+    run_slm_stage, select_review_target_files,
 };
-use super::slm_sidecar;
-use collectors::{format_compact_review_summary, format_failure_output, resolve_spec_list};
-use gates::{load_optional_scip, run_check_gates_with_ctx, run_review_mutants};
-use packet_collect::{PacketCollectInput, collect_slm_candidates_and_context};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RattleScopeMode {
@@ -52,10 +53,18 @@ pub struct RattleCheckOptions {
     pub offline: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArchWarnPolicy {
+    #[default]
+    ReportOnly,
+    Fail,
+}
+
 pub struct RattleReviewOptions {
     pub slm_policy: SlmRunPolicy,
     pub skip_mutants: bool,
     pub fail_on_escalation: bool,
+    pub arch_warn_policy: ArchWarnPolicy,
     pub emit_packet_dir: Option<PathBuf>,
     pub format: RattleOutputFormat,
     pub network: NetworkMode,
@@ -71,8 +80,28 @@ pub fn run_rattle_trust_lock(
     agent_env: AgentEnv,
     approved_removals: &[String],
 ) -> Result<RattleRunOutput, String> {
+    run_rattle_trust_lock_with_tty(
+        paths,
+        agent_env,
+        agent_env.terminal_mode(),
+        approved_removals,
+    )
+}
+
+pub fn run_rattle_trust_lock_with_tty(
+    paths: &WorkspacePaths,
+    agent_env: AgentEnv,
+    terminal_mode: TerminalMode,
+    approved_removals: &[String],
+) -> Result<RattleRunOutput, String> {
     let cfg = load_cfg(paths)?;
-    let doc = trust_lock::seal_trust_substrate(paths, &cfg, agent_env, approved_removals)?;
+    let doc = trust_lock::seal_trust_substrate_with_tty(
+        paths,
+        &cfg,
+        agent_env,
+        terminal_mode,
+        approved_removals,
+    )?;
     Ok(RattleRunOutput {
         exit_code: RattleExitCode::Pass.code(),
         stdout: format!(
@@ -130,7 +159,8 @@ pub fn run_rattle_check(
     let ctx = vcs::build_workspace_context(paths, GitMode::Auto, net)
         .map_err(|err| format!("error: {err}"))?;
     let cfg = load_cfg_with_ctx(paths, &ctx)?;
-    Ok(run_check_gates_with_ctx(paths, &ctx, &cfg, opts, false)?.output)
+    let base_ref = cfg.workspace().base_ref.clone();
+    Ok(run_check_gates_with_ctx(paths, &ctx, &cfg, opts, &base_ref, false)?.output)
 }
 
 pub fn run_rattle_review(
@@ -155,208 +185,153 @@ pub fn run_rattle_review_with_base(
         hook_exit_code: None,
         offline: opts.network == NetworkMode::Offline,
     };
-    let gate_res = run_check_gates_with_ctx(paths, &ctx, &cfg, &check_opts, defer_swallows)?;
+    let effective_base =
+        base_ref_override.map_or_else(|| cfg.workspace().base_ref.clone(), str::to_owned);
+    let gate_res = run_check_gates_with_ctx(
+        paths,
+        &ctx,
+        &cfg,
+        &check_opts,
+        &effective_base,
+        defer_swallows,
+    )?;
     if gate_res.output.exit_code != RattleExitCode::Pass.code() {
         return Ok(gate_res.output);
     }
-    let Some(graph) = gate_res.graph else {
+    execute_review_after_gates(paths, &ctx, &cfg, opts, &effective_base, &gate_res)
+}
+
+fn execute_review_after_gates(
+    paths: &WorkspacePaths,
+    ctx: &WorkspaceContext,
+    cfg: &RattleGateConfig,
+    opts: &RattleReviewOptions,
+    effective_base: &str,
+    gate_res: &gates::CheckGateOutcome,
+) -> Result<RattleRunOutput, String> {
+    let Some(graph) = gate_res.graph.as_ref() else {
         return Err("error: missing workspace graph after passing gates".to_owned());
     };
-    let specs_checked = gate_res.specs_checked;
-    let dirty = gate_res.target_files;
-    let target_files = select_review_target_files(&graph, &dirty);
-    let diff_lines = ctx
-        .vcs
-        .changed_lines_by_file(paths, &target_files)
-        .unwrap_or_default();
-    let scip_idx = load_optional_scip(paths, false, opts.network);
-    let scip_lookup = scip_idx.as_ref().map(ScipSymbolLookup::new);
-    let (candidates, sig_dict, biz_units) =
-        collect_slm_candidates_and_context(&PacketCollectInput {
+    let specs_checked = gate_res.specs_checked.clone();
+    let deferred_swallows = &gate_res.deferred_swallow_diags;
+    let target_files = select_review_target_files(graph, &gate_res.target_files);
+    let scip_lookup = gate_res.scip_idx.as_ref().map(ScipSymbolLookup::new);
+    let bundle = collect_slm_candidates_and_context(&PacketCollectInput {
+        paths,
+        cfg,
+        graph,
+        pkg_map: &gate_res.pkg_map,
+        target_files: &target_files,
+        diff_lines_by_file: &gate_res.diff_lines_by_file,
+        scip_lookup: scip_lookup.as_ref(),
+    });
+    let gov = slm_stage::collect_arch_governance_for_packet(
+        paths,
+        cfg,
+        graph,
+        &target_files,
+        &gate_res.target_files,
+    )?;
+    if !gov.expired_waivers.is_empty() {
+        return Ok(slm_stage::format_expired_waiver_failure(
             paths,
-            ctx: &ctx,
-            cfg: &cfg,
-            graph: &graph,
-            target_files: &target_files,
-            diff_lines_by_file: &diff_lines,
-            scip_lookup: scip_lookup.as_ref(),
-        });
-    let (slm_status, slm_records) =
-        match run_optional_slm_triage(&paths.root, &cfg, &candidates, opts.slm_policy) {
-            Ok(pair) => pair,
+            cfg,
+            &gov.expired_waivers,
+        ));
+    }
+    let fail_fast_arch_warn =
+        opts.arch_warn_policy == ArchWarnPolicy::Fail && !gov.arch_warnings.is_empty();
+    let (slm_status, slm_records, mut_summary) =
+        match run_optional_review_stages(&ReviewStageInput {
+            paths,
+            cfg,
+            opts,
+            effective_base,
+            candidates: &bundle.candidates,
+            deferred_swallows,
+            skip_for_arch_warn: fail_fast_arch_warn,
+        })? {
+            Ok(triple) => triple,
             Err(early_out) => return Ok(early_out),
         };
-    let mut_summary = match run_review_mutants(paths, &cfg, opts)? {
-        Ok(summary) => summary,
-        Err(early_out) => return Ok(early_out),
-    };
     let any_escalated = slm_records.iter().any(|r| r.escalated);
+    let layer_edges_added =
+        mermaid_facts::compute_layer_edges_added(&mermaid_facts::LayerEdgeDiffInput {
+            paths,
+            ctx,
+            cfg,
+            pkg_map: &gate_res.pkg_map,
+            graph,
+            base_ref: effective_base,
+            target_files: &target_files,
+        })?;
+    let base_oid = ctx
+        .vcs
+        .resolve_ref_oid(paths, effective_base)
+        .map_err(|err| format!("error: {err}"))?;
     let packet = assemble_review_packet(&ReviewPacketInput {
         paths,
-        cfg: &cfg,
-        base_ref_override,
+        cfg,
+        base_oid: &base_oid,
         target_files,
         specs_checked,
-        payload: (slm_status, slm_records, mut_summary, sig_dict, biz_units),
+        layer_edges_added,
+        arch_warnings: gov.arch_warnings,
+        approved_governance: gov.approved_governance,
+        biz_facts: bundle.biz_facts,
+        payload: (
+            slm_status,
+            slm_records,
+            mut_summary,
+            bundle.resolved_sigs,
+            bundle.biz_units,
+        ),
     });
-    if let Some(dir) = &opts.emit_packet_dir {
-        write_packet_bundle(dir, &packet)?;
-    }
-    let stdout = render_review_stdout(&packet, opts.format)?;
-    let exit_code = if opts.fail_on_escalation && any_escalated {
-        RattleExitCode::SlmEscalation.code()
-    } else {
-        RattleExitCode::Pass.code()
-    };
-    Ok(RattleRunOutput { exit_code, stdout })
+    finalize_review_output(opts, cfg, &packet, any_escalated)
 }
 
-type PacketPayload = (
-    String,
-    Vec<slm_sidecar::SlmTriageRecord>,
-    MutationSummary,
-    Vec<ResolvedSignature>,
-    Vec<BusinessLogicUnit>,
-);
-
-struct ReviewPacketInput<'a> {
+struct ReviewStageInput<'a> {
     paths: &'a WorkspacePaths,
     cfg: &'a RattleGateConfig,
-    base_ref_override: Option<&'a str>,
-    target_files: BTreeSet<String>,
-    specs_checked: Vec<String>,
-    payload: PacketPayload,
+    opts: &'a RattleReviewOptions,
+    effective_base: &'a str,
+    candidates: &'a [crate::graph::slice_facts::SlmSliceCandidate],
+    deferred_swallows: &'a [crate::policy::RattleDiagnostic],
+    skip_for_arch_warn: bool,
 }
 
-fn assemble_review_packet(input: &ReviewPacketInput<'_>) -> FrontierReviewPacket {
-    let paths = input.paths;
-    let cfg = input.cfg;
-    let base_ref_override = input.base_ref_override;
-    let target_files = input.target_files.clone();
-    let specs_checked = input.specs_checked.clone();
-    let (slm_status, slm_records, mut_summary, sig_dict, biz_units) = input.payload.clone();
-    let head_oid = paths.read_head_oid().unwrap_or_else(|_| "nogit".to_owned());
-    let lock_sha = trust_lock::load_trust_lock(&paths.root, cfg)
-        .ok()
-        .flatten()
-        .map_or_else(
-            || "unlocked".to_owned(),
-            |d| format!("{}:{}", d.schema_version, d.file_hashes.len()),
-        );
-    let base_oid =
-        base_ref_override.map_or_else(|| cfg.workspace().base_ref.clone(), str::to_owned);
-    build_frontier_packet_with_budget(
-        PacketBuildInput {
-            base_oid,
-            head_oid,
-            trust_lock_sha256: lock_sha,
-            touched_files: target_files.into_iter().collect(),
-            slm_status,
-            mutation_summary: mut_summary,
-            mermaid_specs_checked: specs_checked.clone(),
-            resolved_signatures: sig_dict,
-            slm_records,
-            business_logic_review_units: biz_units,
-        },
-        cfg.frontier_packet().max_packet_tokens,
-        ArchitectureSummary {
-            layer_edges_added: Vec::new(),
-            mermaid_specs_checked: specs_checked,
-            spec_minus_code: Vec::new(),
-            code_minus_spec: Vec::new(),
-        },
-        ("PASSED", "PASSED", "PASSED"),
-    )
-}
+type OptionalReviewStages = (
+    String,
+    Vec<crate::audit::slm_sidecar::SlmTriageRecord>,
+    crate::audit::frontier_packet::MutationSummary,
+);
 
-fn select_review_target_files(
-    graph: &WorkspaceGraph,
-    dirty: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    if dirty.is_empty() {
-        graph
-            .files
-            .iter()
-            .filter(|(_, a)| a.role == FileRole::Prod)
-            .map(|(k, _)| k.clone())
-            .collect()
-    } else {
-        dirty
-            .iter()
-            .filter(|f| {
-                Path::new(f.as_str())
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-            })
-            .cloned()
-            .collect()
+fn run_optional_review_stages(
+    input: &ReviewStageInput<'_>,
+) -> Result<Result<OptionalReviewStages, RattleRunOutput>, String> {
+    if input.skip_for_arch_warn {
+        return Ok(Ok((
+            "SKIPPED_ARCH_WARN".to_owned(),
+            Vec::new(),
+            empty_mutation_summary(),
+        )));
     }
-}
-
-fn run_optional_slm_triage(
-    root: &Path,
-    cfg: &RattleGateConfig,
-    candidates: &[SlmSliceCandidate],
-    slm_policy: SlmRunPolicy,
-) -> Result<(String, Vec<slm_sidecar::SlmTriageRecord>), RattleRunOutput> {
-    if slm_policy == SlmRunPolicy::Disabled {
-        return Ok(("DISABLED".to_owned(), Vec::new()));
-    }
-    let autostart = matches!(
-        slm_policy,
-        SlmRunPolicy::OptionalAutostart | SlmRunPolicy::RequiredAutostart
-    );
-    let required = matches!(
-        slm_policy,
-        SlmRunPolicy::RequiredAutostart | SlmRunPolicy::RequiredNoAutostart
-    );
-    match slm_sidecar::triage_candidates_with_log(
-        root,
-        cfg.slm_sidecar(),
-        candidates,
-        autostart,
-        &cfg.workspace().slm_audit_log,
+    let (slm_status, slm_records) = match run_slm_stage(
+        input.paths,
+        input.cfg,
+        input.candidates,
+        input.deferred_swallows,
+        input.opts.slm_policy,
     ) {
-        Ok(recs) => {
-            let any_esc = recs.iter().any(|r| r.escalated);
-            Ok((
-                if any_esc { "ESCALATED" } else { "PASSED" }.to_owned(),
-                recs,
-            ))
-        }
-        Err(err) if required => Err(RattleRunOutput {
-            exit_code: RattleExitCode::SlmUnreachable.code(),
-            stdout: format!(
-                "[RG-SLM-000] sidecar:1:1: {err} | fix: start models/start-sidecar.ps1 or verify SHA-256\n"
-            ),
-        }),
-        Err(_) => Ok(("DEGRADED".to_owned(), Vec::new())),
-    }
-}
-
-const fn empty_mutation_summary() -> MutationSummary {
-    MutationSummary {
-        total_mutants: 0,
-        caught: 0,
-        excepted: 0,
-        survived: 0,
-        redundant_new_tests: 0,
-    }
-}
-
-fn render_review_stdout(
-    packet: &super::frontier_packet::FrontierReviewPacket,
-    format: RattleOutputFormat,
-) -> Result<String, String> {
-    match format {
-        RattleOutputFormat::Json => {
-            let mut s = serde_json::to_string_pretty(packet).map_err(|e| e.to_string())?;
-            s.push('\n');
-            Ok(s)
-        }
-        RattleOutputFormat::Markdown => Ok(super::frontier_packet::render_packet_markdown(packet)),
-        RattleOutputFormat::Compact => Ok(format_compact_review_summary(packet)),
-    }
+        Ok(pair) => pair,
+        Err(early_out) => return Ok(Err(early_out)),
+    };
+    let mut_summary =
+        match run_review_mutants(input.paths, input.cfg, input.opts, input.effective_base)? {
+            Ok(summary) => summary,
+            Err(early_out) => return Ok(Err(early_out)),
+        };
+    Ok(Ok((slm_status, slm_records, mut_summary)))
 }
 
 fn load_cfg(paths: &WorkspacePaths) -> Result<RattleGateConfig, String> {
@@ -371,4 +346,243 @@ fn load_cfg_with_ctx(
     let summaries = summarize_packages(&ctx.metadata);
     load_rattle_config(&paths.root, paths.explicit_config.as_deref(), &summaries)
         .map_err(|err| format!("config error: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base_ref_diffs_against_target_commit_and_populates_packet() {
+        use super::{
+            RattleOutputFormat, RattleReviewOptions, SlmRunPolicy, run_rattle_review_with_base,
+        };
+        use crate::policy::NetworkMode;
+        use crate::workspace::WorkspacePaths;
+        use std::process::Command;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let cfg = "[[layers]]\nname=\"core\"\nmodules=[\"core\"]\nallow_depends_on=[]\nrole=\"domain\"\n[[layers]]\nname=\"app\"\nmodules=[\"app\"]\nallow_depends_on=[\"core\"]\nrole=\"application\"\n[frontier_packet]\noutput_formats=[\"json\"]\ninclude_callee_signatures=false\ninclude_mermaid_diff=false\n";
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"br\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("rattle-gate.toml"), cfg).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod app;\npub mod core;\n").unwrap();
+        std::fs::write(root.join("src/core.rs"), "pub fn val() -> i32 { 7 }\n").unwrap();
+        std::fs::write(root.join("src/app.rs"), "pub fn run() -> i32 { 1 }\n").unwrap();
+        let git = |a: &[&str]| {
+            let o = Command::new("git")
+                .args(a)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{a:?}");
+            String::from_utf8(o.stdout).unwrap()
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "t@e"]);
+        git(&["config", "user.name", "t"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "c1"]);
+        let c1_oid = git(&["rev-parse", "HEAD"]);
+        std::fs::write(
+            root.join("src/app.rs"),
+            "use crate::core::val;\npub fn run() -> i32 { if val() == 0 { return 0; } val() }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "c2"]);
+        let pkt_dir = root.join("pkt_out");
+        let opts = RattleReviewOptions {
+            slm_policy: SlmRunPolicy::Disabled,
+            skip_mutants: true,
+            fail_on_escalation: false,
+            arch_warn_policy: super::ArchWarnPolicy::ReportOnly,
+            emit_packet_dir: Some(pkt_dir.clone()),
+            format: RattleOutputFormat::Json,
+            network: NetworkMode::Offline,
+        };
+        let res = run_rattle_review_with_base(
+            &WorkspacePaths::new(root, None).unwrap(),
+            &opts,
+            Some("HEAD~1"),
+        )
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "stdout={}", res.stdout);
+        assert!(
+            pkt_dir.join("frontier_packet.json").is_file()
+                && !pkt_dir.join("frontier_packet.md").exists()
+        );
+        let pkt: serde_json::Value = serde_json::from_str(&res.stdout).unwrap();
+        assert_eq!(pkt["workspace_meta"]["base_oid"], c1_oid.trim());
+        let arch = &pkt["architecture_and_mermaid_summary"];
+        assert_eq!(
+            arch["layer_edges_added"],
+            serde_json::json!(["app -> core"])
+        );
+        assert_eq!(arch["mermaid_specs_checked"], serde_json::json!([]));
+        assert_eq!(pkt["resolved_signatures"], serde_json::json!([]));
+        assert!(
+            pkt["business_logic_review_units"][0]["static_facts"]["fn_signature"]
+                .as_str()
+                .unwrap_or("")
+                .contains("pub fn run()")
+        );
+    }
+
+    #[test]
+    fn slm_overflow_fallback_and_degraded_safeguard_block_swallows() {
+        use super::{RattleOutputFormat, RattleReviewOptions, SlmRunPolicy, run_rattle_review};
+        use crate::policy::NetworkMode;
+        use crate::workspace::WorkspacePaths;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tempfile::TempDir;
+
+        let make_repo = |port: u16, extra: &str| {
+            let tmp = TempDir::new().unwrap();
+            std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+            std::fs::write(
+                tmp.path().join("Cargo.toml"),
+                "[package]\nname=\"slm_ov\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                tmp.path().join("rattle-gate.toml"),
+                format!("[mutation]\nenabled_in_audit = false\n[slm_sidecar]\nendpoint = \"http://127.0.0.1:{port}/v1/chat/completions\"\n{extra}"),
+            )
+            .unwrap();
+            std::fs::write(
+                tmp.path().join("src/lib.rs"),
+                "pub fn parse_a(raw: &str) -> u16 { raw.parse::<u16>().unwrap_or_default() }\npub fn parse_b(raw: &str) -> u16 { raw.parse::<u16>().unwrap_or_default() }\n",
+            )
+            .unwrap();
+            tmp
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /health") {
+                    r#"{"status":"ok"}"#.to_owned()
+                } else {
+                    let c = serde_json::json!({"request_id":"triage-0001","task_kind":"ERR_SWALLOW_VS_FALLBACK","cited_lines":[1],"rationale":"ok","verdict":"BENIGN","confidence":0.90}).to_string();
+                    serde_json::json!({"choices":[{"message":{"content":c}}]}).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let tmp = make_repo(port, "max_slices_per_audit = 1\n");
+        let opts = RattleReviewOptions {
+            slm_policy: SlmRunPolicy::OptionalNoAutostart,
+            skip_mutants: false,
+            fail_on_escalation: false,
+            arch_warn_policy: super::ArchWarnPolicy::ReportOnly,
+            emit_packet_dir: None,
+            format: RattleOutputFormat::Compact,
+            network: NetworkMode::Offline,
+        };
+        let res =
+            run_rattle_review(&WorkspacePaths::new(tmp.path(), None).unwrap(), &opts).unwrap();
+        server.join().unwrap();
+        assert_eq!(res.exit_code, 13, "stdout={}", res.stdout);
+        assert!(res.stdout.contains("RG-HACK-005"), "stdout={}", res.stdout);
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let tmp_deg = make_repo(dead_port, "");
+        let deg =
+            run_rattle_review(&WorkspacePaths::new(tmp_deg.path(), None).unwrap(), &opts).unwrap();
+        assert_eq!(deg.exit_code, 13, "stdout={}", deg.stdout);
+        assert!(deg.stdout.contains("RG-HACK-005"));
+    }
+
+    #[test]
+    fn arch_warn_policy_fails_until_waived_and_packet_records_governance() {
+        use super::{
+            ArchWarnPolicy, RattleOutputFormat, RattleReviewOptions, SlmRunPolicy,
+            run_rattle_review,
+        };
+        use crate::policy::{NetworkMode, RattleGateConfig};
+        use crate::workspace::WorkspacePaths;
+        use tempfile::TempDir;
+
+        assert!(
+            RattleGateConfig::default()
+                .trust_boundary()
+                .protected_globs
+                .iter()
+                .any(|g| g == "boundaries.toml")
+        );
+
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("src")).unwrap();
+        std::fs::write(
+            tmp.path().join("Cargo.toml"),
+            "[package]\nname=\"aw\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("src/lib.rs"),
+            "fn helper(x: i32) -> i32 { x + 1 }\npub fn forward(x: i32) -> i32 { helper(x) }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("boundaries.toml"),
+            "[[zones]]\nname=\"core\"\nprofile=\"application\"\nmodules=[\"lib\"]\nallow_depends_on=[]\n\n[[decisions]]\nid=\"D-1\"\nstatement=\"keep lib flat\"\nrationale=\"small crate\"\n",
+        )
+        .unwrap();
+        let fail_opts = RattleReviewOptions {
+            slm_policy: SlmRunPolicy::Disabled,
+            skip_mutants: true,
+            fail_on_escalation: false,
+            arch_warn_policy: ArchWarnPolicy::Fail,
+            emit_packet_dir: None,
+            format: RattleOutputFormat::Json,
+            network: NetworkMode::Offline,
+        };
+        let fail_res =
+            run_rattle_review(&WorkspacePaths::new(tmp.path(), None).unwrap(), &fail_opts).unwrap();
+        assert_eq!(fail_res.exit_code, 12, "stdout={}", fail_res.stdout);
+        let fail_pkt: serde_json::Value = serde_json::from_str(&fail_res.stdout).unwrap();
+        assert!(
+            fail_pkt["architecture_warnings"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|w| w["rule_id"] == "ARCH-WARN-PASSTHROUGH"))
+        );
+        assert!(
+            fail_pkt["approved_governance"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|g| g["id"] == "D-1"))
+        );
+
+        std::fs::write(
+            tmp.path().join("boundaries.toml"),
+            "[[zones]]\nname=\"core\"\nprofile=\"application\"\nmodules=[\"lib\"]\nallow_depends_on=[]\n\n[[decisions]]\nid=\"D-1\"\nstatement=\"keep lib flat\"\nrationale=\"small crate\"\n\n[[waivers]]\nid=\"W-1\"\nrule=\"ARCH-WARN-PASSTHROUGH\"\nscope=\"src/lib.rs\"\nreason=\"intentional public alias\"\nexpires=\"2099-12-31\"\n",
+        )
+        .unwrap();
+        let pass_res =
+            run_rattle_review(&WorkspacePaths::new(tmp.path(), None).unwrap(), &fail_opts).unwrap();
+        assert_eq!(pass_res.exit_code, 0, "stdout={}", pass_res.stdout);
+        let pass_pkt: serde_json::Value = serde_json::from_str(&pass_res.stdout).unwrap();
+        assert_eq!(pass_pkt["architecture_warnings"], serde_json::json!([]));
+        assert!(
+            pass_pkt["approved_governance"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|g| g["id"] == "W-1"))
+        );
+    }
 }

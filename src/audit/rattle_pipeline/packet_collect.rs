@@ -1,42 +1,48 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::boundary;
 use crate::graph::WorkspaceGraph;
 use crate::graph::slice_facts::{
-    SlmExtractOptions, SlmSliceCandidate, extract_slm_candidates_with_opts,
+    SlmExtractOptions, SlmSliceCandidate, StaticFacts, extract_fn_static_facts,
+    extract_slm_candidates_with_opts,
 };
 use crate::policy::{FileRole, RattleGateConfig};
 use crate::scip::ScipSymbolLookup;
-use crate::vcs::WorkspaceContext;
 use crate::workspace::WorkspacePaths;
 
 use super::super::frontier_packet::{BusinessLogicUnit, ResolvedSignature};
 
-pub(super) struct PacketCollectInput<'a> {
-    pub(super) paths: &'a WorkspacePaths,
-    pub(super) ctx: &'a WorkspaceContext,
-    pub(super) cfg: &'a RattleGateConfig,
-    pub(super) graph: &'a WorkspaceGraph,
-    pub(super) target_files: &'a BTreeSet<String>,
-    pub(super) diff_lines_by_file: &'a BTreeMap<String, BTreeSet<usize>>,
-    pub(super) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
+pub(crate) struct PacketCollectInput<'a> {
+    pub(crate) paths: &'a WorkspacePaths,
+    pub(crate) cfg: &'a RattleGateConfig,
+    pub(crate) graph: &'a WorkspaceGraph,
+    pub(crate) pkg_map: &'a BTreeMap<String, (String, String)>,
+    pub(crate) target_files: &'a BTreeSet<String>,
+    pub(crate) diff_lines_by_file: &'a BTreeMap<String, BTreeSet<usize>>,
+    pub(crate) scip_lookup: Option<&'a ScipSymbolLookup<'a>>,
 }
 
-pub(super) fn collect_slm_candidates_and_context(
+pub(crate) struct PacketContextBundle {
+    pub(crate) candidates: Vec<SlmSliceCandidate>,
+    pub(super) resolved_sigs: Vec<ResolvedSignature>,
+    pub(super) biz_units: Vec<BusinessLogicUnit>,
+    pub(super) biz_facts: Vec<StaticFacts>,
+}
+
+pub(crate) fn collect_slm_candidates_and_context(
     input: &PacketCollectInput<'_>,
-) -> (
-    Vec<SlmSliceCandidate>,
-    Vec<ResolvedSignature>,
-    Vec<BusinessLogicUnit>,
-) {
-    let pkg_map =
-        boundary::resolve_file_packages(&input.paths.root, &input.ctx.metadata, input.graph);
+) -> PacketContextBundle {
+    let pkg_map = input.pkg_map;
     let (sig_by_short, result_returning_fns) =
-        index_workspace_sigs(input.paths, input.graph, &pkg_map);
+        index_workspace_sigs(input.paths, input.graph, pkg_map);
+    let test_assert_pool = collect_workspace_test_assertions(input.paths, input.graph);
     let mut all_candidates = Vec::new();
     let mut biz_units = Vec::new();
+    let mut biz_facts = Vec::new();
+    let mut scip_sigs_seen = BTreeSet::new();
+    let mut scip_sigs = Vec::new();
     let mut referenced_short_names = BTreeSet::new();
     let mut seq = 0usize;
+    let include_sigs = input.cfg.frontier_packet().include_callee_signatures;
 
     for rel in input.target_files {
         let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel)) else {
@@ -45,10 +51,9 @@ pub(super) fn collect_slm_candidates_and_context(
         let (pkg_name, mod_path) = pkg_map
             .get(rel)
             .map_or(("workspace", ""), |(p, m)| (p.as_str(), m.as_str()));
-        let top_stem = mod_path.split("::").next().unwrap_or(mod_path);
         let role = input
             .cfg
-            .layer_for_module(pkg_name, top_stem)
+            .layer_for_module(pkg_name, mod_path.split("::").next().unwrap_or(mod_path))
             .map_or("domain", |l| l.role.as_str());
         let file_scip = input
             .scip_lookup
@@ -58,6 +63,7 @@ pub(super) fn collect_slm_candidates_and_context(
             &src,
             &SlmExtractOptions {
                 layer_role: role,
+                min_slice_lines: input.cfg.slm_sidecar().min_slice_lines,
                 max_slice_lines: input.cfg.slm_sidecar().max_slice_lines,
                 start_seq: seq,
                 scip_result_lines: file_scip.as_ref(),
@@ -66,22 +72,111 @@ pub(super) fn collect_slm_candidates_and_context(
             },
         );
         seq += cands.len();
-        enrich_candidate_signatures(&mut cands, &sig_by_short, &mut referenced_short_names);
+        if include_sigs {
+            enrich_candidate_signatures(&mut cands, &sig_by_short, &mut referenced_short_names);
+            collect_scip_sigs_for_cands(
+                input.scip_lookup,
+                rel,
+                &cands,
+                &mut scip_sigs_seen,
+                &mut scip_sigs,
+            );
+        }
         all_candidates.extend(cands);
         if let Some(lines) = input.diff_lines_by_file.get(rel)
             && !lines.is_empty()
         {
-            append_diff_biz_unit(rel, &src, lines, &mut biz_units);
+            let req = BizUnitReq {
+                rel,
+                src: &src,
+                layer_role: role,
+                diff_lines: lines,
+                test_assert_pool: &test_assert_pool,
+            };
+            append_diff_biz_unit(&req, &mut biz_units, &mut biz_facts);
         }
     }
 
     all_candidates.sort_by_key(|c| (!c.in_diff, c.task_kind.priority(), c.target_line));
-    let resolved_sigs: Vec<ResolvedSignature> = referenced_short_names
-        .iter()
-        .filter_map(|short| sig_by_short.get(short).cloned())
-        .take(40)
-        .collect();
-    (all_candidates, resolved_sigs, biz_units)
+    let resolved_sigs = finalize_resolved_sigs(
+        include_sigs,
+        &referenced_short_names,
+        &sig_by_short,
+        &mut scip_sigs_seen,
+        scip_sigs,
+    );
+    PacketContextBundle {
+        candidates: all_candidates,
+        resolved_sigs,
+        biz_units,
+        biz_facts,
+    }
+}
+
+fn collect_scip_sigs_for_cands(
+    scip_lookup: Option<&ScipSymbolLookup<'_>>,
+    rel: &str,
+    cands: &[SlmSliceCandidate],
+    seen: &mut BTreeSet<String>,
+    out: &mut Vec<ResolvedSignature>,
+) {
+    let Some(lk) = scip_lookup else {
+        return;
+    };
+    for cand in cands {
+        for (sym_path, def_at, rendered) in
+            lk.resolve_signatures_in_span(rel, cand.code_slice.start_line, cand.code_slice.end_line)
+        {
+            if seen.insert(sym_path.clone()) {
+                out.push(ResolvedSignature {
+                    symbol_path: sym_path,
+                    defined_at: def_at,
+                    rendered_signature: rendered,
+                });
+            }
+        }
+    }
+}
+
+fn finalize_resolved_sigs(
+    include_sigs: bool,
+    referenced: &BTreeSet<String>,
+    sig_by_short: &BTreeMap<String, ResolvedSignature>,
+    seen: &mut BTreeSet<String>,
+    mut sigs: Vec<ResolvedSignature>,
+) -> Vec<ResolvedSignature> {
+    if !include_sigs {
+        return Vec::new();
+    }
+    for short in referenced {
+        if let Some(sig) = sig_by_short.get(short)
+            && seen.insert(sig.symbol_path.clone())
+        {
+            sigs.push(sig.clone());
+        }
+    }
+    sigs.into_iter().take(40).collect()
+}
+
+fn collect_workspace_test_assertions(
+    paths: &WorkspacePaths,
+    graph: &WorkspaceGraph,
+) -> Vec<(String, String)> {
+    let mut pool = Vec::new();
+    for (rel, analyzed) in &graph.files {
+        if analyzed.role != FileRole::Test {
+            continue;
+        }
+        if let Ok(src) = std::fs::read_to_string(paths.root.join(rel)) {
+            for line in src.lines() {
+                let t = line.trim();
+                if t.starts_with("assert") && t.contains('(') {
+                    pool.push((rel.clone(), t.to_owned()));
+                }
+            }
+        }
+    }
+    pool
 }
 
 fn index_workspace_sigs(
@@ -89,7 +184,6 @@ fn index_workspace_sigs(
     graph: &WorkspaceGraph,
     pkg_map: &BTreeMap<String, (String, String)>,
 ) -> (BTreeMap<String, ResolvedSignature>, BTreeSet<String>) {
-    let mut sig_by_mod_name: BTreeMap<(String, String), ResolvedSignature> = BTreeMap::new();
     let mut sig_by_short: BTreeMap<String, ResolvedSignature> = BTreeMap::new();
     let mut result_returning_fns: BTreeSet<String> = BTreeSet::new();
     for (rel, analyzed) in &graph.files {
@@ -110,7 +204,6 @@ fn index_workspace_sigs(
             &mod_path,
             &ast.items,
             &mut SigCollectOut {
-                sig_by_mod_name: &mut sig_by_mod_name,
                 sig_by_short: &mut sig_by_short,
                 result_returning_fns: &mut result_returning_fns,
             },
@@ -157,7 +250,6 @@ pub(super) fn build_scip_result_map(
 }
 
 struct SigCollectOut<'a> {
-    sig_by_mod_name: &'a mut BTreeMap<(String, String), ResolvedSignature>,
     sig_by_short: &'a mut BTreeMap<String, ResolvedSignature>,
     result_returning_fns: &'a mut BTreeSet<String>,
 }
@@ -168,7 +260,6 @@ fn collect_sigs_from_items(
     items: &[syn::Item],
     out: &mut SigCollectOut<'_>,
 ) {
-    let sig_by_mod_name = &mut *out.sig_by_mod_name;
     let sig_by_short = &mut *out.sig_by_short;
     let result_returning_fns = &mut *out.result_returning_fns;
     for item in items {
@@ -183,7 +274,6 @@ fn collect_sigs_from_items(
                     defined_at: rel.to_owned(),
                     rendered_signature: render_fn_sig_from_ast(&f.sig),
                 };
-                sig_by_mod_name.insert((mod_path.to_owned(), name.clone()), sig.clone());
                 sig_by_short.entry(name).or_insert(sig);
             }
             syn::Item::Impl(imp) => {
@@ -198,7 +288,6 @@ fn collect_sigs_from_items(
                             defined_at: rel.to_owned(),
                             rendered_signature: render_fn_sig_from_ast(&f.sig),
                         };
-                        sig_by_mod_name.insert((mod_path.to_owned(), name.clone()), sig.clone());
                         sig_by_short.entry(name).or_insert(sig);
                     }
                 }
@@ -208,12 +297,24 @@ fn collect_sigs_from_items(
     }
 }
 
+struct BizUnitReq<'a> {
+    rel: &'a str,
+    src: &'a str,
+    layer_role: &'a str,
+    diff_lines: &'a BTreeSet<usize>,
+    test_assert_pool: &'a [(String, String)],
+}
+
 fn append_diff_biz_unit(
-    rel: &str,
-    src: &str,
-    diff_lines: &BTreeSet<usize>,
+    req: &BizUnitReq<'_>,
     biz_units: &mut Vec<BusinessLogicUnit>,
+    biz_facts: &mut Vec<StaticFacts>,
 ) {
+    let rel = req.rel;
+    let src = req.src;
+    let layer_role = req.layer_role;
+    let diff_lines = req.diff_lines;
+    let test_assert_pool = req.test_assert_pool;
     let all_lines: Vec<&str> = src.lines().collect();
     let Some(&first) = diff_lines.iter().next() else {
         return;
@@ -230,7 +331,16 @@ fn append_diff_biz_unit(
     if snippet.trim().is_empty() {
         return;
     }
-    let test_asserts: Vec<String> = all_lines
+    let (symbol_path, facts) = extract_fn_static_facts(src, layer_role, first, last).map_or_else(
+        || (rel.to_owned(), StaticFacts::default()),
+        |(enclosing, sf)| (format!("{rel}::{enclosing}"), sf),
+    );
+    let short_fn = facts
+        .enclosing_fn
+        .rsplit("::")
+        .next()
+        .unwrap_or(facts.enclosing_fn.as_str());
+    let mut test_asserts: Vec<String> = all_lines
         .iter()
         .filter(|l| {
             let t = l.trim();
@@ -239,12 +349,23 @@ fn append_diff_biz_unit(
         .take(8)
         .map(|l| (*l).trim().to_owned())
         .collect();
+    if !short_fn.is_empty() && test_asserts.len() < 8 {
+        for (_, stmt) in test_assert_pool {
+            if stmt.contains(short_fn) && !test_asserts.contains(stmt) {
+                test_asserts.push(stmt.clone());
+                if test_asserts.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
     biz_units.push(BusinessLogicUnit {
-        symbol_path: rel.to_owned(),
+        symbol_path,
         file_range: format!("{rel}:{start}-{end}"),
         unified_diff_or_slice: snippet,
         paired_test_assertions: test_asserts,
     });
+    biz_facts.push(facts);
 }
 
 fn returns_result(output: &syn::ReturnType) -> bool {

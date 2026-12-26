@@ -14,116 +14,6 @@ struct MermaidGraph {
     terms: Vec<NodeIndex>,
 }
 
-#[must_use]
-pub fn check_mermaid_code_diff(
-    spec: &MermaidSpec,
-    module_edges: &BTreeSet<(String, String)>,
-    enum_variants: &BTreeMap<String, BTreeSet<String>>,
-    fn_constructed_variants: &BTreeMap<String, BTreeSet<String>>,
-) -> Vec<RattleDiagnostic> {
-    let mut diags = Vec::new();
-    match spec.kind {
-        Some(MermaidKind::Flowchart) => diff_flowchart_edges(spec, module_edges, &mut diags),
-        Some(MermaidKind::StateDiagramV2) => {
-            diff_state_diagram_transitions(
-                spec,
-                enum_variants,
-                fn_constructed_variants,
-                &mut diags,
-            );
-        }
-        None => {}
-    }
-    diags
-}
-
-fn diff_flowchart_edges(
-    spec: &MermaidSpec,
-    module_edges: &BTreeSet<(String, String)>,
-    diags: &mut Vec<RattleDiagnostic>,
-) {
-    let governed: BTreeSet<&str> = spec.mod_map.values().map(String::as_str).collect();
-    let mut spec_edges = BTreeSet::new();
-    for (src, dst, line) in &spec.edges {
-        if let (Some(sm), Some(dm)) = (spec.mod_map.get(src), spec.mod_map.get(dst)) {
-            spec_edges.insert((sm.as_str(), dm.as_str()));
-            if sm != dm && !module_edges.contains(&(sm.clone(), dm.clone())) {
-                diags.push(mmd_diag(
-                    "RG-MMD-005",
-                    &spec.rel_path,
-                    *line,
-                    format!("spec edge '{src} -> {dst}' ({sm} -> {dm}) missing in Rust code"),
-                    "implement the declared module dependency completely",
-                ));
-            }
-        }
-    }
-    for (sm, dm) in module_edges {
-        if sm != dm
-            && governed.contains(sm.as_str())
-            && governed.contains(dm.as_str())
-            && !spec_edges.contains(&(sm.as_str(), dm.as_str()))
-        {
-            diags.push(mmd_diag(
-                "RG-MMD-006",
-                &spec.rel_path,
-                1,
-                format!("undeclared shadow dependency '{sm} -> {dm}' absent from Mermaid spec"),
-                "remove bypass coupling or update and re-lock spec via human review",
-            ));
-        }
-    }
-}
-
-fn diff_state_diagram_transitions(
-    spec: &MermaidSpec,
-    enum_variants: &BTreeMap<String, BTreeSet<String>>,
-    fn_constructed_variants: &BTreeMap<String, BTreeSet<String>>,
-    diags: &mut Vec<RattleDiagnostic>,
-) {
-    for (state_id, var_path) in &spec.state_map {
-        let (enum_name, variant) = split_enum_variant(var_path);
-        let found = enum_variants
-            .get(enum_name)
-            .is_some_and(|vs| vs.contains(variant));
-        if !found {
-            diags.push(mmd_diag(
-                "RG-MMD-005",
-                &spec.rel_path,
-                1,
-                format!("spec state '{state_id}' ({var_path}) missing in Rust enum"),
-                "define the mapped enum variant in Rust source",
-            ));
-        }
-    }
-    for (src, dst, line) in &spec.edges {
-        if src == "[*]" || dst == "[*]" {
-            continue;
-        }
-        if let Some(fn_path) = spec.fn_map.get(&(src.clone(), dst.clone())) {
-            let target_var = spec
-                .state_map
-                .get(dst)
-                .map_or(dst.as_str(), |vp| split_enum_variant(vp).1);
-            let short_fn = fn_path.rsplit("::").next().unwrap_or(fn_path.as_str());
-            let constructs = fn_constructed_variants
-                .get(short_fn)
-                .is_some_and(|vs| vs.contains(target_var));
-            if !constructs {
-                diags.push(mmd_diag(
-                    "RG-MMD-005",
-                    &spec.rel_path,
-                    *line,
-                    format!(
-                        "transition '{src} -> {dst}' ({fn_path}) does not construct variant '{target_var}'"
-                    ),
-                    "implement target state construction inside mapped transition function",
-                ));
-            }
-        }
-    }
-}
-
 pub(super) fn validate_pre_lock(
     spec: &MermaidSpec,
     cfg: &RattleGateConfig,
@@ -136,14 +26,6 @@ pub(super) fn validate_pre_lock(
     if let Some(base) = baseline {
         check_spec_fan_delta(spec, base, cfg, diags);
     }
-}
-
-fn split_enum_variant(var_path: &str) -> (&str, &str) {
-    let Some((prefix, variant)) = var_path.rsplit_once("::") else {
-        return ("", var_path);
-    };
-    let enum_name = prefix.rsplit("::").next().unwrap_or(prefix);
-    (enum_name, variant)
 }
 
 fn check_flowchart_layer_dag(

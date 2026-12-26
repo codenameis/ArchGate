@@ -8,9 +8,10 @@ use super::super::{
     parse_boundaries_toml, synthesize_zero_config,
 };
 use super::{
-    ClippyForceCfg, CohesionCfg, FrontierPacketCfg, LayerRole, MermaidCfg, MutationCfg,
-    RattleGateConfig, RattleLayerConfig, RattleWorkspaceCfg, RewardHackingCfg, RustAntipatternsCfg,
-    SlmSidecarCfg, TcbCfg, TrustBoundaryCfg,
+    ClippyForceCfg, ClippyTestAllowances, CohesionCfg, FrontierPacketCfg, LayerRole, MermaidCfg,
+    MutationCfg, REQUIRED_REASONING_EFFORT, RattleGateConfig, RattleLayerConfig,
+    RattleWorkspaceCfg, RewardHackingCfg, RustAntipatternsCfg, SlmSidecarCfg, TcbCfg,
+    TrustBoundaryCfg,
 };
 
 impl RattleGateConfig {
@@ -186,45 +187,102 @@ pub fn parse_rattle_gate_toml(raw: &str) -> Result<RattleGateConfig, PolicyError
     if let Some(tb) = table
         .get_mut("trust_boundary")
         .and_then(toml::Value::as_table_mut)
+        && let Some(val) = tb.remove("reject_env_rustflags_relaxation")
+        && val.as_bool() != Some(true)
     {
-        tb.remove("reject_env_rustflags_relaxation");
+        return Err(PolicyError::InvalidPolicy(
+            "trust_boundary.reject_env_rustflags_relaxation must be true (cannot disable)"
+                .to_owned(),
+        ));
     }
-    if let Some(cf) = table
-        .get_mut("clippy_force")
-        .and_then(toml::Value::as_table_mut)
-    {
-        for key in [
-            "allow_unwrap_in_tests",
-            "allow_expect_in_tests",
-            "allow_panic_in_tests",
-            "allow_indexing_slicing_in_tests",
-        ] {
-            cf.remove(key);
-        }
-    }
+    let test_allowances = extract_clippy_test_allowances(&mut table)?;
     let mut cfg: RattleGateConfig = table.try_into()?;
+    cfg.clippy_force.test_allowances = test_allowances;
     if let Some(kwargs) = &cfg.slm_sidecar.chat_template_kwargs {
         cfg.slm_sidecar.enable_thinking = kwargs.enable_thinking;
+        cfg.slm_sidecar.reasoning_effort = kwargs.reasoning_effort.clone();
     }
-    if cfg.slm_sidecar.max_slice_lines == 0 || cfg.slm_sidecar.max_slice_lines > 80 {
+    validate_slm_and_packet_cfg(&cfg)?;
+    Ok(cfg)
+}
+
+fn extract_clippy_test_allowances(table: &mut Table) -> Result<ClippyTestAllowances, PolicyError> {
+    let mut allowances = ClippyTestAllowances::default();
+    let Some(cf) = table
+        .get_mut("clippy_force")
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return Ok(allowances);
+    };
+    for (key, bit) in [
+        ("allow_unwrap_in_tests", ClippyTestAllowances::UNWRAP),
+        ("allow_expect_in_tests", ClippyTestAllowances::EXPECT),
+        ("allow_panic_in_tests", ClippyTestAllowances::PANIC),
+        (
+            "allow_indexing_slicing_in_tests",
+            ClippyTestAllowances::INDEXING,
+        ),
+    ] {
+        if let Some(val) = cf.remove(key) {
+            let Some(enabled) = val.as_bool() else {
+                return Err(PolicyError::InvalidPolicy(format!(
+                    "clippy_force.{key} must be a boolean"
+                )));
+            };
+            allowances.set_flag(bit, enabled);
+        }
+    }
+    Ok(allowances)
+}
+
+fn validate_slm_and_packet_cfg(cfg: &RattleGateConfig) -> Result<(), PolicyError> {
+    let slm = &cfg.slm_sidecar;
+    if slm.max_slice_lines == 0 || slm.max_slice_lines > 80 {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.max_slice_lines must be within 1..=80".to_owned(),
         ));
     }
-    if !(512..=524_288).contains(&cfg.slm_sidecar.context_size) {
+    if slm.min_slice_lines == 0 || slm.min_slice_lines > slm.max_slice_lines {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.min_slice_lines must be within 1..=max_slice_lines".to_owned(),
+        ));
+    }
+    if !(512..=524_288).contains(&slm.context_size) {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.context_size must be within 512..=524288".to_owned(),
         ));
     }
-    validate_reasoning_budget(&cfg.slm_sidecar)?;
-    if cfg.slm_sidecar.max_slices_per_audit == 0 {
+    validate_reasoning_budget(slm)?;
+    if slm.max_slices_per_audit == 0 {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.max_slices_per_audit must be >= 1".to_owned(),
         ));
     }
-    if cfg.slm_sidecar.max_input_tokens < 512 {
+    if slm.max_input_tokens < 512 {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.max_input_tokens must be >= 512".to_owned(),
+        ));
+    }
+    if !slm.temperature.is_finite() || !(0.0..=2.0).contains(&slm.temperature) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.temperature must be finite within 0.0..=2.0".to_owned(),
+        ));
+    }
+    if !slm.top_p.is_finite() || slm.top_p <= 0.0 || slm.top_p > 1.0 {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.top_p must be finite within (0.0, 1.0]".to_owned(),
+        ));
+    }
+    if !slm.repeat_penalty.is_finite() || !(0.5..=2.0).contains(&slm.repeat_penalty) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.repeat_penalty must be finite within 0.5..=2.0".to_owned(),
+        ));
+    }
+    if !cfg.mutation.timeout_multiplier.is_finite()
+        || !(0.1..=100.0).contains(&cfg.mutation.timeout_multiplier)
+    {
+        return Err(PolicyError::InvalidPolicy(
+            "mutation.timeout_multiplier must be finite within 0.1..=100.0".to_owned(),
         ));
     }
     if cfg.frontier_packet.max_packet_tokens < 512 {
@@ -232,8 +290,19 @@ pub fn parse_rattle_gate_toml(raw: &str) -> Result<RattleGateConfig, PolicyError
             "frontier_packet.max_packet_tokens must be >= 512".to_owned(),
         ));
     }
-    let esc = cfg.slm_sidecar.escalation_confidence_threshold;
-    let tcb_conf = cfg.slm_sidecar.tcb_soundness_confidence_min;
+    let formats = &cfg.frontier_packet.output_formats;
+    if formats.is_empty()
+        || !formats
+            .iter()
+            .all(|f| matches!(f.to_ascii_lowercase().as_str(), "json" | "markdown" | "md"))
+    {
+        return Err(PolicyError::InvalidPolicy(
+            "frontier_packet.output_formats must be non-empty subset of [\"json\", \"markdown\"]"
+                .to_owned(),
+        ));
+    }
+    let esc = slm.escalation_confidence_threshold;
+    let tcb_conf = slm.tcb_soundness_confidence_min;
     if !esc.is_finite() || !(0.0..=1.0).contains(&esc) {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.escalation_confidence_threshold must be finite within 0.0..=1.0"
@@ -245,7 +314,7 @@ pub fn parse_rattle_gate_toml(raw: &str) -> Result<RattleGateConfig, PolicyError
             "slm_sidecar.tcb_soundness_confidence_min must be finite within 0.0..=1.0".to_owned(),
         ));
     }
-    Ok(cfg)
+    Ok(())
 }
 
 pub fn load_rattle_config(
@@ -278,7 +347,8 @@ pub fn load_rattle_config(
             path: rattle_path,
             source,
         })?;
-        return parse_rattle_gate_toml(&raw);
+        let cfg = parse_rattle_gate_toml(&raw)?;
+        return Ok(cfg);
     }
     let legacy_path = root.join("boundaries.toml");
     if legacy_path.is_file() {
@@ -286,9 +356,9 @@ pub fn load_rattle_config(
             path: legacy_path,
             source,
         })?;
-        return Ok(RattleGateConfig::from_boundaries_policy(
-            &parse_boundaries_toml(&raw)?,
-        ));
+        let mut cfg = RattleGateConfig::from_boundaries_policy(&parse_boundaries_toml(&raw)?);
+        cfg.workspace.legacy_alias = Some("boundaries.toml".to_owned());
+        return Ok(cfg);
     }
     Ok(RattleGateConfig::from_boundaries_policy(
         &synthesize_zero_config(pkgs),
@@ -306,7 +376,27 @@ fn validate_reasoning_budget(slm: &SlmSidecarCfg) -> Result<(), PolicyError> {
             "slm_sidecar completion token caps must be >= 1".to_owned(),
         ));
     }
-    if slm.reasoning_budget <= 0 {
+    if !slm.enable_thinking || !slm.tcb_enable_thinking {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar thinking cannot be disabled; reasoning is locked to xhigh".to_owned(),
+        ));
+    }
+    if slm.reasoning_effort != REQUIRED_REASONING_EFFORT {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.reasoning_effort must be \"xhigh\"".to_owned(),
+        ));
+    }
+    if !(256..=8_192).contains(&slm.fit_target_mib) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.fit_target_mib must be within 256..=8192".to_owned(),
+        ));
+    }
+    if slm.reasoning_budget == 0 {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.reasoning_budget cannot be 0 under mandatory xhigh reasoning".to_owned(),
+        ));
+    }
+    if slm.reasoning_budget < 0 {
         return Ok(());
     }
     let budget = usize::try_from(slm.reasoning_budget).unwrap_or(usize::MAX);

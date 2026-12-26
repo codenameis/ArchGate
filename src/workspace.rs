@@ -2,7 +2,7 @@ mod cargo_meta;
 mod integrity;
 
 use std::collections::BTreeMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 
 use crate::policy::BaselineDoc;
@@ -27,17 +27,30 @@ pub struct LockPolicyFlags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalMode {
+    InteractiveTty,
+    NonInteractive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AgentEnv {
     agent_mode: bool,
     full_scan: bool,
+    terminal_mode: TerminalMode,
 }
 
 impl AgentEnv {
     #[must_use]
     pub fn from_process_env() -> Self {
+        let terminal_mode = if std::io::stdin().is_terminal() {
+            TerminalMode::InteractiveTty
+        } else {
+            TerminalMode::NonInteractive
+        };
         Self {
-            agent_mode: read_truthy_env("ARCHGATE_AGENT"),
+            agent_mode: read_truthy_env("ARCHGATE_AGENT") || read_truthy_env("CI_AGENT"),
             full_scan: read_truthy_env("ARCHGATE_FULL_SCAN"),
+            terminal_mode,
         }
     }
 
@@ -46,7 +59,23 @@ impl AgentEnv {
         Self {
             agent_mode,
             full_scan: false,
+            terminal_mode: if agent_mode {
+                TerminalMode::NonInteractive
+            } else {
+                TerminalMode::InteractiveTty
+            },
         }
+    }
+
+    #[must_use]
+    pub const fn with_terminal_mode(mut self, terminal_mode: TerminalMode) -> Self {
+        self.terminal_mode = terminal_mode;
+        self
+    }
+
+    #[must_use]
+    pub const fn terminal_mode(self) -> TerminalMode {
+        self.terminal_mode
     }
 
     #[must_use]

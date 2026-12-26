@@ -183,6 +183,7 @@ impl MutantsArgs {
         MutantsOptions {
             jobs: self.mutants_jobs,
             timeout_secs: self.mutants_timeout,
+            timeout_multiplier_hundredths: None,
             max_mutants: self.max_mutants,
             strict_tools: tool_strictness(self.strict_tools),
             strict_verify: if self.strict_verify {
@@ -192,6 +193,8 @@ impl MutantsArgs {
             },
             network: network_mode(offline),
             git_mode: self.git.into(),
+            base_ref: None,
+            flag_redundant_zero_kill_tests: false,
         }
     }
 }
@@ -234,6 +237,8 @@ struct AuditRattleArgs {
     slm: AuditRattleSlmFlags,
     #[command(flatten)]
     behavior: AuditRattleBehaviorFlags,
+    #[arg(long)]
+    fail_on_arch_warn: bool,
     #[arg(long, value_name = "DIR")]
     emit_packet: Option<std::path::PathBuf>,
     #[arg(long, value_name = "REV")]
@@ -276,6 +281,7 @@ impl AuditArgs {
             || self.rattle.slm.with_local_slm
             || self.rattle.behavior.require_slm
             || self.rattle.behavior.fail_on_escalation
+            || self.rattle.fail_on_arch_warn
             || self.rattle.emit_packet.is_some()
     }
 
@@ -288,7 +294,7 @@ impl AuditArgs {
         offline: bool,
     ) -> crate::audit::rattle_pipeline::RattleReviewOptions {
         use crate::audit::rattle_pipeline::{
-            RattleOutputFormat, RattleReviewOptions, SlmRunPolicy,
+            ArchWarnPolicy, RattleOutputFormat, RattleReviewOptions, SlmRunPolicy,
         };
         let slm_policy = if self.rattle.behavior.require_slm {
             SlmRunPolicy::RequiredAutostart
@@ -305,6 +311,11 @@ impl AuditArgs {
             slm_policy,
             skip_mutants: false,
             fail_on_escalation: self.rattle.behavior.fail_on_escalation,
+            arch_warn_policy: if self.rattle.fail_on_arch_warn {
+                ArchWarnPolicy::Fail
+            } else {
+                ArchWarnPolicy::ReportOnly
+            },
             emit_packet_dir: self.rattle.emit_packet.clone(),
             format,
             network: network_mode(offline),

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Block, Expr, File, Item, Macro};
+use syn::{Block, Expr, Item, Macro};
 
 use crate::policy::{RattleDiagnostic, RattleExitCode};
 
@@ -67,8 +67,8 @@ pub fn check_baseline_test_monotonicity(
     };
     let mut before_map = BTreeMap::new();
     let mut after_map = BTreeMap::new();
-    collect_test_assert_profiles(&before_ast, &mut before_map);
-    collect_test_assert_profiles(&after_ast, &mut after_map);
+    collect_test_assert_profiles(&before_ast.items, "", &mut before_map);
+    collect_test_assert_profiles(&after_ast.items, "", &mut after_map);
 
     let mut out = Vec::new();
     for (name, b_prof) in before_map {
@@ -142,17 +142,21 @@ fn compare_single_test_profile(
     }
 }
 
-fn collect_test_assert_profiles(ast: &File, out: &mut BTreeMap<String, TestAssertProfile>) {
-    for item in &ast.items {
+fn collect_test_assert_profiles(
+    items: &[Item],
+    mod_prefix: &str,
+    out: &mut BTreeMap<String, TestAssertProfile>,
+) {
+    for item in items {
         match item {
             Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {
-                    let sub = File {
-                        shebang: None,
-                        attrs: Vec::new(),
-                        items: inner.clone(),
+                    let next_prefix = if mod_prefix.is_empty() {
+                        m.ident.to_string()
+                    } else {
+                        format!("{mod_prefix}::{}", m.ident)
                     };
-                    collect_test_assert_profiles(&sub, out);
+                    collect_test_assert_profiles(inner, &next_prefix, out);
                 }
             }
             Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
@@ -163,7 +167,12 @@ fn collect_test_assert_profiles(ast: &File, out: &mut BTreeMap<String, TestAsser
                     .iter()
                     .find(|a| a.path().is_ident("should_panic"))
                     .and_then(extract_should_panic_expected);
-                out.insert(f.sig.ident.to_string(), prof);
+                let key = if mod_prefix.is_empty() {
+                    f.sig.ident.to_string()
+                } else {
+                    format!("{mod_prefix}::{}", f.sig.ident)
+                };
+                out.insert(key, prof);
             }
             _ => {}
         }
@@ -227,17 +236,44 @@ impl<'ast> Visit<'ast> for AssertMeasureVisitor<'_> {
             } else if txt == "true" || txt == "!false" {
                 *self.taut_count += 1;
             }
-            let has_ok_some = txt.contains(".is_ok()") || txt.contains(".is_some()");
-            let has_strong_oracle = txt.contains("&&")
-                || txt.contains("==")
-                || txt.contains("!=")
-                || txt.contains(".unwrap()");
-            if has_ok_some && !has_strong_oracle {
+            if is_weak_ok_some_assert(&name, &txt) {
                 *self.weak_count += 1;
             }
         }
         visit::visit_macro(self, node);
     }
+}
+
+fn is_weak_ok_some_assert(macro_name: &str, compact: &str) -> bool {
+    let inner = compact.strip_prefix('!').unwrap_or(compact);
+    if matches!(macro_name, "assert_eq" | "debug_assert_eq") {
+        let eq_bool = (compact.contains(".is_ok(),true")
+            || compact.contains("true,") && compact.contains(".is_ok()")
+            || compact.contains(".is_some(),true")
+            || compact.contains("true,") && compact.contains(".is_some()"))
+            && !compact.contains("&&");
+        return eq_bool;
+    }
+    if matches!(macro_name, "assert_ne" | "debug_assert_ne") {
+        return (compact.contains(".is_err(),true") || compact.contains(".is_ok(),false"))
+            && !compact.contains("&&");
+    }
+    if inner.starts_with("matches!(")
+        && (inner.contains(",Ok(_))")
+            || inner.contains(",Some(_))")
+            || inner.contains(",Ok(..))")
+            || inner.contains(",Some(..))"))
+    {
+        return true;
+    }
+    let has_ok_some = compact.contains(".is_ok()") || compact.contains(".is_some()");
+    let has_concrete_cmp = compact.contains("&&")
+        || compact.contains("==")
+        || compact.contains("!=")
+        || compact.contains(">=")
+        || compact.contains("<=")
+        || compact.contains("matches!(");
+    has_ok_some && !has_concrete_cmp
 }
 
 struct BlockCallVisitor<'a>(&'a mut BTreeSet<String>);

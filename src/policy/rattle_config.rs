@@ -7,17 +7,18 @@ use super::{PolicyMode, ZoneProfile};
 use defaults::{
     default_banned_mods, default_base_ref, default_cap_hint, default_clump, default_cog_max,
     default_comp_fan_out, default_comp_prod_loc, default_context_size, default_edition,
-    default_esc_conf, default_fail_log, default_fan_out, default_fn_args, default_fn_bools,
-    default_fn_lines, default_generic_loc, default_generic_stmts, default_lock_file,
-    default_max_comp_tok, default_max_deg_delta, default_max_inline, default_max_input_tok,
-    default_max_new_edges, default_max_slice_lines, default_max_slices, default_min_chars,
-    default_min_slice_lines, default_min_str, default_mutex_fields, default_nesting,
-    default_output_formats, default_packet_tokens, default_prod_loc, default_protected_globs,
-    default_reasoning_budget, default_repeat_penalty, default_schema, default_seed,
-    default_slm_audit_log, default_slm_endpoint, default_slm_model, default_spec_dir,
-    default_struct_bools, default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms,
-    default_thin_wrapper, default_timeout_ms, default_timeout_multiplier, default_top_p,
-    default_total_loc, default_tramp_depth, default_true,
+    default_esc_conf, default_fail_log, default_fan_out, default_fit_target_mib, default_fn_args,
+    default_fn_bools, default_fn_lines, default_generic_loc, default_generic_stmts,
+    default_lock_file, default_max_comp_tok, default_max_deg_delta, default_max_inline,
+    default_max_input_tok, default_max_new_edges, default_max_slice_lines, default_max_slices,
+    default_min_chars, default_min_slice_lines, default_min_str, default_mutex_fields,
+    default_nesting, default_output_formats, default_packet_tokens, default_prod_loc,
+    default_protected_globs, default_reasoning_budget, default_reasoning_effort,
+    default_repeat_penalty, default_schema, default_seed, default_slm_audit_log,
+    default_slm_endpoint, default_slm_model, default_spec_dir, default_struct_bools,
+    default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms, default_thin_wrapper,
+    default_timeout_ms, default_timeout_multiplier, default_top_p, default_total_loc,
+    default_tramp_depth, default_true,
 };
 pub use loader::{load_rattle_config, parse_rattle_gate_toml};
 
@@ -26,8 +27,13 @@ pub const DEFAULT_LOCK_FILE: &str = ".rattle-gate/trust.lock";
 pub const DEFAULT_FAIL_LOG: &str = ".rattle-gate/last_fail.log";
 pub const DEFAULT_SLM_AUDIT_LOG: &str = ".rattle-gate/slm_audit.jsonl";
 pub const DEFAULT_SLM_ENDPOINT: &str = "http://127.0.0.1:8091/v1/chat/completions";
-pub const DEFAULT_SLM_MODEL: &str = "nanbeige4.3-3b-q4_k_m";
+pub const DEFAULT_SLM_MODEL: &str = "qwen4-35b-a3b-opencode";
 pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";
+pub const DEFAULT_QWEN4_MODEL_FILENAME: &str =
+    "qwen4-opencode/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf";
+pub const DEFAULT_QWEN4_LORA_FILENAME: &str =
+    "qwen4-opencode/Qwen4-35B-A3B-opencode-adapted-lora-F16.gguf";
+pub const REQUIRED_REASONING_EFFORT: &str = "xhigh";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
@@ -177,6 +183,43 @@ pub struct TrustBoundaryCfg {
     pub lock_existing_tests: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClippyTestAllowances(u8);
+
+impl ClippyTestAllowances {
+    const UNWRAP: u8 = 1 << 0;
+    const EXPECT: u8 = 1 << 1;
+    const PANIC: u8 = 1 << 2;
+    const INDEXING: u8 = 1 << 3;
+    const ALL: u8 = Self::UNWRAP | Self::EXPECT | Self::PANIC | Self::INDEXING;
+
+    const fn allow_unwrap(self) -> bool {
+        (self.0 & Self::UNWRAP) != 0
+    }
+    const fn allow_expect(self) -> bool {
+        (self.0 & Self::EXPECT) != 0
+    }
+    const fn allow_panic(self) -> bool {
+        (self.0 & Self::PANIC) != 0
+    }
+    const fn allow_indexing_slicing(self) -> bool {
+        (self.0 & Self::INDEXING) != 0
+    }
+    const fn set_flag(&mut self, bit: u8, enabled: bool) {
+        if enabled {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+}
+
+impl Default for ClippyTestAllowances {
+    fn default() -> Self {
+        Self(Self::ALL)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClippyForceCfg {
@@ -192,6 +235,27 @@ pub struct ClippyForceCfg {
     pub struct_bool_fields_max: u32,
     #[serde(default)]
     pub extra_forbid: Vec<String>,
+    #[serde(skip)]
+    test_allowances: ClippyTestAllowances,
+}
+
+impl ClippyForceCfg {
+    #[must_use]
+    pub const fn allow_unwrap_in_tests(&self) -> bool {
+        self.test_allowances.allow_unwrap()
+    }
+    #[must_use]
+    pub const fn allow_expect_in_tests(&self) -> bool {
+        self.test_allowances.allow_expect()
+    }
+    #[must_use]
+    pub const fn allow_panic_in_tests(&self) -> bool {
+        self.test_allowances.allow_panic()
+    }
+    #[must_use]
+    pub const fn allow_indexing_slicing_in_tests(&self) -> bool {
+        self.test_allowances.allow_indexing_slicing()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,11 +373,13 @@ pub struct MermaidCfg {
     pub max_node_degree_delta: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatTemplateKwargsCfg {
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enable_thinking: bool,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,15 +392,25 @@ pub struct SlmSidecarCfg {
     #[serde(default)]
     pub models_dir: Option<String>,
     #[serde(default)]
+    pub model_filename: Option<String>,
+    #[serde(default)]
+    pub lora_filename: Option<String>,
+    #[serde(default)]
     pub expected_model_sha256: Option<String>,
     #[serde(default)]
+    pub expected_lora_sha256: Option<String>,
+    #[serde(default = "default_true")]
     pub enable_thinking: bool,
+    #[serde(default = "default_reasoning_effort")]
+    pub reasoning_effort: String,
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargsCfg>,
     #[serde(default = "default_true")]
     pub tcb_enable_thinking: bool,
     #[serde(default = "default_reasoning_budget")]
     pub reasoning_budget: i32,
+    #[serde(default = "default_fit_target_mib")]
+    pub fit_target_mib: usize,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_tcb_timeout_ms")]
@@ -460,7 +536,7 @@ max_slice_lines = 80
     fn rejects_slice_line_cap_over_80() {
         use super::{SlmSidecarCfg, parse_rattle_gate_toml};
         use crate::policy::PolicyError;
-        assert_eq!(SlmSidecarCfg::default().context_size, 8_192);
+        assert_eq!(SlmSidecarCfg::default().context_size, 16_384);
         let err = parse_rattle_gate_toml("[slm_sidecar]\nmax_slice_lines = 120\n").unwrap_err();
         assert!(matches!(err, PolicyError::InvalidPolicy(_)));
         let low = parse_rattle_gate_toml("[slm_sidecar]\ncontext_size = 128\n").unwrap_err();
@@ -475,37 +551,67 @@ max_slice_lines = 80
         use crate::policy::PolicyError;
 
         let defaults = SlmSidecarCfg::default();
-        assert_eq!(defaults.reasoning_budget, 384);
-        assert!(!defaults.enable_thinking);
+        assert_eq!(defaults.reasoning_budget, 3_072);
+        assert!(defaults.enable_thinking);
         assert!(defaults.tcb_enable_thinking);
-        assert_eq!(defaults.max_completion_tokens, 256);
-        assert_eq!(defaults.tcb_max_completion_tokens, 768);
-        assert_eq!(defaults.timeout_ms, 8_000);
-        assert_eq!(defaults.tcb_timeout_ms, 30_000);
+        assert_eq!(defaults.reasoning_effort, "xhigh");
+        assert_eq!(defaults.max_completion_tokens, 4_096);
+        assert_eq!(defaults.tcb_max_completion_tokens, 4_096);
+        assert_eq!(defaults.timeout_ms, 240_000);
+        assert_eq!(defaults.tcb_timeout_ms, 300_000);
+        assert_eq!(defaults.fit_target_mib, 1_024);
 
-        for valid in [-1, 0, 512] {
+        for valid in [-1, 1_024, 3_072] {
             let cfg =
                 parse_rattle_gate_toml(&format!("[slm_sidecar]\nreasoning_budget = {valid}\n"))
                     .unwrap();
             assert_eq!(cfg.slm_sidecar().reasoning_budget, valid);
         }
         let max_cfg = parse_rattle_gate_toml(
-            "[slm_sidecar]\nreasoning_budget = 65536\ntcb_max_completion_tokens = 65537\n",
+            "[slm_sidecar]\nreasoning_budget = 65536\nmax_completion_tokens = 65537\ntcb_max_completion_tokens = 65537\n",
         )
         .unwrap();
         assert_eq!(max_cfg.slm_sidecar().reasoning_budget, 65_536);
 
         for invalid in [
             "[slm_sidecar]\nreasoning_budget = -2\n",
+            "[slm_sidecar]\nreasoning_budget = 0\n",
             "[slm_sidecar]\nreasoning_budget = 65537\n",
             "[slm_sidecar]\nreasoning_budget = 70000\n",
-            "[slm_sidecar]\nreasoning_budget = 768\n",
-            "[slm_sidecar]\nenable_thinking = true\n",
+            "[slm_sidecar]\nreasoning_budget = 4096\n",
+            "[slm_sidecar]\nenable_thinking = false\n",
+            "[slm_sidecar]\ntcb_enable_thinking = false\n",
+            "[slm_sidecar]\nreasoning_effort = \"low\"\n",
+            "[slm_sidecar]\nchat_template_kwargs = { enable_thinking = true, reasoning_effort = \"high\" }\n",
+            "[slm_sidecar]\nfit_target_mib = 64\n",
             "[slm_sidecar]\ntcb_max_completion_tokens = 0\n",
             "[slm_sidecar]\nmax_completion_tokens = 0\n",
         ] {
             let err = parse_rattle_gate_toml(invalid).unwrap_err();
-            assert!(matches!(err, PolicyError::InvalidPolicy(_)));
+            assert!(
+                matches!(err, PolicyError::InvalidPolicy(_)),
+                "case={invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn slm_config_validation_rejects_out_of_range_values() {
+        use super::parse_rattle_gate_toml;
+        use crate::policy::PolicyError;
+
+        for bad in [
+            "[slm_sidecar]\ntemperature = 3.0\n",
+            "[slm_sidecar]\ntop_p = 0.0\n",
+            "[slm_sidecar]\nrepeat_penalty = 0.1\n",
+            "[slm_sidecar]\nmin_slice_lines = 90\n",
+            "[mutation]\ntimeout_multiplier = 0.0\n",
+            "[frontier_packet]\noutput_formats = [\"xml\"]\n",
+        ] {
+            assert!(matches!(
+                parse_rattle_gate_toml(bad).unwrap_err(),
+                PolicyError::InvalidPolicy(_)
+            ));
         }
     }
 }
