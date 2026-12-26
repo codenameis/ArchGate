@@ -92,6 +92,8 @@ pub struct BusinessLogicReviewUnit {
     pub symbol_path: String,
     pub file_range: String,
     pub static_facts: StaticFacts,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus_reasons: Vec<String>,
     pub unified_diff_or_slice: String,
     pub paired_test_assertions: Vec<String>,
 }
@@ -178,6 +180,18 @@ pub fn build_frontier_packet_with_facts(
     input: PacketBuildInput,
     biz_facts: Vec<StaticFacts>,
     max_tokens: usize,
+    arch: ArchitectureSummary,
+    tier_statuses: (&str, &str, &str),
+) -> FrontierReviewPacket {
+    let biz_meta = biz_facts.into_iter().map(|f| (f, Vec::new())).collect();
+    build_frontier_packet_for_review(input, biz_meta, max_tokens, arch, tier_statuses)
+}
+
+#[must_use]
+pub(crate) fn build_frontier_packet_for_review(
+    input: PacketBuildInput,
+    biz_meta: Vec<(StaticFacts, Vec<String>)>,
+    max_tokens: usize,
     mut arch: ArchitectureSummary,
     tier_statuses: (&str, &str, &str),
 ) -> FrontierReviewPacket {
@@ -196,17 +210,20 @@ pub fn build_frontier_packet_with_facts(
             code_slice: r.candidate.code_slice,
         })
         .collect();
-
-    let mut facts_iter = biz_facts.into_iter();
-    let business_logic_review_units: Vec<BusinessLogicReviewUnit> = input
+    let mut meta_iter = biz_meta.into_iter();
+    let business_logic_review_units = input
         .business_logic_review_units
         .into_iter()
-        .map(|u| BusinessLogicReviewUnit {
-            symbol_path: u.symbol_path,
-            file_range: u.file_range,
-            static_facts: facts_iter.next().unwrap_or_default(),
-            unified_diff_or_slice: u.unified_diff_or_slice,
-            paired_test_assertions: u.paired_test_assertions,
+        .map(|u| {
+            let (static_facts, focus_reasons) = meta_iter.next().unwrap_or_default();
+            BusinessLogicReviewUnit {
+                symbol_path: u.symbol_path,
+                file_range: u.file_range,
+                static_facts,
+                focus_reasons,
+                unified_diff_or_slice: u.unified_diff_or_slice,
+                paired_test_assertions: u.paired_test_assertions,
+            }
         })
         .collect();
 
@@ -249,9 +266,17 @@ pub fn build_frontier_packet_with_facts(
 }
 
 fn enforce_token_budget(packet: &mut FrontierReviewPacket, max_tokens: usize) {
+    packet
+        .business_logic_review_units
+        .sort_by_key(|u| u.focus_reasons.is_empty());
     let measure =
         |p: &FrontierReviewPacket| serde_json::to_string(p).map_or(0, |s| s.len()).div_ceil(4);
-    while measure(packet) > max_tokens && !packet.business_logic_review_units.is_empty() {
+    while measure(packet) > max_tokens
+        && packet
+            .business_logic_review_units
+            .last()
+            .is_some_and(|u| u.focus_reasons.is_empty())
+    {
         packet.business_logic_review_units.pop();
     }
     while measure(packet) > max_tokens && !packet.resolved_signatures.is_empty() {
@@ -260,148 +285,113 @@ fn enforce_token_budget(packet: &mut FrontierReviewPacket, max_tokens: usize) {
     while measure(packet) > max_tokens && packet.workspace_meta.touched_files.len() > 20 {
         packet.workspace_meta.touched_files.pop();
     }
+    while measure(packet) > max_tokens && !packet.business_logic_review_units.is_empty() {
+        packet.business_logic_review_units.pop();
+    }
     packet.workspace_meta.estimated_tokens = measure(packet);
 }
 
 #[must_use]
 pub fn render_packet_markdown(packet: &FrontierReviewPacket) -> String {
-    let mut md = String::new();
-    push_ln(&mut md, "# Gate Attestation & Workspace Meta");
-    push_ln(
-        &mut md,
-        &format!(
-            "- base_oid: `{}` | head_oid: `{}` | trust_lock: `{}` | est_tokens: `{}`",
-            packet.workspace_meta.base_oid,
-            packet.workspace_meta.head_oid,
-            packet.workspace_meta.trust_lock_sha256,
-            packet.workspace_meta.estimated_tokens
-        ),
-    );
-    let m = &packet.gate_attestation.mutation_summary;
-    push_ln(
-        &mut md,
-        &format!(
-            "- tier0: `{}` | tier1: `{}` | tier2: `{}` | slm: `{}` | mutants: `{}/{}` (survived `{}`)",
-            packet.gate_attestation.tier0_trust,
-            packet.gate_attestation.tier1_clippy_forbid,
-            packet.gate_attestation.tier2_static,
-            packet.gate_attestation.slm_status,
-            m.caught,
-            m.total_mutants,
-            m.survived
-        ),
-    );
-    push_ln(&mut md, "\n# Architecture & Mermaid Graph Diff Proof");
+    let mut out = Vec::new();
+    let wm = &packet.workspace_meta;
+    let ga = &packet.gate_attestation;
+    let m = &ga.mutation_summary;
     let arch = &packet.architecture_and_mermaid_summary;
-    push_ln(
-        &mut md,
-        &format!(
-            "- layer_edges_added: `{}` | specs_checked: `{}` | spec_minus_code: `{}` | code_minus_spec: `{}`",
-            if arch.layer_edges_added.is_empty() {
-                "none".to_owned()
-            } else {
-                arch.layer_edges_added.join(", ")
-            },
-            arch.mermaid_specs_checked.join(", "),
-            arch.spec_minus_code.len(),
-            arch.code_minus_spec.len()
-        ),
-    );
-    append_md_governance_sections(&mut md, packet);
-    push_ln(&mut md, "\n# Resolved External Signatures");
-    for sig in &packet.resolved_signatures {
-        push_ln(
-            &mut md,
-            &format!(
-                "- `{}` ({}): `{}`",
-                sig.symbol_path, sig.defined_at, sig.rendered_signature
-            ),
-        );
+    let edges = if arch.layer_edges_added.is_empty() {
+        "none".to_owned()
+    } else {
+        arch.layer_edges_added.join(", ")
+    };
+    out.push(format!(
+        "# Gate Attestation & Workspace Meta\n\
+         - base_oid: `{}` | head_oid: `{}` | trust_lock: `{}` | est_tokens: `{}`\n\
+         - tier0: `{}` | tier1: `{}` | tier2: `{}` | slm: `{}` | mutants: `{}/{}` (survived `{}`)\n\
+         \n# Architecture & Mermaid Graph Diff Proof\n\
+         - layer_edges_added: `{edges}` | specs_checked: `{}` | spec_minus_code: `{}` | code_minus_spec: `{}`",
+        wm.base_oid, wm.head_oid, wm.trust_lock_sha256, wm.estimated_tokens,
+        ga.tier0_trust, ga.tier1_clippy_forbid, ga.tier2_static, ga.slm_status,
+        m.caught, m.total_mutants, m.survived,
+        arch.mermaid_specs_checked.join(", "), arch.spec_minus_code.len(), arch.code_minus_spec.len()
+    ));
+    append_md_governance_sections(&mut out, packet);
+    out.push("\n# Resolved External Signatures".to_owned());
+    for s in &packet.resolved_signatures {
+        out.push(format!(
+            "- `{}` ({}): `{}`",
+            s.symbol_path, s.defined_at, s.rendered_signature
+        ));
     }
-    append_md_slices_and_questions(&mut md, packet);
-    md
+    append_md_slices_and_questions(&mut out, packet);
+    out.join("\n") + "\n"
 }
 
-fn append_md_governance_sections(md: &mut String, packet: &FrontierReviewPacket) {
-    push_ln(
-        md,
-        "\n# Architecture & Boundary Warnings (Action Required: Fix or Human-Approved Waiver)",
+fn append_md_governance_sections(out: &mut Vec<String>, packet: &FrontierReviewPacket) {
+    out.push(
+        "\n# Architecture & Boundary Warnings (Action Required: Fix or Human-Approved Waiver)"
+            .to_owned(),
     );
     if packet.architecture_warnings.is_empty() {
-        push_ln(md, "- None");
-    } else {
-        for w in &packet.architecture_warnings {
-            push_ln(
-                md,
-                &format!(
-                    "- [{}] `{}` `{}:{}` — {}",
-                    w.category, w.rule_id, w.file, w.line, w.message
-                ),
-            );
-        }
+        out.push("- None".to_owned());
     }
-    push_ln(
-        md,
-        "\n# Approved Governance Decisions & Active Waivers (Do Not Re-Flag)",
-    );
+    for w in &packet.architecture_warnings {
+        out.push(format!(
+            "- [{}] `{}` `{}:{}` — {}",
+            w.category, w.rule_id, w.file, w.line, w.message
+        ));
+    }
+    out.push("\n# Approved Governance Decisions & Active Waivers (Do Not Re-Flag)".to_owned());
     if packet.approved_governance.is_empty() {
-        push_ln(md, "- None");
-    } else {
-        for g in &packet.approved_governance {
-            push_ln(
-                md,
-                &format!("- [{}] `{}` ({}) — {}", g.kind, g.id, g.scope, g.summary),
-            );
-        }
+        out.push("- None".to_owned());
+    }
+    for g in &packet.approved_governance {
+        out.push(format!(
+            "- [{}] `{}` ({}) — {}",
+            g.kind, g.id, g.scope, g.summary
+        ));
     }
 }
 
-fn append_md_slices_and_questions(md: &mut String, packet: &FrontierReviewPacket) {
-    push_ln(md, "\n# Escalated Suspicious Slices (Tier 3)");
+fn append_md_slices_and_questions(out: &mut Vec<String>, packet: &FrontierReviewPacket) {
+    out.push("\n# Escalated Suspicious Slices (Tier 3)".to_owned());
     if packet.escalated_suspicious_slices.is_empty() {
-        push_ln(md, "- None");
+        out.push("- None".to_owned());
     }
-    for esc in &packet.escalated_suspicious_slices {
-        push_ln(
-            md,
-            &format!(
-                "\n## {} — `{}` ({}, conf={:.2})\n- rationale: {}\n- cited_lines: `{:?}`\n```rust\n{}\n```",
-                esc.request_id,
-                esc.task_kind,
-                esc.slm_verdict,
-                esc.slm_confidence,
-                esc.slm_rationale,
-                esc.cited_lines,
-                esc.code_slice.numbered_code
-            ),
-        );
+    for e in &packet.escalated_suspicious_slices {
+        out.push(format!(
+            "\n## {} — `{}` ({}, conf={:.2})\n- rationale: {}\n- cited_lines: `{:?}`\n```rust\n{}\n```",
+            e.request_id, e.task_kind, e.slm_verdict, e.slm_confidence,
+            e.slm_rationale, e.cited_lines, e.code_slice.numbered_code
+        ));
     }
-    push_ln(md, "\n# Business Logic Review Units");
-    for unit in &packet.business_logic_review_units {
-        let sf = &unit.static_facts;
-        push_ln(
-            md,
-            &format!(
-                "\n## `{}` ({})\n- signature: `{}` | early_returns: `{:?}` | mutated: `{:?}` | param_to_return: `{}`\n```rust\n{}\n```",
-                unit.symbol_path,
-                unit.file_range,
-                sf.fn_signature,
-                sf.early_return_lines,
-                sf.mutated_places,
-                sf.param_to_return_connected,
-                unit.unified_diff_or_slice
-            ),
-        );
+    out.push("\n# Business Logic Review Units".to_owned());
+    for u in &packet.business_logic_review_units {
+        let sf = &u.static_facts;
+        let tag = if u.focus_reasons.is_empty() {
+            ""
+        } else {
+            " [PRIORITY FORMULA/BOUNDARY]"
+        };
+        out.push(format!("\n## `{}` ({}){tag}", u.symbol_path, u.file_range));
+        if !u.focus_reasons.is_empty() {
+            out.push(format!("- focus_reasons: `{}`", u.focus_reasons.join(", ")));
+        }
+        out.push(format!(
+            "- signature: `{}` | early_returns: `{:?}` | mutated: `{:?}` | param_to_return: `{}`",
+            sf.fn_signature, sf.early_return_lines, sf.mutated_places, sf.param_to_return_connected
+        ));
+        if !u.paired_test_assertions.is_empty() {
+            out.push("- paired_test_assertions:".to_owned());
+            for a in &u.paired_test_assertions {
+                out.push(format!("  - `{a}`"));
+            }
+        }
+        out.push(format!("```rust\n{}\n```", u.unified_diff_or_slice));
     }
-    push_ln(md, "\n# Explicit Frontier Review Questions");
+    out.push("\n# Explicit Frontier Review Questions".to_owned());
     for q in &packet.explicit_review_questions {
-        push_ln(md, &format!("- {q}"));
+        out.push(format!("- {q}"));
     }
-}
-
-fn push_ln(buf: &mut String, line: &str) {
-    buf.push_str(line);
-    buf.push('\n');
 }
 
 pub fn write_packet_bundle(out_dir: &Path, packet: &FrontierReviewPacket) -> Result<(), String> {
@@ -479,5 +469,88 @@ mod tests {
         assert!(md.contains("# Approved Governance Decisions & Active Waivers"));
         assert!(md.contains("keep facade"));
         assert!(md.contains("# Explicit Frontier Review Questions"));
+    }
+
+    #[test]
+    fn budget_preserves_formula_focus_units_over_noise_and_renders_assertions() {
+        use super::{
+            ArchitectureSummary, BusinessLogicUnit, MutationSummary, PacketBuildInput,
+            ResolvedSignature, build_frontier_packet_for_review, render_packet_markdown,
+        };
+        use crate::graph::slice_facts::StaticFacts;
+        let units = vec![
+            BusinessLogicUnit {
+                symbol_path: "src/domain.rs::plain".to_owned(),
+                file_range: "src/domain.rs:1-40".to_owned(),
+                unified_diff_or_slice: "x".repeat(3_000),
+                paired_test_assertions: Vec::new(),
+            },
+            BusinessLogicUnit {
+                symbol_path: "src/domain.rs::discounted_price".to_owned(),
+                file_range: "src/domain.rs:50-55".to_owned(),
+                unified_diff_or_slice: "price.saturating_add(discount)".to_owned(),
+                paired_test_assertions: vec!["assert_eq!(got, 1200);".to_owned()],
+            },
+        ];
+        let meta = vec![
+            (StaticFacts::default(), Vec::new()),
+            (
+                StaticFacts::default(),
+                vec!["formula:checked_math(saturating_add)".to_owned()],
+            ),
+        ];
+        let sigs: Vec<ResolvedSignature> = (0..12)
+            .map(|i| ResolvedSignature {
+                symbol_path: format!("m::s{i}"),
+                defined_at: "src/m.rs".to_owned(),
+                rendered_signature: "y".repeat(200),
+            })
+            .collect();
+        let pkt = build_frontier_packet_for_review(
+            PacketBuildInput {
+                base_oid: "a".to_owned(),
+                head_oid: "b".to_owned(),
+                trust_lock_sha256: "c".to_owned(),
+                touched_files: vec!["src/domain.rs".to_owned()],
+                slm_status: "DISABLED".to_owned(),
+                mutation_summary: MutationSummary {
+                    total_mutants: 0,
+                    caught: 0,
+                    excepted: 0,
+                    survived: 0,
+                    redundant_new_tests: 0,
+                },
+                mermaid_specs_checked: Vec::new(),
+                resolved_signatures: sigs,
+                slm_records: Vec::new(),
+                business_logic_review_units: units,
+            },
+            meta,
+            900,
+            ArchitectureSummary {
+                layer_edges_added: Vec::new(),
+                mermaid_specs_checked: Vec::new(),
+                spec_minus_code: Vec::new(),
+                code_minus_spec: Vec::new(),
+            },
+            ("PASSED", "PASSED", "PASSED"),
+        );
+        assert!(
+            pkt.estimated_tokens() <= 900,
+            "est={}",
+            pkt.estimated_tokens()
+        );
+        assert_eq!(pkt.business_logic_review_units.len(), 1);
+        assert_eq!(
+            pkt.business_logic_review_units[0].symbol_path,
+            "src/domain.rs::discounted_price"
+        );
+        let md = render_packet_markdown(&pkt);
+        assert!(md.contains("[PRIORITY FORMULA/BOUNDARY]"), "{md}");
+        assert!(
+            md.contains("focus_reasons: `formula:checked_math(saturating_add)`"),
+            "{md}"
+        );
+        assert!(md.contains("assert_eq!(got, 1200);"), "{md}");
     }
 }

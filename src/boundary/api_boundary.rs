@@ -236,50 +236,7 @@ pub(crate) fn collect_architecture_warnings(input: &ArchWarningInput<'_>) -> Arc
         if !input.scope_files.is_none_or(|s| s.contains(rel_path)) {
             continue;
         }
-        for pt in &analyzed.summary.pub_pass_throughs {
-            let label = match &pt.owner_type {
-                Some(owner) => format!("{owner}::{}", pt.fn_name),
-                None => pt.fn_name.clone(),
-            };
-            warnings.push(Diagnostic {
-                rule_id: "ARCH-WARN-PASSTHROUGH".to_owned(),
-                severity: Severity::Warning,
-                file: rel_path.clone(),
-                line: pt.line.max(1),
-                message: format!(
-                    "shallow pass-through `pub fn {label}` forwards {} param(s) directly to `{}` without transformation",
-                    pt.param_count, pt.callee
-                ),
-                baseline_key: Some(policy::boundary_key(
-                    "ARCH-WARN-PASSTHROUGH",
-                    &label,
-                    rel_path,
-                )),
-            });
-        }
-        for wrapper in &analyzed.summary.pub_boundary_wrappers {
-            let (rule_id, reason) = match wrapper.kind {
-                BoundaryWrapperKind::ArcMutex | BoundaryWrapperKind::ArcRwLock => (
-                    "ARCH-WARN-BOUNDARY-SYNC",
-                    "exposes shared lock wrapper at public boundary; prefer ownership split or message passing",
-                ),
-                BoundaryWrapperKind::BoxDynTrait => (
-                    "ARCH-WARN-BOUNDARY-DYN",
-                    "exposes heap trait object at public boundary; verify dynamic dispatch is required",
-                ),
-            };
-            warnings.push(Diagnostic {
-                rule_id: rule_id.to_owned(),
-                severity: Severity::Warning,
-                file: rel_path.clone(),
-                line: wrapper.line.max(1),
-                message: format!(
-                    "`{}` uses `{}` ({reason})",
-                    wrapper.item_name, wrapper.detail
-                ),
-                baseline_key: Some(policy::boundary_key(rule_id, &wrapper.item_name, rel_path)),
-            });
-        }
+        collect_file_arch_warnings(rel_path, &analyzed.summary, &mut warnings);
     }
     let check_deny = input.dirty_files.is_none_or(|s| {
         s.iter().any(|f| {
@@ -296,6 +253,75 @@ pub(crate) fn collect_architecture_warnings(input: &ArchWarningInput<'_>) -> Arc
         ));
     }
     apply_arch_warn_waivers(input.policy, warnings)
+}
+
+fn collect_file_arch_warnings(
+    rel_path: &str,
+    summary: &crate::graph::LocalAstSummary,
+    warnings: &mut Vec<Diagnostic>,
+) {
+    for pt in &summary.pub_pass_throughs {
+        let label = match &pt.owner_type {
+            Some(owner) => format!("{owner}::{}", pt.fn_name),
+            None => pt.fn_name.clone(),
+        };
+        warnings.push(Diagnostic {
+            rule_id: "ARCH-WARN-PASSTHROUGH".to_owned(),
+            severity: Severity::Warning,
+            file: rel_path.to_owned(),
+            line: pt.line.max(1),
+            message: format!(
+                "shallow pass-through `pub fn {label}` forwards {} param(s) directly to `{}` without transformation",
+                pt.param_count, pt.callee
+            ),
+            baseline_key: Some(policy::boundary_key(
+                "ARCH-WARN-PASSTHROUGH",
+                &label,
+                rel_path,
+            )),
+        });
+    }
+    for wrapper in &summary.pub_boundary_wrappers {
+        let (rule_id, reason) = match wrapper.kind {
+            BoundaryWrapperKind::ArcMutex | BoundaryWrapperKind::ArcRwLock => (
+                "ARCH-WARN-BOUNDARY-SYNC",
+                "exposes shared lock wrapper at public boundary; prefer ownership split or message passing",
+            ),
+            BoundaryWrapperKind::BoxDynTrait => (
+                "ARCH-WARN-BOUNDARY-DYN",
+                "exposes heap trait object at public boundary; verify dynamic dispatch is required",
+            ),
+        };
+        warnings.push(Diagnostic {
+            rule_id: rule_id.to_owned(),
+            severity: Severity::Warning,
+            file: rel_path.to_owned(),
+            line: wrapper.line.max(1),
+            message: format!(
+                "`{}` uses `{}` ({reason})",
+                wrapper.item_name, wrapper.detail
+            ),
+            baseline_key: Some(policy::boundary_key(rule_id, &wrapper.item_name, rel_path)),
+        });
+    }
+    for chain in &summary.pub_temporal_chains {
+        warnings.push(Diagnostic {
+            rule_id: "ARCH-WARN-TEMPORAL-CHAIN".to_owned(),
+            severity: Severity::Warning,
+            file: rel_path.to_owned(),
+            line: chain.line.max(1),
+            message: format!(
+                "possible temporal decomposition on `{}` across public stages `{}` — consider merging into one deep operation or enforcing order with typestate",
+                chain.carrier_type,
+                chain.stage_fns.join(" -> ")
+            ),
+            baseline_key: Some(policy::boundary_key(
+                "ARCH-WARN-TEMPORAL-CHAIN",
+                &chain.carrier_type,
+                rel_path,
+            )),
+        });
+    }
 }
 
 fn apply_arch_warn_waivers(
@@ -516,5 +542,50 @@ pub fn shared(s: Arc<Mutex<i32>>) -> Box<dyn Send> { let h = s; Box::new(h) }
                 .iter()
                 .any(|w| w.rule_id == "WAIVER-EXPIRED")
         );
+    }
+
+    #[test]
+    fn emits_temporal_chain_warning_skips_typestate_and_honors_waiver() {
+        let tmp = TempDir::new().unwrap();
+        let src = r"
+pub struct Tx;
+pub fn init_tx() -> Tx { Tx }
+pub fn validate_tx(tx: &mut Tx) -> bool { let _ = tx; true }
+pub fn commit_tx(tx: Tx) { let _ = tx; }
+
+pub struct DraftOrder;
+pub struct ValidOrder;
+pub fn init_order() -> DraftOrder { DraftOrder }
+pub fn validate_order(o: DraftOrder) -> ValidOrder { let _ = o; ValidOrder }
+pub fn commit_order(o: ValidOrder) { let _ = o; }
+";
+        let graph = make_graph(&[("src/domain.rs", src)]);
+        let rep = collect_architecture_warnings(&ArchWarningInput {
+            root: tmp.path(),
+            policy: &sample_policy(Vec::new()),
+            graph: &graph,
+            scope_files: None,
+            dirty_files: None,
+        });
+        assert_eq!(rep.warnings.len(), 1, "{rep:?}");
+        assert_eq!(rep.warnings[0].rule_id, "ARCH-WARN-TEMPORAL-CHAIN");
+        assert!(rep.warnings[0].message.contains("`Tx`"));
+        assert!(!rep.warnings[0].message.contains("DraftOrder"));
+
+        let waived = collect_architecture_warnings(&ArchWarningInput {
+            root: tmp.path(),
+            policy: &sample_policy(vec![WaiverConfig {
+                id: "w-tc".to_owned(),
+                rule: "ARCH-WARN-TEMPORAL-CHAIN".to_owned(),
+                scope: "src/domain.rs".to_owned(),
+                reason: "staged wire protocol".to_owned(),
+                expires: Some("2099-12-31".to_owned()),
+            }]),
+            graph: &graph,
+            scope_files: None,
+            dirty_files: None,
+        });
+        assert!(waived.warnings.is_empty(), "{waived:?}");
+        assert!(waived.expired_waivers.is_empty(), "{waived:?}");
     }
 }

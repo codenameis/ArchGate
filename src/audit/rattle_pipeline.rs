@@ -1,3 +1,4 @@
+mod biz_units;
 mod collectors;
 mod gates;
 mod mermaid_facts;
@@ -278,7 +279,7 @@ fn execute_review_after_gates(
         layer_edges_added,
         arch_warnings: gov.arch_warnings,
         approved_governance: gov.approved_governance,
-        biz_facts: bundle.biz_facts,
+        biz_meta: bundle.biz_meta,
         payload: (
             slm_status,
             slm_records,
@@ -584,5 +585,95 @@ mod tests {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|g| g["id"] == "W-1"))
         );
+    }
+
+    #[test]
+    fn temporal_chain_warning_fails_until_waived_in_review() {
+        use super::{
+            ArchWarnPolicy, RattleOutputFormat, RattleReviewOptions, SlmRunPolicy,
+            run_rattle_review,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"tc_w\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod domain;\n").unwrap();
+        std::fs::write(
+            root.join("src/domain.rs"),
+            "pub struct Tx;\npub fn init_tx() -> Tx { Tx }\npub fn validate_tx(tx: &mut Tx) -> bool { let _ = tx; true }\npub fn commit_tx(tx: Tx) { let _ = tx; }\n",
+        )
+        .unwrap();
+        let zone = "[[zones]]\nname=\"domain\"\nprofile=\"domain_model\"\nmodules=[\"domain\"]\nallow_depends_on=[]\n";
+        std::fs::write(root.join("boundaries.toml"), zone).unwrap();
+        let wp = crate::workspace::WorkspacePaths::new(root, None).unwrap();
+        let opts = RattleReviewOptions {
+            slm_policy: SlmRunPolicy::Disabled,
+            skip_mutants: true,
+            fail_on_escalation: false,
+            arch_warn_policy: ArchWarnPolicy::Fail,
+            emit_packet_dir: None,
+            format: RattleOutputFormat::Json,
+            network: crate::policy::NetworkMode::Offline,
+        };
+        let fail_res = run_rattle_review(&wp, &opts).unwrap();
+        assert_eq!(fail_res.exit_code, 12, "{}", fail_res.stdout);
+        let pkt: serde_json::Value = serde_json::from_str(&fail_res.stdout).unwrap();
+        assert!(
+            pkt["architecture_warnings"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|w| w["rule_id"] == "ARCH-WARN-TEMPORAL-CHAIN")),
+            "{}",
+            fail_res.stdout
+        );
+        std::fs::write(
+            root.join("boundaries.toml"),
+            format!("{zone}[[waivers]]\nid=\"W-TC\"\nrule=\"ARCH-WARN-TEMPORAL-CHAIN\"\nscope=\"src/domain.rs\"\nreason=\"staged\"\nexpires=\"2099-12-31\"\n"),
+        )
+        .unwrap();
+        let pass_res = run_rattle_review(&wp, &opts).unwrap();
+        assert_eq!(pass_res.exit_code, 0, "{}", pass_res.stdout);
+    }
+
+    #[test]
+    fn formula_focus_preserves_r02_and_compact_hint_in_review() {
+        use super::*;
+        let (tmp, pads) = (tempfile::TempDir::new().unwrap(), "\n".repeat(55));
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let dom = |b: &str, e: &str| {
+            format!(
+                "pub fn banner() -> &'static str {{ \"{b}\" }}\n{pads}\
+                 pub fn discounted_price(price_cents: u64, discount_cents: u64) -> u64 {{ {e} }}\n\
+                 #[cfg(test)]\nmod tests {{ use super::discounted_price; \
+                 #[test] fn check_discount() {{ let got = discounted_price(1000, 200); assert_eq!(got, 1200); }} }}\n"
+            )
+        };
+        let v1 = dom("v1", "price_cents");
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"r02_f\"\nversion=\"0.1.0\"\nedition=\"2024\"\n").unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod domain;\n").unwrap();
+        std::fs::write(root.join("src/domain.rs"), v1).unwrap();
+        let git = |cmd: &str| {
+            let a: Vec<&str> = cmd.split_whitespace().collect();
+            assert!(std::process::Command::new("git").args(&a).current_dir(root).status().unwrap().success(), "{cmd}");
+        };
+        for cmd in ["init", "config user.email t@e", "config user.name t", "add .", "commit -m c1"] { git(cmd); }
+        std::fs::write(root.join("src/domain.rs"), dom("v2", "price_cents.saturating_add(discount_cents)")).unwrap();
+        for cmd in ["add .", "commit -m c2"] { git(cmd); }
+        let wp = crate::workspace::WorkspacePaths::new(root, None).unwrap();
+        let mut opts = RattleReviewOptions { slm_policy: SlmRunPolicy::Disabled, skip_mutants: true, fail_on_escalation: false, arch_warn_policy: ArchWarnPolicy::Fail, emit_packet_dir: None, format: RattleOutputFormat::Json, network: crate::policy::NetworkMode::Offline };
+        let res = run_rattle_review_with_base(&wp, &opts, Some("HEAD~1")).unwrap();
+        assert_eq!(res.exit_code, 0, "{}", res.stdout);
+        let pkt: serde_json::Value = serde_json::from_str(&res.stdout).unwrap();
+        let r02 = pkt["business_logic_review_units"].as_array().unwrap().iter().find(|u| u["symbol_path"].as_str().is_some_and(|s| s.ends_with("discounted_price"))).unwrap();
+        let ok = r02["focus_reasons"].as_array().is_some_and(|a| !a.is_empty()) && r02["paired_test_assertions"].as_array().is_some_and(|a| a.iter().any(|x| x == "assert_eq!(got, 1200);"));
+        assert!(ok, "{r02}");
+        opts.format = RattleOutputFormat::Compact;
+        let cmp = run_rattle_review_with_base(&wp, &opts, Some("HEAD~1")).unwrap();
+        assert_eq!(cmp.exit_code, 0, "{}", cmp.stdout);
+        assert!(cmp.stdout.contains("formula_focus=1") && cmp.stdout.contains("[REVIEW-FOCUS]") && cmp.stdout.contains("paired_asserts=1"), "{}", cmp.stdout);
     }
 }

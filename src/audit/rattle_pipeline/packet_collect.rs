@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::WorkspaceGraph;
 use crate::graph::slice_facts::{
-    SlmExtractOptions, SlmSliceCandidate, StaticFacts, extract_fn_static_facts,
-    extract_slm_candidates_with_opts,
+    SlmExtractOptions, SlmSliceCandidate, StaticFacts, extract_slm_candidates_with_opts,
 };
 use crate::policy::{FileRole, RattleGateConfig};
 use crate::scip::ScipSymbolLookup;
 use crate::workspace::WorkspacePaths;
 
 use super::super::frontier_packet::{BusinessLogicUnit, ResolvedSignature};
+use super::biz_units::{
+    FileBizUnitsReq, TestAssertionEntry, collect_file_biz_units, extract_file_test_entries,
+};
 
 pub(crate) struct PacketCollectInput<'a> {
     pub(crate) paths: &'a WorkspacePaths,
@@ -25,7 +27,7 @@ pub(crate) struct PacketContextBundle {
     pub(crate) candidates: Vec<SlmSliceCandidate>,
     pub(super) resolved_sigs: Vec<ResolvedSignature>,
     pub(super) biz_units: Vec<BusinessLogicUnit>,
-    pub(super) biz_facts: Vec<StaticFacts>,
+    pub(super) biz_meta: Vec<(StaticFacts, Vec<String>)>,
 }
 
 pub(crate) fn collect_slm_candidates_and_context(
@@ -34,10 +36,10 @@ pub(crate) fn collect_slm_candidates_and_context(
     let pkg_map = input.pkg_map;
     let (sig_by_short, result_returning_fns) =
         index_workspace_sigs(input.paths, input.graph, pkg_map);
-    let test_assert_pool = collect_workspace_test_assertions(input.paths, input.graph);
+    let workspace_test_entries = collect_workspace_test_entries(input.paths, input.graph);
     let mut all_candidates = Vec::new();
     let mut biz_units = Vec::new();
-    let mut biz_facts = Vec::new();
+    let mut biz_meta = Vec::new();
     let mut scip_sigs_seen = BTreeSet::new();
     let mut scip_sigs = Vec::new();
     let mut referenced_short_names = BTreeSet::new();
@@ -83,18 +85,13 @@ pub(crate) fn collect_slm_candidates_and_context(
             );
         }
         all_candidates.extend(cands);
-        if let Some(lines) = input.diff_lines_by_file.get(rel)
-            && !lines.is_empty()
-        {
-            let req = BizUnitReq {
-                rel,
-                src: &src,
-                layer_role: role,
-                diff_lines: lines,
-                test_assert_pool: &test_assert_pool,
-            };
-            append_diff_biz_unit(&req, &mut biz_units, &mut biz_facts);
-        }
+        append_if_prod_diff(
+            input,
+            (rel, &src, role),
+            &workspace_test_entries,
+            &mut biz_units,
+            &mut biz_meta,
+        );
     }
 
     all_candidates.sort_by_key(|c| (!c.in_diff, c.task_kind.priority(), c.target_line));
@@ -109,8 +106,53 @@ pub(crate) fn collect_slm_candidates_and_context(
         candidates: all_candidates,
         resolved_sigs,
         biz_units,
-        biz_facts,
+        biz_meta,
     }
+}
+
+fn append_if_prod_diff(
+    input: &PacketCollectInput<'_>,
+    file_ref: (&str, &str, &str),
+    workspace_test_entries: &[super::biz_units::TestAssertionEntry],
+    biz_units: &mut Vec<BusinessLogicUnit>,
+    biz_meta: &mut Vec<(StaticFacts, Vec<String>)>,
+) {
+    let (rel, src, layer_role) = file_ref;
+    if input
+        .graph
+        .files
+        .get(rel)
+        .is_some_and(|a| a.role == FileRole::Prod)
+        && let Some(diff_lines) = input.diff_lines_by_file.get(rel)
+        && !diff_lines.is_empty()
+    {
+        collect_file_biz_units(
+            &FileBizUnitsReq {
+                rel,
+                src,
+                layer_role,
+                diff_lines,
+                workspace_test_entries,
+            },
+            biz_units,
+            biz_meta,
+        );
+    }
+}
+
+fn collect_workspace_test_entries(
+    paths: &WorkspacePaths,
+    graph: &WorkspaceGraph,
+) -> Vec<TestAssertionEntry> {
+    let mut entries = Vec::new();
+    for (rel, analyzed) in &graph.files {
+        if analyzed.role == FileRole::Test
+            && let Ok(src) = std::fs::read_to_string(paths.root.join(rel))
+        {
+            extract_file_test_entries(&src, &mut entries);
+        }
+    }
+    entries
 }
 
 fn collect_scip_sigs_for_cands(
@@ -156,27 +198,6 @@ fn finalize_resolved_sigs(
         }
     }
     sigs.into_iter().take(40).collect()
-}
-
-fn collect_workspace_test_assertions(
-    paths: &WorkspacePaths,
-    graph: &WorkspaceGraph,
-) -> Vec<(String, String)> {
-    let mut pool = Vec::new();
-    for (rel, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Test {
-            continue;
-        }
-        if let Ok(src) = std::fs::read_to_string(paths.root.join(rel)) {
-            for line in src.lines() {
-                let t = line.trim();
-                if t.starts_with("assert") && t.contains('(') {
-                    pool.push((rel.clone(), t.to_owned()));
-                }
-            }
-        }
-    }
-    pool
 }
 
 fn index_workspace_sigs(
@@ -295,77 +316,6 @@ fn collect_sigs_from_items(
             _ => {}
         }
     }
-}
-
-struct BizUnitReq<'a> {
-    rel: &'a str,
-    src: &'a str,
-    layer_role: &'a str,
-    diff_lines: &'a BTreeSet<usize>,
-    test_assert_pool: &'a [(String, String)],
-}
-
-fn append_diff_biz_unit(
-    req: &BizUnitReq<'_>,
-    biz_units: &mut Vec<BusinessLogicUnit>,
-    biz_facts: &mut Vec<StaticFacts>,
-) {
-    let rel = req.rel;
-    let src = req.src;
-    let layer_role = req.layer_role;
-    let diff_lines = req.diff_lines;
-    let test_assert_pool = req.test_assert_pool;
-    let all_lines: Vec<&str> = src.lines().collect();
-    let Some(&first) = diff_lines.iter().next() else {
-        return;
-    };
-    let Some(&last) = diff_lines.iter().next_back() else {
-        return;
-    };
-    let start = first.saturating_sub(3).max(1);
-    let end = (last + 3).min(all_lines.len()).min(start + 39);
-    let snippet = all_lines
-        .get(start.saturating_sub(1)..end)
-        .unwrap_or(&[])
-        .join("\n");
-    if snippet.trim().is_empty() {
-        return;
-    }
-    let (symbol_path, facts) = extract_fn_static_facts(src, layer_role, first, last).map_or_else(
-        || (rel.to_owned(), StaticFacts::default()),
-        |(enclosing, sf)| (format!("{rel}::{enclosing}"), sf),
-    );
-    let short_fn = facts
-        .enclosing_fn
-        .rsplit("::")
-        .next()
-        .unwrap_or(facts.enclosing_fn.as_str());
-    let mut test_asserts: Vec<String> = all_lines
-        .iter()
-        .filter(|l| {
-            let t = l.trim();
-            t.starts_with("assert") && t.contains('(')
-        })
-        .take(8)
-        .map(|l| (*l).trim().to_owned())
-        .collect();
-    if !short_fn.is_empty() && test_asserts.len() < 8 {
-        for (_, stmt) in test_assert_pool {
-            if stmt.contains(short_fn) && !test_asserts.contains(stmt) {
-                test_asserts.push(stmt.clone());
-                if test_asserts.len() >= 8 {
-                    break;
-                }
-            }
-        }
-    }
-    biz_units.push(BusinessLogicUnit {
-        symbol_path,
-        file_range: format!("{rel}:{start}-{end}"),
-        unified_diff_or_slice: snippet,
-        paired_test_assertions: test_asserts,
-    });
-    biz_facts.push(facts);
 }
 
 fn returns_result(output: &syn::ReturnType) -> bool {

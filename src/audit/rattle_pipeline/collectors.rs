@@ -236,41 +236,61 @@ pub(super) fn format_compact_review_summary(packet: &FrontierReviewPacket) -> St
     } else {
         String::new()
     };
-    if packet.escalated_suspicious_slices.is_empty() {
-        let mut lines = vec![format!(
-            "OK slm={} escalated=0{warn_suffix} est_tokens={}",
+    let focus_units: Vec<_> = packet
+        .business_logic_review_units
+        .iter()
+        .filter(|u| !u.focus_reasons.is_empty())
+        .collect();
+    let focus_suffix = if focus_units.is_empty() {
+        String::new()
+    } else {
+        format!(" formula_focus={}", focus_units.len())
+    };
+    let mut lines = if packet.escalated_suspicious_slices.is_empty() {
+        vec![format!(
+            "OK slm={} escalated=0{warn_suffix}{focus_suffix} est_tokens={}",
             packet.slm_status(),
             packet.estimated_tokens()
+        )]
+    } else {
+        let mut head = vec![format!(
+            "ESCALATED slm={} count={}{warn_suffix}{focus_suffix} est_tokens={}",
+            packet.slm_status(),
+            packet.escalated_suspicious_slices.len(),
+            packet.estimated_tokens()
         )];
-        for w in &packet.architecture_warnings {
-            lines.push(format!(
-                "[{}] {}:{}: {}",
-                w.rule_id, w.file, w.line, w.message
+        for esc in &packet.escalated_suspicious_slices {
+            head.push(format!(
+                "[{}] {}:{}: {} (conf={:.2}) — {}",
+                esc.task_kind,
+                esc.code_slice.file,
+                esc.code_slice.start_line,
+                esc.slm_verdict,
+                esc.slm_confidence,
+                esc.slm_rationale
             ));
         }
-        return lines.join("\n") + "\n";
-    }
-    let mut lines = vec![format!(
-        "ESCALATED slm={} count={}{warn_suffix} est_tokens={}",
-        packet.slm_status(),
-        packet.escalated_suspicious_slices.len(),
-        packet.estimated_tokens()
-    )];
-    for esc in &packet.escalated_suspicious_slices {
-        lines.push(format!(
-            "[{}] {}:{}: {} (conf={:.2}) — {}",
-            esc.task_kind,
-            esc.code_slice.file,
-            esc.code_slice.start_line,
-            esc.slm_verdict,
-            esc.slm_confidence,
-            esc.slm_rationale
-        ));
-    }
+        head
+    };
     for w in &packet.architecture_warnings {
         lines.push(format!(
             "[{}] {}:{}: {}",
             w.rule_id, w.file, w.line, w.message
+        ));
+    }
+    for u in focus_units.iter().take(5) {
+        lines.push(format!(
+            "[REVIEW-FOCUS] {} ({}): {} (paired_asserts={})",
+            u.symbol_path,
+            u.file_range,
+            u.focus_reasons.join(", "),
+            u.paired_test_assertions.len()
+        ));
+    }
+    if focus_units.len() > 5 {
+        lines.push(format!(
+            "... (+{} more formula focus units in frontier_packet)",
+            focus_units.len() - 5
         ));
     }
     lines.join("\n") + "\n"

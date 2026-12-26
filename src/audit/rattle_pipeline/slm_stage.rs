@@ -9,7 +9,7 @@ use crate::workspace::WorkspacePaths;
 use super::super::frontier_packet::{
     ApprovedGovernanceNote, ArchitectureSummary, ArchitectureWarning, BusinessLogicUnit,
     FrontierReviewPacket, MutationSummary, PacketBuildInput, ResolvedSignature,
-    build_frontier_packet_with_facts, write_packet_bundle_with_formats,
+    build_frontier_packet_for_review, write_packet_bundle_with_formats,
 };
 use super::super::slm_sidecar::{self, SlmTriageRecord, SlmTriageResponse, SlmVerdict};
 use super::collectors::{exit_code_from_u8, format_compact_review_summary, format_failure_output};
@@ -34,7 +34,7 @@ pub(super) struct ReviewPacketInput<'a> {
     pub(super) layer_edges_added: Vec<String>,
     pub(super) arch_warnings: Vec<ArchitectureWarning>,
     pub(super) approved_governance: Vec<ApprovedGovernanceNote>,
-    pub(super) biz_facts: Vec<StaticFacts>,
+    pub(super) biz_meta: Vec<(StaticFacts, Vec<String>)>,
     pub(super) payload: PacketPayload,
 }
 
@@ -177,7 +177,7 @@ pub(super) fn assemble_review_packet(input: &ReviewPacketInput<'_>) -> FrontierR
         Vec::new()
     };
     let layer_edges_added = input.layer_edges_added.clone();
-    let biz_facts = input.biz_facts.clone();
+    let biz_meta = input.biz_meta.clone();
     let (slm_status, slm_records, mut_summary, sig_dict, biz_units) = input.payload.clone();
     let head_oid = paths.read_head_oid().unwrap_or_else(|_| "nogit".to_owned());
     let lock_sha = trust_lock::load_trust_lock(&paths.root, cfg)
@@ -187,7 +187,7 @@ pub(super) fn assemble_review_packet(input: &ReviewPacketInput<'_>) -> FrontierR
             || "unlocked".to_owned(),
             |d| format!("{}:{}", d.schema_version, d.file_hashes.len()),
         );
-    let mut packet = build_frontier_packet_with_facts(
+    let mut packet = build_frontier_packet_for_review(
         PacketBuildInput {
             base_oid,
             head_oid,
@@ -200,7 +200,7 @@ pub(super) fn assemble_review_packet(input: &ReviewPacketInput<'_>) -> FrontierR
             slm_records,
             business_logic_review_units: biz_units,
         },
-        biz_facts,
+        biz_meta,
         cfg.frontier_packet().max_packet_tokens,
         ArchitectureSummary {
             layer_edges_added,
@@ -351,6 +351,7 @@ fn classify_warning_category(rule_id: &str) -> &'static str {
     match rule_id {
         "ARCH-WARN-PASSTHROUGH" => "Shallow Pass-Through",
         "ARCH-WARN-BOUNDARY-SYNC" | "ARCH-WARN-BOUNDARY-DYN" => "DOD / Boundary Sync-Dyn",
+        "ARCH-WARN-TEMPORAL-CHAIN" => "Temporal Decomposition",
         "ARCH-DENY-SYNC" => "Deny Transitive Sync",
         "WAIVER-EXPIRED" => "Expired Waiver",
         _ => "Architecture Warning",

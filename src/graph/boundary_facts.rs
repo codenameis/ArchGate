@@ -1,4 +1,5 @@
 mod pass_through;
+mod temporal_chain;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,10 +12,12 @@ use syn::{
 use super::module_facts::walk_use_tree;
 use super::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use super::summary::{
-    BoundaryWrapperKind, LocalAstSummary, PubApiTypeRef, PubBoundaryWrapperFact, PubPassThroughFact,
+    BoundaryWrapperKind, LocalAstSummary, PubApiTypeRef, PubBoundaryWrapperFact,
+    PubPassThroughFact, PubTemporalChainFact,
 };
 use super::walk::{impl_item_attrs, item_attrs, trait_item_attrs};
 use pass_through::inspect_pass_through;
+use temporal_chain::collect_temporal_chains;
 
 const SKIP_TYPE_NAMES: [&str; 28] = [
     "Self", "bool", "char", "str", "usize", "isize", "u8", "u16", "u32", "u64", "u128", "i8",
@@ -31,6 +34,7 @@ pub(super) fn extract_boundary_facts(ast: &syn::File, summary: &mut LocalAstSumm
         type_refs: &mut summary.pub_api_type_refs,
         wrappers: &mut summary.pub_boundary_wrappers,
         pass_throughs: &mut summary.pub_pass_throughs,
+        temporal_chains: &mut summary.pub_temporal_chains,
         wrapper_seen: &mut wrapper_seen,
     };
     api_collector.visit_items(&ast.items);
@@ -40,6 +44,7 @@ struct PubApiCollector<'a> {
     type_refs: &'a mut Vec<PubApiTypeRef>,
     wrappers: &'a mut Vec<PubBoundaryWrapperFact>,
     pass_throughs: &'a mut Vec<PubPassThroughFact>,
+    temporal_chains: &'a mut Vec<PubTemporalChainFact>,
     wrapper_seen: &'a mut BTreeSet<(usize, String, BoundaryWrapperKind)>,
 }
 
@@ -47,6 +52,7 @@ impl PubApiCollector<'_> {
     fn visit_items(&mut self, items: &[Item]) {
         let pub_types = collect_pub_type_names(items);
         let mod_uses = collect_mod_use_map(items);
+        collect_temporal_chains(items, self.temporal_chains);
         let mut scope_cursor = self.type_refs.len();
         for item in items {
             if attrs_have_cfg_test(item_attrs(item).unwrap_or(&[])) {

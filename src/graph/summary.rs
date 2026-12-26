@@ -292,6 +292,13 @@ pub struct PubPassThroughFact {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubTemporalChainFact {
+    pub carrier_type: String,
+    pub stage_fns: Vec<String>,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
     pub prod_lines: usize,
@@ -351,6 +358,8 @@ pub struct LocalAstSummary {
     pub pub_boundary_wrappers: Vec<PubBoundaryWrapperFact>,
     #[serde(default)]
     pub pub_pass_throughs: Vec<PubPassThroughFact>,
+    #[serde(default)]
+    pub pub_temporal_chains: Vec<PubTemporalChainFact>,
 }
 
 impl LocalAstSummary {
