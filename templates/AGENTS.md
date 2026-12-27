@@ -1,8 +1,9 @@
 # Agent Harness Rules
 - Prefer deterministic `archgate` gates (`fast`, `verify`, `audit`) over prose.
 - Keep `>5` file edits gated by `.agents/.state/scope_contract.json` (with exact `head_oid`).
-- Dual-LOC: keep prod code `<= 450` LOC (`600` max for single-point routers) and total file `<= 800` LOC with `#[cfg(test)]`.
-- Split multi-pass modules into `src/<feature>/<pass>.rs` via `pub(super)`; zero `mod.rs` or horizontal buckets.
+- Circuit-breaker LOC: prod `<= 800` LOC and total file `<= 1,100` LOC with `#[cfg(test)]`; do not slice cohesive `< 500` prod LOC modules.
+- No `mod.rs`, horizontal buckets, `_part*/_aux/_ext/_ops/_wave*/_helpers` chunks, sibling cycles (`A <-> B`), God structs, or 3+-hop pass-through wrappers.
+- Use Newspaper Top-Down layout (public API/entry in top 40 lines -> core flow -> private helpers -> `#[cfg(test)]`) and linear `20-80` line functions (`<= 120` flat `match`).
 - Follow `.agents/rules/rust-invariants.md` and `boundaries.toml` strictly.
 - Never use `todo!()`, `unimplemented!()`, `dbg!()`, `#[allow(...)]`, Tier-1 `#[expect]`, or `std::env::set_var`.
 - Never weaken tests (Append-Only), delete fixtures, or edit protected config files.

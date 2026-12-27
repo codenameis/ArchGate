@@ -11,8 +11,8 @@ Thank you for contributing to ArchGate. Because ArchGate enforces strict archite
    - `L3a_analysis`: `cohesion`, `audit` (`audit -> cohesion` only; never `cohesion -> audit`)
    - `L3b_shell`: `cli`, `main`
 2. **File & Module Hygiene:**
-   - Keep every `.rs` file `<= 450` LOC using Edition 2024 parent-child submodules (`src/foo.rs` + `src/foo/bar.rs`).
-   - **Zero `mod.rs`** and **zero horizontal utility dumps** (`types.rs`, `errors.rs`, `traits.rs`, `constants.rs`, `utils.rs`, `helpers.rs`, `misc.rs`, `manager.rs`).
+   - Circuit-breaker LOC: keep prod code `<= 800` LOC (total `<= 1,100` LOC with `#[cfg(test)]`) using cohesive Edition 2024 parent-child submodules (`src/foo.rs` + `src/foo/bar.rs`). Do not prematurely split cohesive `< 500` prod LOC modules.
+   - **Zero `mod.rs`**, **zero horizontal utility dumps** (`types/errors/traits/constants/utils/helpers/misc/manager/aux/ext/ops.rs`), and **zero mechanical chunk files** (`*_part2`, `*_aux`, `*_ext`, `*_ops`, `*_wave*`).
 3. **Hardened Rust Lints ([Cargo.toml](Cargo.toml)):**
    - `unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `allow_attributes = "deny"`, `print_stdout = "deny"`, `print_stderr = "deny"`.
    - Never weaken tests, add `#[allow(...)]`, or call `std::env::set_var` / `remove_var` (inject `AgentEnv` or child-process `Command::env` instead).

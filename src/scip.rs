@@ -1,12 +1,12 @@
 mod lookup;
-mod proto;
-mod signature;
 mod symbol_paths;
 
 use std::path::PathBuf;
 use std::process::Command;
 
 use prost::Message;
+use syn::visit::{self, Visit};
+use syn::{FnArg, ImplItemFn, Type, TypePath, TypeReference};
 use tempfile::TempDir;
 use thiserror::Error;
 
@@ -17,11 +17,6 @@ pub use lookup::{
     ScipSymbolLookup, ScipTruncateType, classify_scip_use_target_is_trait,
     resolve_scip_truncate_receiver,
 };
-pub use proto::{
-    RawDocument, RawIndex, RawMetadata, RawOccurrence, RawRelationship, RawSymbolInformation,
-    RawToolInfo,
-};
-pub use signature::{ReceiverAccess, parse_receiver_access};
 
 const SYMBOL_ROLE_DEFINITION: i32 = 0x1;
 const REL_REFERENCE: u8 = 0b0001;
@@ -359,6 +354,226 @@ fn to_zero_based(val: i32) -> Option<usize> {
     u32::try_from(val)
         .ok()
         .and_then(|u| usize::try_from(u).ok())
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawIndex {
+    #[prost(message, optional, tag = "1")]
+    pub metadata: Option<RawMetadata>,
+    #[prost(message, repeated, tag = "2")]
+    pub documents: Vec<RawDocument>,
+    #[prost(message, repeated, tag = "3")]
+    pub external_symbols: Vec<RawSymbolInformation>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawMetadata {
+    #[prost(int32, tag = "1")]
+    pub version: i32,
+    #[prost(message, optional, tag = "2")]
+    pub tool_info: Option<RawToolInfo>,
+    #[prost(string, tag = "3")]
+    pub project_root: String,
+    #[prost(int32, tag = "4")]
+    pub text_document_encoding: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawToolInfo {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub version: String,
+    #[prost(string, repeated, tag = "3")]
+    pub arguments: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawDocument {
+    #[prost(string, tag = "4")]
+    pub language: String,
+    #[prost(string, tag = "1")]
+    pub relative_path: String,
+    #[prost(message, repeated, tag = "2")]
+    pub occurrences: Vec<RawOccurrence>,
+    #[prost(message, repeated, tag = "3")]
+    pub symbols: Vec<RawSymbolInformation>,
+    #[prost(string, tag = "5")]
+    pub text: String,
+    #[prost(int32, tag = "6")]
+    pub position_encoding: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawOccurrence {
+    #[prost(int32, repeated, tag = "1")]
+    pub range: Vec<i32>,
+    #[prost(string, tag = "2")]
+    pub symbol: String,
+    #[prost(int32, tag = "3")]
+    pub symbol_roles: i32,
+    #[prost(int32, repeated, tag = "7")]
+    pub enclosing_range: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawSymbolInformation {
+    #[prost(string, tag = "1")]
+    pub symbol: String,
+    // Tag 2 intentionally omitted to match official scip.proto numbering.
+    #[prost(string, repeated, tag = "3")]
+    pub documentation: Vec<String>,
+    #[prost(message, repeated, tag = "4")]
+    pub relationships: Vec<RawRelationship>,
+    #[prost(int32, tag = "5")]
+    pub kind: i32,
+    #[prost(string, tag = "6")]
+    pub display_name: String,
+    #[prost(message, optional, boxed, tag = "7")]
+    pub signature_documentation: Option<Box<RawDocument>>,
+    #[prost(string, tag = "8")]
+    pub enclosing_symbol: String,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RawRelationship {
+    #[prost(string, tag = "1")]
+    pub symbol: String,
+    #[prost(uint32, tag = "2")]
+    pub is_reference: u32,
+    #[prost(uint32, tag = "3")]
+    pub is_implementation: u32,
+    #[prost(uint32, tag = "4")]
+    pub is_type_definition: u32,
+    #[prost(uint32, tag = "5")]
+    pub is_definition: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiverAccess {
+    Write,
+    Read,
+    ConsumingWrite,
+}
+
+const FLAG_MUT_REF: u8 = 0b001;
+const FLAG_SHARED_REF: u8 = 0b010;
+const FLAG_SHARED_PTR: u8 = 0b100;
+
+struct ReceiverTypeVisitor {
+    flags: u8,
+}
+
+impl<'ast> Visit<'ast> for ReceiverTypeVisitor {
+    fn visit_type_reference(&mut self, node: &'ast TypeReference) {
+        if node.mutability.is_some() {
+            self.flags |= FLAG_MUT_REF;
+        } else {
+            self.flags |= FLAG_SHARED_REF;
+        }
+        visit::visit_type_reference(self, node);
+    }
+
+    fn visit_type_path(&mut self, node: &'ast TypePath) {
+        if let Some(last) = node.path.segments.last() {
+            let ident = last.ident.to_string();
+            if matches!(ident.as_str(), "Arc" | "Rc" | "Weak") {
+                self.flags |= FLAG_SHARED_PTR;
+            }
+        }
+        visit::visit_type_path(self, node);
+    }
+}
+
+#[must_use]
+pub fn parse_receiver_access(signature_text: &str) -> Option<ReceiverAccess> {
+    let fn_header = strip_leading_context_lines(signature_text);
+    let trimmed = fn_header.trim_end().trim_end_matches(';').trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let synthetic = if trimmed.ends_with('}') {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} {{}}")
+    };
+    let parsed: ImplItemFn = syn::parse_str(&synthetic).ok()?;
+    let first_arg = parsed.sig.inputs.first()?;
+    let FnArg::Receiver(receiver) = first_arg else {
+        return None;
+    };
+
+    Some(classify_receiver_type(&receiver.ty))
+}
+
+fn classify_receiver_type(ty: &Type) -> ReceiverAccess {
+    let mut visitor = ReceiverTypeVisitor { flags: 0 };
+    visitor.visit_type(ty);
+    if visitor.flags & FLAG_MUT_REF != 0 {
+        ReceiverAccess::Write
+    } else if visitor.flags & FLAG_SHARED_REF != 0 || visitor.flags & FLAG_SHARED_PTR != 0 {
+        ReceiverAccess::Read
+    } else {
+        ReceiverAccess::ConsumingWrite
+    }
+}
+
+fn strip_leading_context_lines(raw: &str) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut start_idx = 0usize;
+
+    while let Some(line) = lines.get(start_idx) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || is_leading_container_line(trimmed) {
+            start_idx += 1;
+        } else {
+            break;
+        }
+    }
+
+    lines.get(start_idx..).unwrap_or(&[]).join("\n")
+}
+
+fn is_leading_container_line(trimmed: &str) -> bool {
+    const CONTAINER_PREFIXES: [&str; 14] = [
+        "impl ",
+        "impl<",
+        "unsafe impl ",
+        "unsafe impl<",
+        "trait ",
+        "pub trait ",
+        "unsafe trait ",
+        "mod ",
+        "pub mod ",
+        "struct ",
+        "pub struct ",
+        "enum ",
+        "pub enum ",
+        "type ",
+    ];
+    if trimmed.starts_with("#[") || has_fn_signature_start(trimmed) {
+        return false;
+    }
+    if CONTAINER_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    !contains_word_fn(trimmed)
+}
+
+fn has_fn_signature_start(trimmed: &str) -> bool {
+    trimmed.starts_with("fn ")
+        || (trimmed.starts_with("pub")
+            || trimmed.starts_with("async ")
+            || trimmed.starts_with("unsafe ")
+            || trimmed.starts_with("const ")
+            || trimmed.starts_with("extern "))
+            && contains_word_fn(trimmed)
+}
+
+fn contains_word_fn(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "fn")
 }
 
 #[cfg(test)]

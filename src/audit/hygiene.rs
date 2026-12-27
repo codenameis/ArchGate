@@ -10,7 +10,7 @@ use crate::vcs::{GitMode, VcsBackend};
 use crate::workspace::{self, WorkspacePaths};
 
 const FILE_BLOAT_OVER_CAP_PROD_LINES: usize = 800;
-const FILE_BLOAT_OVER_CAP_TOTAL_LINES: usize = 800;
+const FILE_BLOAT_OVER_CAP_TOTAL_LINES: usize = 1100;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct HygieneFinding {

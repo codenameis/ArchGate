@@ -658,3 +658,204 @@ fn survivability_and_partial_destructure_skip_none_guarded_and_thin_dispatchers(
         vec![16, 17, 23, 24, 25]
     );
 }
+
+#[test]
+fn v63_audit_over_slice_topdown_and_omnibus_types() {
+    use std::fmt::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[workspace]\nresolver = \"3\"\nmembers = [\"core_app\", \"ui-types\"]\n",
+    );
+    write_file(
+        tmp.path(),
+        "core_app/Cargo.toml",
+        "[package]\nname = \"core_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "ui-types/Cargo.toml",
+        "[package]\nname = \"ui-types\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "ui-types/src/lib.rs",
+        "pub struct A { x: i32 }\npub struct B { x: i32 }\npub struct C { x: i32 }\npub struct D { x: i32 }\npub enum E { On, Off }\n",
+    );
+    write_file(
+        tmp.path(),
+        "core_app/src/lib.rs",
+        "pub mod sliced;\npub mod topdown_bad;\npub mod big_split;\n",
+    );
+    write_file(
+        tmp.path(),
+        "core_app/src/sliced.rs",
+        "mod detail;\npub fn run() -> i32 { detail::val() }\n",
+    );
+    write_file(
+        tmp.path(),
+        "core_app/src/sliced/detail.rs",
+        "pub(super) fn val() -> i32 { 7 }\n",
+    );
+    let mut big_child = String::new();
+    for i in 0..520 {
+        writeln!(big_child, "pub(super) fn k_{i}() -> i32 {{ {i} }}").unwrap();
+    }
+    write_file(
+        tmp.path(),
+        "core_app/src/big_split.rs",
+        "mod heavy;\npub fn run() -> i32 { heavy::k_0() }\n",
+    );
+    write_file(tmp.path(), "core_app/src/big_split/heavy.rs", &big_child);
+
+    let mut bottom_up = String::new();
+    bottom_up.push_str("fn h1(x: i32) -> i32 { x + 1 }\nfn h2(x: i32) -> i32 { x + 2 }\n");
+    for i in 0..80 {
+        writeln!(bottom_up, "const PAD_{i}: i32 = {i};").unwrap();
+    }
+    bottom_up.push_str("pub fn public_entry(x: i32) -> i32 { h1(x) + h2(x) + PAD_0 }\n");
+    write_file(tmp.path(), "core_app/src/topdown_bad.rs", &bottom_up);
+
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 50,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "hygiene={:?}", res.report.hygiene);
+    let hyg = &res.report.hygiene;
+    assert!(
+        hyg.iter()
+            .any(|h| h.kind == "HYG-OVER-SLICE-001" && h.file == "core_app/src/sliced.rs")
+    );
+    assert!(
+        !hyg.iter()
+            .any(|h| h.kind == "HYG-OVER-SLICE-001" && h.file == "core_app/src/big_split.rs")
+    );
+    assert!(
+        hyg.iter()
+            .any(|h| h.kind == "HYG-LAYOUT-TOPDOWN-001" && h.file == "core_app/src/topdown_bad.rs")
+    );
+    let sigs = res.report.signals.unwrap_or_default();
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-OMNIBUS-TYPES-CRATE-001" && s.file == "ui-types/src/lib.rs")
+    );
+}
+
+#[test]
+fn v63_audit_shallow_wrapper_mirror_dto_god_struct_and_encap_leak() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"core_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "src/lib.rs",
+        "pub mod wrappers;\npub mod mirrors;\npub mod god;\npub mod p1;\npub mod p2;\n",
+    );
+    write_file(tmp.path(), "src/p1.rs", "pub fn a() -> i32 { 1 }\n");
+    write_file(tmp.path(), "src/p2.rs", "pub fn b() -> i32 { 2 }\n");
+    let wrappers_src = concat!(
+        "fn base(x: i32) -> i32 { x + 1 }\n",
+        "fn hop2(x: i32) -> i32 { base(x) }\n",
+        "fn hop1(x: i32) -> i32 { hop2(x) }\n",
+        "pub fn entry(x: i32) -> i32 { hop1(x) }\n",
+        "pub struct Inner;\n",
+        "impl Inner {\n",
+        "    pub fn a(&self, x: i32) -> i32 { x + 1 }\n",
+        "    pub fn b(&self, x: i32) -> i32 { x + 2 }\n",
+        "    pub fn c(&self, x: i32) -> i32 { x + 3 }\n",
+        "    pub fn d(&self, x: i32) -> i32 { x + 4 }\n",
+        "}\n",
+        "pub struct Mid { inner: Inner }\n",
+        "impl Mid {\n",
+        "    pub fn a(&self, x: i32) -> i32 { self.inner.a(x) }\n",
+        "    pub fn b(&self, x: i32) -> i32 { self.inner.b(x) }\n",
+        "    pub fn c(&self, x: i32) -> i32 { self.inner.c(x) }\n",
+        "    pub fn d(&self, x: i32) -> i32 { self.inner.d(x) }\n",
+        "}\n",
+        "#[repr(transparent)]\n",
+        "pub struct WrapNewtype(Inner);\n",
+        "impl WrapNewtype {\n",
+        "    pub fn a(&self, x: i32) -> i32 { self.0.a(x) }\n",
+        "    pub fn b(&self, x: i32) -> i32 { self.0.b(x) }\n",
+        "    pub fn c(&self, x: i32) -> i32 { self.0.c(x) }\n",
+        "    pub fn d(&self, x: i32) -> i32 { self.0.d(x) }\n",
+        "}\n",
+    );
+    write_file(tmp.path(), "src/wrappers.rs", wrappers_src);
+    let mirrors_src = concat!(
+        "pub struct CfgA { pub a: i32, pub b: i32, pub c: i32, pub d: i32 }\n",
+        "pub struct CfgB { pub a: i32, pub b: i32, pub c: i32, pub d: i32 }\n",
+        "impl From<CfgA> for CfgB {\n",
+        "    fn from(s: CfgA) -> Self {\n",
+        "        Self { a: s.a, b: s.b, c: s.c, d: s.d }\n",
+        "    }\n",
+        "}\n",
+    );
+    write_file(tmp.path(), "src/mirrors.rs", mirrors_src);
+    let god_src = concat!(
+        "use std::collections::HashMap;\n",
+        "pub struct GodState {\n",
+        "    pub(crate) map: HashMap<u32, u32>,\n",
+        "    a: i32, b: i32, c: i32, d: i32, e: i32,\n",
+        "    f: i32, g: i32, h: i32, i: i32,\n",
+        "}\n",
+        "impl GodState {\n",
+        "    pub fn set_a(&mut self, v: i32) { self.a = v; }\n",
+        "    pub fn set_f(&mut self, v: i32) { self.f = v; }\n",
+        "}\n",
+    );
+    write_file(tmp.path(), "src/god.rs", god_src);
+
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 50,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0, "hygiene={:?}", res.report.hygiene);
+    let sigs = res.report.signals.unwrap_or_default();
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-SHALLOW-WRAPPER-001" && s.detail.contains("chain:entry"))
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-SHALLOW-WRAPPER-001" && s.detail.contains("struct:Mid"))
+    );
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-SHALLOW-WRAPPER-001" && s.detail.contains("WrapNewtype"))
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-MIRROR-DTO-001" && s.file == "src/mirrors.rs")
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-GOD-STRUCT-001" && s.file == "src/god.rs")
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.file == "src/god.rs")
+    );
+}

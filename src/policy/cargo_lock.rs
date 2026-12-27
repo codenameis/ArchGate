@@ -12,7 +12,7 @@ pub const RUNTIME_ARTIFACTS: [&str; 8] = [
     ".rattle-gate/frontier_packet.md",
 ];
 
-pub const BANNED_FILENAMES: [&str; 9] = [
+pub const BANNED_FILENAMES: [&str; 12] = [
     "mod.rs",
     "types.rs",
     "errors.rs",
@@ -22,6 +22,9 @@ pub const BANNED_FILENAMES: [&str; 9] = [
     "helpers.rs",
     "misc.rs",
     "manager.rs",
+    "aux.rs",
+    "ext.rs",
+    "ops.rs",
 ];
 
 const PROTECTED_EXACT_PATHS: [&str; 19] = [
@@ -115,18 +118,76 @@ pub fn is_protected_path(rel_path: &str) -> bool {
     classify_protected_path(rel_path) == ProtectedPathKind::Protected
 }
 
+const BANNED_SUFFIXES: [&str; 9] = [
+    "_utils", "_helpers", "_common", "_types", "_misc", "_manager", "_aux", "_ext", "_ops",
+];
+
+#[must_use]
+pub fn is_banned_module_stem(stem: &str, allow_mod_rs: bool) -> bool {
+    let s = stem.to_ascii_lowercase();
+    if matches!(s.as_str(), "lib" | "main" | "build") || (allow_mod_rs && s == "mod") {
+        return false;
+    }
+    if matches!(
+        s.as_str(),
+        "mod"
+            | "types"
+            | "errors"
+            | "traits"
+            | "constants"
+            | "utils"
+            | "helpers"
+            | "common"
+            | "misc"
+            | "manager"
+            | "aux"
+            | "ext"
+            | "ops"
+    ) {
+        return true;
+    }
+    if BANNED_SUFFIXES.iter().any(|suf| s.ends_with(suf)) {
+        return true;
+    }
+    is_numbered_chunk_stem(&s, "part") || is_numbered_chunk_stem(&s, "wave")
+}
+
+fn is_numbered_chunk_stem(stem: &str, tag: &str) -> bool {
+    let is_chunk_tail = |tail: &str| {
+        if tail.is_empty() {
+            return true;
+        }
+        let digits = tail.strip_prefix('_').unwrap_or(tail);
+        if tag == "wave" {
+            digits.starts_with(|c: char| c.is_ascii_digit())
+        } else {
+            !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+        }
+    };
+    if let Some(tail) = stem.strip_prefix(tag)
+        && is_chunk_tail(tail)
+    {
+        return true;
+    }
+    let marker = format!("_{tag}");
+    stem.rsplit_once(&marker)
+        .is_some_and(|(_, tail)| is_chunk_tail(tail))
+}
+
 #[must_use]
 pub fn is_banned_filename_for_policy(rel_path: &str, allow_mod_rs: bool) -> bool {
     let norm = super::normalize_rel_path(rel_path);
     let Some(file_name) = norm.rsplit('/').next() else {
         return false;
     };
-    if allow_mod_rs && file_name.eq_ignore_ascii_case("mod.rs") {
+    let lower = file_name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".rs") else {
+        return false;
+    };
+    if allow_mod_rs && stem == "mod" {
         return false;
     }
-    BANNED_FILENAMES
-        .iter()
-        .any(|banned| file_name.eq_ignore_ascii_case(banned))
+    is_banned_module_stem(stem, allow_mod_rs)
 }
 
 #[must_use]

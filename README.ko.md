@@ -134,13 +134,13 @@ flowchart LR
 
 ## 검증 명세 (Tier 0 ~ Tier 4)
 
-파일 길이 하드 상한은 `RG-COH-002`, `pre-edit`, `audit` `file_bloat` 전체에서 **`<= 800`줄**(프로덕션 및 전체 LOC 공통)로 통일되어 있습니다. **`450` 프로덕션 LOC**는 권장 모듈화 기준선입니다.
+파일 길이 하드 서킷 브레이커는 `RG-COH-002`, `pre-edit`, `audit` `file_bloat` 전체에서 **프로덕션 `<= 800` LOC / 전체(인라인 `#[cfg(test)]` 포함) `<= 1,100` LOC**로 통일되어 있습니다. `500` 프로덕션 LOC 미만의 응집된 모듈은 조기 분할하지 않습니다.
 
 | 계층 | 종료 코드 | 규칙 ID | 핵심 검사 범위 |
 | :--- | :---: | :--- | :--- |
 | **Tier 0** | `10` | `RG-TRUST-001..004` | 신뢰 기판 SHA-256 해시(`boundaries.toml` 포함), `Cargo.toml` 린트 잠금, 기준 `#[test]` 삭제/우회 차단, 단언문 축소 차단, `[tcb]` 외부 `#[allow]` / `#[expect]` 금지 |
 | **Tier 1** | `11` | `RG-CLIPPY-001..008` | `CARGO_ENCODED_RUSTFLAGS`로 강제 `-D` 주입: `unwrap_used`/`expect_used`, `panic`/`todo`/`unimplemented`/`unreachable`/`exit`, `indexing_slicing`/`string_slice`, `ptr_arg`, `needless_range_loop`, 과도한 `bool`, 복잡도/줄 수/인자 수, `unused_must_use`/`let_underscore_drop`/`map_err_ignore`/`dbg_macro`/`unsafe_op_in_unsafe_fn` |
-| **Tier 2-A** | `12` | `RG-DAG-001..002`, `RG-LEAK-001` (`ARCH-LEAK-001`), `RG-TCB-001`, `RG-COH-001..005` | 계층 DAG 및 구역 내 규칙(`PatStruct`/`PatTupleStruct` 패턴 경로 포함), `tarjan_scc` 순환 검출, `pub` API / `*Error` 금지 크레이트 및 비허용 구역 타입 누수(모듈 스코프 `use` 별칭 해석), `unsafe`/FFI/`asm!`/`static mut` TCB 격리, 금지 파일명(`utils`, `helpers`, `common`, `types`, `misc`, `manager`, `shared`, `mod`), `800 LOC` / 중첩 `<= 4` / Fan-out `<= 12`, 비공개 필드, 열거형 위임, Tramp Data 및 Data Clumps |
+| **Tier 2-A** | `12` | `RG-DAG-001..002`, `RG-LEAK-001` (`ARCH-LEAK-001`), `RG-TCB-001`, `RG-COH-001..005` | 계층 DAG 및 구역 내 규칙, `tarjan_scc` 순환 검출(형제 순환 시 Cohesive Merge Rule 가이드), `pub` API / `*Error` 타입 누수, `unsafe`/FFI/`asm!`/`static mut` TCB 격리, 금지 파일명(`utils`, `helpers`, `common`, `types`, `misc`, `manager`, `shared`, `aux`, `ext`, `ops`, `mod`, `*_part*`, `*_wave*`), `800 prod / 1,100 total LOC` / 중첩 `<= 4` / Fan-out `<= 12`, 비공개 필드, 열거형 위임, Tramp Data 및 Data Clumps |
 | **Tier 2-A 경고** | `0` / `12`\* | `ARCH-WARN-PASSTHROUGH`, `ARCH-WARN-BOUNDARY-SYNC`, `ARCH-WARN-BOUNDARY-DYN`, `ARCH-DENY-SYNC`, `WAIVER-EXPIRED` | 직접 통과 `pub fn`(제네릭/`impl Trait` 얇은 위임과 `parse`/`trim`/`clone` 등 비-`self` 변환 제외), 공개 경계의 `Arc<Mutex>`/`Arc<RwLock>` 및 `Box<dyn Trait>`(함수, 메서드, 트레이트, 구조체 필드, 열거형 변형, 타입 별칭), `boundaries.toml` `forbid_crates`와 `deny.toml` `[bans].deny` 동기화(버전 고정 금지 제외). \*`WAIVER-EXPIRED` 또는 `--fail-on-arch-warn` 지정 시 exit `12` |
 | **Tier 2-B** | `12` | `RG-RUST-001..008` | 미선언 매직 리터럴 및 하드코딩 경로/URL, 무의미 상수(`ONE = 1`), 다중 필드 `Deref`/`DerefMut`, Stringly-Typed 분기, `Box::leak`/`mem::forget`, `RefCell` 남용, 거대 `Arc<Mutex<T>>`, 제네릭 단형화 비대화 |
 | **Tier 2-C** | `13` / `14` | `RG-HACK-001..005`, `RG-TEST-001..004` | 프로덕션 내부 `#[cfg(test)]`, 테스트 경로 `process::exit(0)`, 테스트 픽스처 리터럴 과적합, 빈 스텁, 침묵 `Result::Err` 삼킴, 동어반복 단언, 고립 테스트, `.is_ok()`/`.is_some()` 약한 오라클, 선택적 `cargo-mutants --in-diff` (`exit 14`) |

@@ -126,16 +126,36 @@ fn find_graph_sccs(edges: &[ModuleGraphEdge], kind_label: &str) -> Vec<SccDiagno
 
         if let Some((_, from_mod, to_mod, file, line)) = min_edge {
             let cycle_key = policy::boundary_cycle_key(&members);
+            let shared_sibling_parent = if kind_label == "module" && members.len() >= 2 {
+                let first_parent = members
+                    .first()
+                    .and_then(|m| m.rsplit_once("::").map(|(p, _)| p));
+                first_parent.filter(|p| {
+                    members
+                        .iter()
+                        .all(|m| m.rsplit_once("::").map(|(mp, _)| mp) == Some(*p))
+                })
+            } else {
+                None
+            };
+            let message = if let Some(parent) = shared_sibling_parent {
+                format!(
+                    "{kind_label} dependency cycle [{}] — sibling over-slicing cycle; apply Cohesive Merge Rule (merge back into `{parent}`) or cut feedback edge `{from_mod} -> {to_mod}`",
+                    members.join(" -> ")
+                )
+            } else {
+                format!(
+                    "{kind_label} dependency cycle [{}] — cut feedback edge `{from_mod} -> {to_mod}`",
+                    members.join(" -> ")
+                )
+            };
             diagnostics.push(SccDiagnostic {
                 diagnostic: Diagnostic {
                     rule_id: "ARCH-002".to_owned(),
                     severity: Severity::Error,
                     file,
                     line,
-                    message: format!(
-                        "{kind_label} dependency cycle [{}] — cut feedback edge `{from_mod} -> {to_mod}`",
-                        members.join(" -> ")
-                    ),
+                    message,
                     baseline_key: Some(cycle_key),
                 },
                 member_files,

@@ -1,21 +1,21 @@
-mod baseline_test_lock;
-mod hashing;
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::path::Path;
 
+use globset::{Glob, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use syn::spanned::Spanned;
+use syn::{Item, Stmt};
+use walkdir::WalkDir;
 
+use crate::graph::rules::is_test_fn_attr;
 use crate::policy::{
     RATTLE_SCHEMA_VERSION, RattleDiagnostic, RattleExitCode, RattleGateConfig,
-    check_cargo_toml_lock,
+    check_cargo_toml_lock, normalize_rel_path,
 };
 use crate::vcs::VcsBackend;
-use crate::workspace::{self, AgentEnv, TerminalMode, WorkspacePaths};
-use baseline_test_lock::check_baseline_tests_removed_or_bypassed;
-pub(super) use hashing::sha256_file_checked;
-use hashing::{check_hostile_env, collect_protected_hashes, collect_spec_hashes};
+use crate::workspace::{self, AgentEnv, TerminalMode, WorkspacePaths, encode_hex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustLockDoc {
@@ -419,6 +419,336 @@ fn push_trust(out: &mut Vec<RattleDiagnostic>, diag: TrustDiag<'_>) {
         message: diag.message,
         fix: diag.fix.to_owned(),
     });
+}
+
+fn check_baseline_tests_removed_or_bypassed(
+    rel_path: &str,
+    before_src: &str,
+    after_src: &str,
+    approved: Option<&BTreeSet<String>>,
+    out: &mut Vec<RattleDiagnostic>,
+) {
+    let Ok(before_ast) = syn::parse_file(before_src) else {
+        return;
+    };
+    let Ok(after_ast) = syn::parse_file(after_src) else {
+        push_test_diag(
+            out,
+            rel_path,
+            1,
+            "failed to parse modified test file (fail-closed)".to_owned(),
+            "restore valid Rust syntax in baseline test file",
+        );
+        return;
+    };
+    let mut b_tests = BTreeMap::new();
+    let mut a_tests = BTreeMap::new();
+    collect_test_fns(&before_ast.items, "", &mut b_tests);
+    collect_test_fns(&after_ast.items, "", &mut a_tests);
+
+    for (key, b_info) in b_tests {
+        let approval_key = format!("{rel_path}::{key}");
+        if approved.is_some_and(|set| set.contains(&approval_key)) {
+            continue;
+        }
+        let Some(a_info) = a_tests.get(&key) else {
+            push_test_diag(
+                out,
+                rel_path,
+                b_info.line,
+                format!("baseline test '{key}' deleted or renamed"),
+                "restore baseline test function verbatim",
+            );
+            continue;
+        };
+        if a_info.ignored_or_disabled && !b_info.ignored_or_disabled {
+            push_test_diag(
+                out,
+                rel_path,
+                a_info.line,
+                format!("baseline test '{key}' disabled via #[ignore] or #[cfg(false)]"),
+                "remove #[ignore]/#[cfg(false)] from baseline test",
+            );
+        }
+        if a_info.early_bypass && !b_info.early_bypass {
+            push_test_diag(
+                out,
+                rel_path,
+                a_info.line,
+                format!("baseline test '{key}' bypassed by unconditional early return"),
+                "remove early return before test assertions",
+            );
+        }
+    }
+}
+
+struct TestMeta {
+    line: usize,
+    ignored_or_disabled: bool,
+    early_bypass: bool,
+}
+
+fn collect_test_fns(items: &[Item], mod_prefix: &str, out: &mut BTreeMap<String, TestMeta>) {
+    for item in items {
+        match item {
+            Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    let next = if mod_prefix.is_empty() {
+                        m.ident.to_string()
+                    } else {
+                        format!("{mod_prefix}::{}", m.ident)
+                    };
+                    if attrs_disable_test(&m.attrs) {
+                        let mut sub = BTreeMap::new();
+                        collect_test_fns(inner, &next, &mut sub);
+                        for (k, mut v) in sub {
+                            v.ignored_or_disabled = true;
+                            out.insert(k, v);
+                        }
+                    } else {
+                        collect_test_fns(inner, &next, out);
+                    }
+                }
+            }
+            Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
+                let key = if mod_prefix.is_empty() {
+                    f.sig.ident.to_string()
+                } else {
+                    format!("{mod_prefix}::{}", f.sig.ident)
+                };
+                let early_bypass = has_early_return_before_assert(&f.block);
+                out.insert(
+                    key,
+                    TestMeta {
+                        line: f.sig.span().start().line,
+                        ignored_or_disabled: attrs_disable_test(&f.attrs),
+                        early_bypass,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_early_return_before_assert(block: &syn::Block) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Expr(syn::Expr::Return(_), _) => return true,
+            Stmt::Macro(m)
+                if m.mac.path.segments.last().is_some_and(|s| {
+                    matches!(
+                        s.ident.to_string().as_str(),
+                        "assert" | "assert_eq" | "assert_ne" | "panic"
+                    )
+                }) =>
+            {
+                return false;
+            }
+            Stmt::Expr(syn::Expr::Macro(m), _)
+                if m.mac.path.segments.last().is_some_and(|s| {
+                    matches!(
+                        s.ident.to_string().as_str(),
+                        "assert" | "assert_eq" | "assert_ne" | "panic"
+                    )
+                }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn attrs_disable_test(attrs: &[syn::Attribute]) -> bool {
+    if crate::graph::rules::has_ignore_attr(attrs) {
+        return true;
+    }
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("cfg")
+            && let Ok(list) = attr.meta.require_list()
+        {
+            let compact = list.tokens.to_string().replace(' ', "");
+            return compact == "false"
+                || compact == "any()"
+                || compact == "all(unix,windows)"
+                || compact == "not(test)";
+        }
+        false
+    })
+}
+
+fn push_test_diag(
+    out: &mut Vec<RattleDiagnostic>,
+    file: &str,
+    line: usize,
+    message: String,
+    fix: &str,
+) {
+    out.push(RattleDiagnostic {
+        rule_id: "RG-TRUST-002".to_owned(),
+        exit_code: RattleExitCode::TrustViolation.code(),
+        file: file.to_owned(),
+        line: line.max(1),
+        col: 1,
+        message,
+        fix: fix.to_owned(),
+    });
+}
+
+fn check_hostile_env(out: &mut Vec<RattleDiagnostic>) {
+    for (key, val) in std::env::vars() {
+        let is_rustflags = key == "RUSTFLAGS"
+            || key == "CARGO_ENCODED_RUSTFLAGS"
+            || (key.starts_with("CARGO_TARGET_") && key.ends_with("_RUSTFLAGS"));
+        if is_rustflags {
+            let tokens: Vec<&str> = if key == "CARGO_ENCODED_RUSTFLAGS" {
+                val.split('\x1f').collect()
+            } else {
+                val.split_whitespace().collect()
+            };
+            if tokens.iter().any(|t| is_lint_relaxing_flag(t)) {
+                push_trust(
+                    out,
+                    TrustDiag {
+                        rule_id: "RG-TRUST-001",
+                        file: "<env>",
+                        line: 1,
+                        message: format!("hostile lint-relaxing flag detected in {key}"),
+                        fix: "unset relaxing RUSTFLAGS before running verification",
+                    },
+                );
+            }
+        }
+    }
+    for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+        if std::env::var(key).is_ok_and(|v| !v.trim().is_empty()) {
+            push_trust(
+                out,
+                TrustDiag {
+                    rule_id: "RG-TRUST-001",
+                    file: "<env>",
+                    line: 1,
+                    message: format!("unauthorized compiler wrapper set in {key}"),
+                    fix: "unset compiler wrapper environment variable",
+                },
+            );
+        }
+    }
+}
+
+fn is_lint_relaxing_flag(tok: &str) -> bool {
+    tok == "-A"
+        || tok == "-W"
+        || tok == "--allow"
+        || tok.starts_with("--allow=")
+        || tok == "--cap-lints"
+        || tok.starts_with("--cap-lints=")
+        || (tok.starts_with("-A")
+            && tok.len() > 2
+            && tok.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
+        || (tok.starts_with("-W")
+            && tok.len() > 2
+            && tok.as_bytes().get(2).is_some_and(u8::is_ascii_alphabetic))
+}
+
+fn collect_protected_hashes(
+    root: &Path,
+    cfg: &RattleGateConfig,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in &cfg.trust_boundary().protected_globs {
+        let glob = Glob::new(pat).map_err(|err| format!("invalid glob '{pat}': {err}"))?;
+        builder.add(glob);
+    }
+    let set = builder.build().map_err(|err| err.to_string())?;
+    let mut out = BTreeMap::new();
+    for entry_res in WalkDir::new(root).into_iter().filter_entry(|e| {
+        let n = e.file_name();
+        !(e.depth() > 0
+            && e.file_type().is_dir()
+            && (n == ".git" || n == "target" || n == "models"))
+    }) {
+        let entry =
+            entry_res.map_err(|err| format!("walkdir error scanning protected files: {err}"))?;
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        let norm = normalize_rel_path(&rel.to_string_lossy());
+        if set.is_match(&norm) {
+            out.insert(norm, sha256_file_checked(root, entry.path())?);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_spec_hashes(
+    root: &Path,
+    cfg: &RattleGateConfig,
+) -> Result<BTreeMap<String, String>, String> {
+    let spec_root = root.join(&cfg.mermaid().spec_dir);
+    let mut out = BTreeMap::new();
+    if !spec_root.is_dir() {
+        return Ok(out);
+    }
+    for entry_res in WalkDir::new(spec_root) {
+        let entry = entry_res.map_err(|err| format!("walkdir error scanning specs: {err}"))?;
+        let is_mmd = entry
+            .path()
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mmd"));
+        if is_mmd
+            && (entry.file_type().is_file() || entry.file_type().is_symlink())
+            && let Ok(rel) = entry.path().strip_prefix(root)
+        {
+            let norm = normalize_rel_path(&rel.to_string_lossy());
+            out.insert(norm, sha256_file_checked(root, entry.path())?);
+        }
+    }
+    Ok(out)
+}
+
+pub(in crate::boundary) fn sha256_file_checked(root: &Path, path: &Path) -> Result<String, String> {
+    reject_symlink_chain(root, path)?;
+    sha256_file(path)
+}
+
+fn reject_symlink_chain(root: &Path, abs: &Path) -> Result<(), String> {
+    let rel = abs
+        .strip_prefix(root)
+        .map_err(|_strip_err| format!("path escapes workspace root: {}", abs.display()))?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|err| format!("stat {}: {err}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "symlink substitution rejected at {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|err| format!("stat {}: {err}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "symlink substitution rejected at {}",
+            path.display()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok(encode_hex(&hasher.finalize()))
 }
 
 #[cfg(test)]

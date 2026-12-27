@@ -13,7 +13,7 @@ use crate::workspace::{WorkspacePaths, is_dedicated_test_file};
 use super::BoundaryError;
 
 const PROD_LOC_HARD_CAP: usize = 800;
-const TOTAL_LOC_HARD_CAP: usize = 800;
+const TOTAL_LOC_HARD_CAP: usize = 1100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SingleFilePreCheck {

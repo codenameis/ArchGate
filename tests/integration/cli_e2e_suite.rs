@@ -1469,3 +1469,125 @@ fn v66_duplicate_mod_between_lib_and_bin_detected_without_false_positives() {
     );
     assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".agents").exists());
 }
+
+#[test]
+fn v63_circuit_breaker_loc_800_prod_1100_total_and_mechanical_filenames() {
+    use crate::fixtures::make_temp_crate;
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::graph::rattle_rules::{
+        RattleFileInput, check_file_rattle_rules, collect_workspace_facts,
+    };
+    use archgate::policy::{RattleGateConfig, is_banned_filename};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::WorkspacePaths;
+    use std::fmt::Write as _;
+
+    for banned in [
+        "src/foo_part2.rs",
+        "src/bar_aux.rs",
+        "src/baz_ext.rs",
+        "src/qux_ops.rs",
+        "src/step_wave1.rs",
+        "src/str_helpers.rs",
+        "src/part3.rs",
+        "src/wave_2.rs",
+    ] {
+        assert!(is_banned_filename(banned), "expected banned: {banned}");
+        let cfg = RattleGateConfig::default();
+        let file = RattleFileInput {
+            rel_path: banned,
+            crate_name: "demo",
+            source: "pub fn ok() -> i32 { 1 }\n",
+            is_dedicated_test: false,
+            is_workspace_lib_or_mod: false,
+        };
+        let facts = collect_workspace_facts(std::slice::from_ref(&file), &cfg);
+        let diags = check_file_rattle_rules(&file, &cfg, &facts, None);
+        assert!(
+            diags.iter().any(|d| d.rule_id == "RG-COH-001"),
+            "expected RG-COH-001 on {banned}: {diags:?}"
+        );
+    }
+    for clean in [
+        "src/operator.rs",
+        "src/extension.rs",
+        "src/partition.rs",
+        "src/waveform.rs",
+        "src/write_partition.rs",
+    ] {
+        assert!(!is_banned_filename(clean), "unexpected ban: {clean}");
+    }
+
+    let make_loc_file = |prod: usize, test_stmts: usize| -> String {
+        let mut s = String::new();
+        for i in 0..prod {
+            writeln!(s, "pub fn f_{i}() -> i32 {{ {i} }}").unwrap();
+        }
+        s.push_str("#[cfg(test)]\nmod tests {\n    #[test]\n    fn run() {\n        let mut a = super::f_0();\n");
+        for _ in 0..test_stmts {
+            s.push_str("        a += 1;\n");
+        }
+        s.push_str("        assert!(a > 0);\n    }\n}\n");
+        s
+    };
+    let ok_src = make_loc_file(750, 292);
+    let over_src = make_loc_file(750, 372);
+    let repo = make_temp_crate(
+        "loc_v63",
+        &[
+            ("src/lib.rs", "pub mod ok_big;\npub mod over_total;\n"),
+            ("src/ok_big.rs", &ok_src),
+            ("src/over_total.rs", &over_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 20,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.exit_code, 0);
+    let bloat: Vec<&str> = res
+        .report
+        .hygiene
+        .iter()
+        .filter(|h| h.kind == "file_bloat")
+        .map(|h| h.file.as_str())
+        .collect();
+    assert!(!bloat.contains(&"src/ok_big.rs"), "bloat={bloat:?}");
+    assert!(bloat.contains(&"src/over_total.rs"), "bloat={bloat:?}");
+
+    let cfg = RattleGateConfig::default();
+    let ok_in = RattleFileInput {
+        rel_path: "src/ok_big.rs",
+        crate_name: "loc_v63",
+        source: &ok_src,
+        is_dedicated_test: false,
+        is_workspace_lib_or_mod: false,
+    };
+    let over_in = RattleFileInput {
+        rel_path: "src/over_total.rs",
+        crate_name: "loc_v63",
+        source: &over_src,
+        is_dedicated_test: false,
+        is_workspace_lib_or_mod: false,
+    };
+    let facts = collect_workspace_facts(&[ok_in.clone(), over_in.clone()], &cfg);
+    assert!(
+        !check_file_rattle_rules(&ok_in, &cfg, &facts, None)
+            .iter()
+            .any(|d| d.rule_id == "RG-COH-002")
+    );
+    assert!(
+        check_file_rattle_rules(&over_in, &cfg, &facts, None)
+            .iter()
+            .any(|d| d.rule_id == "RG-COH-002")
+    );
+}

@@ -246,8 +246,8 @@ pub trait DeepFlowAnalyzer: Send + Sync {
 
 1. **환경 변수 완전 스크러빙:** `env_remove`로 `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER`, `CLIPPY_CONF_DIR`을 전량 제거한다.
 2. **스냅샷 `CLIPPY_CONF_DIR` 고정:** `.rattle-gate/trust.lock` 해시 검증을 통과한 `clippy.toml`을 읽기 전용 임시 디렉터리로 복사하고 `CLIPPY_CONF_DIR`을 해당 경로로 고정한다. 고정 기본 임계값은 다음과 같다:
-   - `cognitive-complexity-threshold = 15` (`rattle-gate.toml` `[clippy_force].cognitive_complexity_max`와 일치)
-   - `too-many-lines-threshold = 80`
+   - `cognitive-complexity-threshold = 20` (`rattle-gate.toml` `[clippy_force].cognitive_complexity_max`와 일치)
+   - `too-many-lines-threshold = 120`
    - `too-many-arguments-threshold = 5`
    - `max-fn-params-bools = 2`
    - `max-struct-bools = 2`
@@ -269,7 +269,7 @@ pub trait DeepFlowAnalyzer: Send + Sync {
 | `RG-CLIPPY-004` | Tier 1 | `-F clippy::ptr_arg` | `&Vec<T>`, `&String`, `&PathBuf`, `&Box<T>` 소유 컨테이너 참조 파라미터 (`&[T]`, `&str`, `&Path` 강제) | 외부 크레이트 트레이트 메서드 구현 시 컴파일러 자체 면제분 | `11` |
 | `RG-CLIPPY-005` | Tier 1 | `-F clippy::needless_range_loop` | `for i in 0..vec.len()` C 스타일 인덱스 범위 루프 (`iter().enumerate()` 강제) | 없음 | `11` |
 | `RG-CLIPPY-006` | Tier 1 | `-F clippy::fn_params_excessive_bools` `-F clippy::struct_excessive_bools` | 함수 인자 `bool > 2`, 구조체 필드 `bool > 2` (명시적 도메인 `enum` 전환 강제) | 없음 | `11` |
-| `RG-CLIPPY-007` | Tier 1 | `-F clippy::cognitive_complexity` `-F clippy::too_many_lines` `-F clippy::too_many_arguments` `-F clippy::type_complexity` | 인지 복잡도 `> 15`, 함수 본문 `> 80`줄, 파라미터 `> 5`개, 과도한 중첩 복합 타입 | 없음 | `11` |
+| `RG-CLIPPY-007` | Tier 1 | `-F clippy::cognitive_complexity` `-F clippy::too_many_lines` `-F clippy::too_many_arguments` `-F clippy::type_complexity` | 인지 복잡도 `> 20`, 함수 본문 `> 120`줄, 파라미터 `> 5`개, 과도한 중첩 복합 타입 | 없음 | `11` |
 | `RG-CLIPPY-008` | Tier 1 | `-F unused_must_use` `-F let_underscore_drop` `-F clippy::let_underscore_must_use` `-F clippy::map_err_ignore` `-F clippy::dbg_macro` `-F unsafe_op_in_unsafe_fn` | `#[must_use]` 무시, `let _ = guard/result` 침묵 폐기, `.map_err(\|_\| ...)` 원인 소실, `dbg!()` 잔류, `unsafe fn` 내부 비격리 `unsafe` 연산 | 없음 | `11` |
 
 출력 메시지 규격(전 규칙 공통):
@@ -289,8 +289,8 @@ pub trait DeepFlowAnalyzer: Send + Sync {
 | `RG-DAG-001` | Tier 2-A | 계층·크레이트·모듈 단방향 DAG 강제 | 비인가 역참조, `forbid_crates`, 미소속(Unowned) 모듈 | `12` |
 | `RG-DAG-002` | Tier 2-A | SCC 순환 참조 검출 | Tarjan SCC `|SCC| >= 2` | `12` |
 | `RG-TCB-001` | Tier 2-A | TCB(`unsafe`·FFI·`asm!`·`static mut`) 물리 격리 | 허용 구역 외 `unsafe`/FFI 전면 차단, 내부 블록당 1연산 + `// SAFETY:` | `12` |
-| `RG-COH-001` | Tier 2-A | 백화점식 수평 덤프 모듈명 생성 금지 | `utils`/`helpers`/`common`/`types`/`misc`/`manager`/`shared`/`mod.rs` | `12` |
-| `RG-COH-002` | Tier 2-A | 파일 LOC · 함수 중첩 깊이 · 모듈 Fan-out 상한 | Prod `<= 800` / Total `<= 800` (권장 `450`), 중첩 `<= 4`, Fan-out `<= 12` | `12` |
+| `RG-COH-001` | Tier 2-A | 백화점식 수평 덤프 및 기계적 분할 모듈명 금지 | `utils`/`helpers`/`common`/`types`/`misc`/`manager`/`shared`/`aux`/`ext`/`ops`/`mod.rs`/`*_part*`/`*_wave*` | `12` |
+| `RG-COH-002` | Tier 2-A | 파일 LOC · 함수 중첩 깊이 · 모듈 Fan-out 상한 | Prod `<= 800` / Total `<= 1,100` (조기 분할 `< 500` 금지), 중첩 `<= 4`, Fan-out `<= 12` | `12` |
 | `RG-COH-003` | Tier 2-A | 일반 도메인 구조체 외부 `pub` 필드 노출 차단 | 비-DTO/Config 구조체의 `pub` 및 타 기능 노출 `pub(crate)` 필드 | `12` |
 | `RG-COH-004` | Tier 2-A | 도메인 `pub enum` 외부 직접 분기 차단 | 정의 모듈 외 `match`/`if let`/`while let`/`let else`/`matches!` | `12` |
 | `RG-COH-005` | Tier 2-A | 패스스루 인자(Tramp Data) 및 Data Clumps 차단 | 패스스루 깊이 `>= 2`, 원시 묶음 `>= 3`필드 × `>= 3`함수 | `12` |
@@ -349,7 +349,7 @@ pub trait DeepFlowAnalyzer: Send + Sync {
 #### `RG-COH-002` — 파일 LOC · 함수 중첩 깊이 · 모듈 외부 Fan-out 상한
 - **검사 계층:** Tier 2-A
 - **트리거 조건:**
-  1. 단일 `.rs` 파일의 프로덕션 줄 수(`#[cfg(test)]` 모듈, 빈 줄, 순수 주석 제외) `> 800` LOC 또는 테스트 포함 전체 파일 `> 800` LOC (권장 목표 `450` LOC).
+  1. 단일 `.rs` 파일의 프로덕션 줄 수(`#[cfg(test)]` 모듈, 빈 줄, 순수 주석 제외) `> 800` LOC 또는 테스트 포함 전체 파일 `> 1,100` LOC (`< 500` prod LOC 조기 분할 금지).
   2. 함수 본문 내 제어 흐름 블록(`if`, `match`, `loop`, `while`, `for`, `async {}`, 클로저)의 최대 중첩 깊이 `> 4`.
   3. 단일 모듈 `m`이 참조하는 고유 외부 모듈 수 `FanOut(m) > 12` (`core`, `alloc`, `std` 표준 크레이트 제외; 동일 워크스페이스 타 모듈 및 외부 서드파티 크레이트 루트 기준 집계).
 - **허용 예외 조건:** `[cohesion].composition_roots`에 명시 등록된 최상위 조립/CLI 디스패치 모듈에 한해 `FanOut <= 18` 허용(무의미한 단일 호출 래퍼 파일 남발 방지).
@@ -830,7 +830,7 @@ min_expect_reason_chars = 16
 [cohesion]
 banned_module_names = ["utils", "helpers", "common", "types", "misc", "manager", "shared", "mod"]
 max_prod_loc = 800
-max_total_loc = 800
+max_total_loc = 1100
 max_nesting_depth = 4
 max_module_fan_out = 12
 composition_root_max_prod_loc = 800

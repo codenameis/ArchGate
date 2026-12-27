@@ -6,10 +6,10 @@ use crate::policy::{self, BoundariesPolicy, NetworkMode, ToolStrictness};
 use crate::vcs::{self, GitMode, WorkspaceContext};
 use crate::workspace::{self, WorkspacePaths, summarize_packages};
 
+use super::CompressorError;
 use super::mutants::{
     MutantOutcomeWithKillers, MutantStatus, parse_mutants_outcomes_json_with_logs,
 };
-use super::options::CompressorError;
 use super::scope::{
     CargoScope, ScopeInput, ScopeKind, StrictVerifyMode, WorkspaceScopeMode,
     append_mutants_offline_args, compress_ast_grep_json, resolve_cargo_scope,

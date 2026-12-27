@@ -242,10 +242,10 @@ pub(super) fn default_protected_globs() -> Vec<String> {
     .collect()
 }
 pub(super) const fn default_cog_max() -> u32 {
-    15
+    20
 }
 pub(super) const fn default_fn_lines() -> u32 {
-    80
+    120
 }
 pub(super) const fn default_fn_args() -> u32 {
     5
@@ -261,7 +261,8 @@ pub(super) const fn default_min_chars() -> usize {
 }
 pub(super) fn default_banned_mods() -> Vec<String> {
     [
-        "utils", "helpers", "common", "types", "misc", "manager", "shared", "mod",
+        "utils", "helpers", "common", "types", "misc", "manager", "shared", "aux", "ext", "ops",
+        "mod",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -271,7 +272,7 @@ pub(super) const fn default_prod_loc() -> usize {
     800
 }
 pub(super) const fn default_total_loc() -> usize {
-    800
+    1100
 }
 pub(super) const fn default_nesting() -> usize {
     4

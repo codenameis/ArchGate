@@ -4,7 +4,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ImplItem, Item, TraitItem, Type, UseTree, Visibility};
 
-use super::dual_loc::compute_dual_loc;
+use super::compute_dual_loc;
 use super::rules::{
     analyze_helper_shattering, attrs_have_cfg_test, check_fake_tests, check_ironclad,
     check_prod_test_cheating, is_test_fn_attr,

@@ -155,15 +155,17 @@ fn v6_scaffold_deploys_rust_ste_reviewer_and_synced_templates() {
 
     let agents_md = std::fs::read_to_string(tmp.path().join("AGENTS.md")).unwrap();
     assert!(agents_md.lines().count() <= 25);
-    assert!(agents_md.contains("450") && agents_md.contains("800"));
+    assert!(agents_md.contains("800") && agents_md.contains("1,100"));
 
     let inv_md =
         std::fs::read_to_string(tmp.path().join(".agents/rules/rust-invariants.md")).unwrap();
     assert!(inv_md.lines().count() <= 15);
-    assert!(inv_md.contains("450") && inv_md.contains("800"));
+    assert!(inv_md.contains("800") && inv_md.contains("1,100"));
 
     let clippy_toml = std::fs::read_to_string(tmp.path().join("clippy.toml")).unwrap();
     assert!(clippy_toml.contains("await-holding-invalid-types"));
+    assert!(clippy_toml.contains("too-many-lines-threshold = 120"));
+    assert!(clippy_toml.contains("cognitive-complexity-threshold = 20"));
 }
 
 #[test]

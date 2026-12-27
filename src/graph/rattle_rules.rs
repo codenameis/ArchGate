@@ -2,16 +2,13 @@ mod antipattern_checks;
 mod body_antipattern_visitor;
 mod cohesion_checks;
 mod encapsulation_checks;
-mod error_swallow_checks;
 mod hack_test_checks;
 mod lint_attr_checks;
 mod literal_oracle;
-mod nesting_checks;
 mod stub_swallow_checks;
 mod tcb_lint_checks;
 mod test_oracle_checks;
 mod tramp_data_checks;
-mod tramp_visitor;
 
 use std::collections::{BTreeMap, BTreeSet};
 

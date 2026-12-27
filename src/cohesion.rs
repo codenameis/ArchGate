@@ -1,4 +1,3 @@
-mod cfg_scatter;
 mod god_bucket;
 mod islands;
 mod visibility;
@@ -7,11 +6,12 @@ mod write_partition;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
+use syn::{Attribute, Expr, File, Item, Meta, MetaList};
+
 use crate::graph::WorkspaceGraph;
 use crate::policy::FileRole;
 use crate::scip::ScipIndex;
 
-pub use cfg_scatter::{Coh004Finding, ScatteredCfgItem};
 pub use god_bucket::Coh005Finding;
 pub use islands::Coh002Finding;
 pub use visibility::{Coh003Finding, VisibilityLeakFinding};
@@ -113,7 +113,7 @@ impl<'a> CohesionStream<'a> {
         self.god_buckets.visit_file(rel_path, ast, in_scope);
         if in_scope {
             let mut cfg_out = Vec::new();
-            cfg_scatter::collect_file_cfg_scatter(rel_path, ast, &mut cfg_out);
+            collect_file_cfg_scatter(rel_path, ast, &mut cfg_out);
             for f in cfg_out {
                 self.coh004.push(CohesionFinding::CfgScattering(f));
             }
@@ -268,6 +268,110 @@ fn build_write_components(
         }
     }
     qualifying
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ScatteredCfgItem {
+    pub name: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Coh004Finding {
+    pub file: String,
+    pub condition: String,
+    pub count: usize,
+    pub items: Vec<ScatteredCfgItem>,
+}
+
+const MIN_SCATTERED_CFG_ITEMS: usize = 4;
+
+fn collect_file_cfg_scatter(rel_path: &str, ast: &File, out: &mut Vec<Coh004Finding>) {
+    let mut groups: BTreeMap<String, Vec<ScatteredCfgItem>> = BTreeMap::new();
+    for item in &ast.items {
+        let Some((name, line, attrs)) = top_level_item_info(item) else {
+            continue;
+        };
+        for feat in extract_cfg_features(attrs) {
+            groups.entry(feat).or_default().push(ScatteredCfgItem {
+                name: name.clone(),
+                line,
+            });
+        }
+    }
+
+    for (condition, items) in groups {
+        if items.len() >= MIN_SCATTERED_CFG_ITEMS {
+            out.push(Coh004Finding {
+                file: rel_path.to_owned(),
+                condition,
+                count: items.len(),
+                items,
+            });
+        }
+    }
+}
+
+fn top_level_item_info(item: &Item) -> Option<(String, usize, &[Attribute])> {
+    match item {
+        Item::Fn(i) => Some((
+            i.sig.ident.to_string(),
+            i.sig.ident.span().start().line,
+            &i.attrs,
+        )),
+        Item::Struct(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Enum(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Trait(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Type(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Const(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Static(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Mod(i) => Some((i.ident.to_string(), i.ident.span().start().line, &i.attrs)),
+        Item::Impl(i) => Some(("impl".to_owned(), i.impl_token.span.start().line, &i.attrs)),
+        _ => None,
+    }
+}
+
+fn extract_cfg_features(attrs: &[Attribute]) -> BTreeSet<String> {
+    let mut features = BTreeSet::new();
+    for attr in attrs {
+        if attr.path().is_ident("cfg")
+            && let Meta::List(list) = &attr.meta
+        {
+            collect_features_in_list(list, &mut features);
+        }
+    }
+    features
+}
+
+fn collect_features_in_list(list: &MetaList, features: &mut BTreeSet<String>) {
+    let parse_res = list.parse_nested_meta(|nested| {
+        if nested.path.is_ident("feature") {
+            if let Ok(Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            })) = nested.value()?.parse::<Expr>()
+            {
+                features.insert(format!("feature = \"{}\"", s.value()));
+            }
+            return Ok(());
+        }
+        if nested.input.peek(syn::token::Paren) {
+            let inner;
+            let _p = syn::parenthesized!(inner in nested.input);
+            let inner_list = MetaList {
+                path: nested.path.clone(),
+                delimiter: syn::MacroDelimiter::Paren(syn::token::Paren::default()),
+                tokens: inner.parse()?,
+            };
+            collect_features_in_list(&inner_list, features);
+        } else if nested.input.peek(syn::Token![=]) {
+            drop(nested.value()?.parse::<Expr>()?);
+        }
+        Ok(())
+    });
+    if parse_res.is_err() {
+        features.clear();
+    }
 }
 
 #[cfg(test)]

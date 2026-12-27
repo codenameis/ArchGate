@@ -427,7 +427,8 @@ fn contract_and_map_render_compact_obligations_and_mermaid() {
     let cj: serde_json::Value = serde_json::from_slice(&c_json.stdout).unwrap();
     assert_eq!(cj["zone"]["name"], "core");
     assert_eq!(cj["zone"]["frozen"], true);
-    assert_eq!(cj["prod_limit"], 450);
+    assert_eq!(cj["prod_limit"], 800);
+    assert_eq!(cj["total_limit"], 1100);
 
     let m_mermaid = run_cli(&["map", "--format", "mermaid"]);
     let mm = String::from_utf8_lossy(&m_mermaid.stdout);

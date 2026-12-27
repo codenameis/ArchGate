@@ -14,8 +14,8 @@ pub use baseline::{
 };
 pub use cargo_lock::{
     BANNED_FILENAMES, CargoLockError, ProtectedPathKind, RUNTIME_ARTIFACTS, check_cargo_toml_lock,
-    classify_protected_path, is_banned_filename, is_banned_filename_for_policy, is_protected_path,
-    is_runtime_artifact,
+    classify_protected_path, is_banned_filename, is_banned_filename_for_policy,
+    is_banned_module_stem, is_protected_path, is_runtime_artifact,
 };
 pub use governance::{
     DecisionConfig, WaiverConfig, ZoneGovernance, ZoneLockMode, apply_policy_waivers,

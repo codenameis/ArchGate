@@ -49,6 +49,8 @@ pub(super) fn append_v61_hygiene(
         append_harness_orphans(paths, findings)?;
     }
     append_duplicate_target_mods(paths, ctx, findings);
+    append_over_slice_hygiene(paths, ctx, findings);
+    append_topdown_layout_hygiene(paths, ctx, findings);
     Ok(())
 }
 
@@ -461,5 +463,148 @@ pub(super) fn is_string_type(ty: &syn::Type) -> bool {
                 || (s.ident == "Cow" && matches!(&s.arguments, syn::PathArguments::AngleBracketed(ab) if ab.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(t) if is_string_type(t)))))
         }),
         _ => false,
+    }
+}
+
+const OVER_SLICE_COMBINED_PROD_CAP: usize = 500;
+const TOPDOWN_MIN_PROD_LINES: usize = 80;
+const TOPDOWN_MAX_ENTRY_LINE: usize = 40;
+const TOPDOWN_MIN_PRIV_FNS_BEFORE: usize = 2;
+
+fn append_over_slice_hygiene(
+    paths: &WorkspacePaths,
+    ctx: &V61HygieneCtx<'_>,
+    findings: &mut Vec<HygieneFinding>,
+) {
+    for (rel_path, analyzed) in &ctx.graph.files {
+        if analyzed.role != FileRole::Prod {
+            continue;
+        }
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        if matches!(file_name, "lib.rs" | "main.rs" | "build.rs" | "mod.rs") {
+            continue;
+        }
+        let children =
+            collect_direct_external_mods(paths, ctx.graph, rel_path, TargetModOrigin::Submodule);
+        if children.is_empty() {
+            continue;
+        }
+        let in_scope = ctx.scope_files.is_none_or(|s| {
+            s.contains(rel_path) || children.iter().any(|(_, child_rel)| s.contains(child_rel))
+        });
+        if !in_scope {
+            continue;
+        }
+        let Ok(parent_src) = std::fs::read_to_string(paths.root.join(rel_path)) else {
+            continue;
+        };
+        let Ok(parent_ast) = syn::parse_file(&parent_src) else {
+            continue;
+        };
+        let has_cfg_child = parent_ast.items.iter().any(|item| {
+            matches!(item, syn::Item::Mod(m)
+                if m.content.is_none()
+                    && !crate::graph::rules::attrs_have_cfg_test(&m.attrs)
+                    && m.attrs.iter().any(|a| a.path().is_ident("cfg")))
+        });
+        if has_cfg_child {
+            continue;
+        }
+        let child_prod: usize = children
+            .iter()
+            .filter_map(|(_, child_rel)| ctx.graph.files.get(child_rel))
+            .map(|c| c.summary.prod_lines)
+            .sum();
+        let combined = analyzed.summary.prod_lines.saturating_add(child_prod);
+        if combined < OVER_SLICE_COMBINED_PROD_CAP {
+            let names: Vec<&str> = children.iter().map(|(n, _)| n.as_str()).collect();
+            findings.push(simple_hyg(
+                "HYG-OVER-SLICE-001",
+                rel_path,
+                1,
+                rel_path.clone(),
+                None,
+                format!(
+                    "parent `{rel_path}` + child submodule(s) [{}] total {combined} prod LOC (< {OVER_SLICE_COMBINED_PROD_CAP}); merge into parent for cohesion",
+                    names.join(", ")
+                ),
+            ));
+        }
+    }
+}
+
+fn append_topdown_layout_hygiene(
+    paths: &WorkspacePaths,
+    ctx: &V61HygieneCtx<'_>,
+    findings: &mut Vec<HygieneFinding>,
+) {
+    use syn::{Item, Visibility};
+
+    for (rel_path, analyzed) in &ctx.graph.files {
+        if analyzed.role != FileRole::Prod
+            || ctx.scope_files.is_some_and(|s| !s.contains(rel_path))
+            || analyzed.summary.prod_lines < TOPDOWN_MIN_PROD_LINES
+        {
+            continue;
+        }
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        if matches!(file_name, "lib.rs" | "main.rs" | "build.rs") {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(paths.root.join(rel_path)) else {
+            continue;
+        };
+        let Ok(ast) = syn::parse_file(&src) else {
+            continue;
+        };
+        let mut first_entry: Option<usize> = None;
+        let mut priv_fn_lines: Vec<usize> = Vec::new();
+        for item in &ast.items {
+            let (vis, line, is_priv_fn) = match item {
+                Item::Struct(s) if !crate::graph::rules::attrs_have_cfg_test(&s.attrs) => {
+                    (&s.vis, s.ident.span().start().line, false)
+                }
+                Item::Enum(e) if !crate::graph::rules::attrs_have_cfg_test(&e.attrs) => {
+                    (&e.vis, e.ident.span().start().line, false)
+                }
+                Item::Trait(t) if !crate::graph::rules::attrs_have_cfg_test(&t.attrs) => {
+                    (&t.vis, t.ident.span().start().line, false)
+                }
+                Item::Fn(f)
+                    if !crate::graph::rules::attrs_have_cfg_test(&f.attrs)
+                        && !f.attrs.iter().any(crate::graph::rules::is_test_fn_attr) =>
+                {
+                    (
+                        &f.vis,
+                        f.sig.ident.span().start().line,
+                        matches!(f.vis, Visibility::Inherited),
+                    )
+                }
+                _ => continue,
+            };
+            match vis {
+                Visibility::Public(_) | Visibility::Restricted(_) if first_entry.is_none() => {
+                    first_entry = Some(line);
+                }
+                Visibility::Inherited if is_priv_fn => priv_fn_lines.push(line),
+                _ => {}
+            }
+        }
+        let Some(entry_line) = first_entry else {
+            continue;
+        };
+        let priv_before = priv_fn_lines.iter().filter(|&&ln| ln < entry_line).count();
+        if priv_before >= TOPDOWN_MIN_PRIV_FNS_BEFORE && entry_line > TOPDOWN_MAX_ENTRY_LINE {
+            findings.push(simple_hyg(
+                "HYG-LAYOUT-TOPDOWN-001",
+                rel_path,
+                entry_line,
+                rel_path.clone(),
+                None,
+                format!(
+                    "{priv_before} private helper fn(s) precede first entrypoint at line {entry_line} (> {TOPDOWN_MAX_ENTRY_LINE}); reorder Newspaper Top-Down"
+                ),
+            ));
+        }
     }
 }

@@ -1,3 +1,4 @@
+mod cohesion_signals;
 mod crate_checks;
 mod facade_bucket;
 
@@ -56,6 +57,8 @@ pub(super) fn append_workspace_audit_signals(
     let mut struct_defs: BTreeMap<String, StructBucketInfo> = BTreeMap::new();
     let mut type_usages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut crate_collector = crate_checks::CrateAuditCollector::default();
+    let mut cohesion_collector = cohesion_signals::CohesionSignalCollector::default();
+    let mut struct_smells = facade_bucket::StructSmellCollector::default();
 
     for (rel_path, analyzed) in &graph.files {
         let in_scope = scope_files.is_none_or(|s| s.contains(rel_path));
@@ -90,9 +93,13 @@ pub(super) fn append_workspace_audit_signals(
             ProdFileScope::Workspace
         };
         crate_collector.visit_file(rel_path, analyzed.summary.prod_lines, &ast, in_scope);
+        cohesion_collector.visit_file(rel_path, &ast, in_scope);
+        struct_smells.visit_file(rel_path, &ast, in_scope);
         inspect_prod_file_audit(rel_path, &ast, file_scope, &mut facts, findings);
     }
     crate_collector.finish(scope_files, findings);
+    cohesion_collector.finish(findings);
+    struct_smells.finish(metadata, scope_files, findings);
     emit_facade_trait_signals(&traits_seen, &trait_impls, scope_files, findings);
     emit_god_bucket_signals(&struct_defs, &type_usages, scope_files, findings);
 }

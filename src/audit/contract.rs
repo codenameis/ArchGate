@@ -17,8 +17,8 @@ use super::infer::{InferGranularity, extract_src_top_component, extract_unit_gra
 
 const MAX_PUB_SYMBOLS: usize = 12;
 const MAX_COCHANGE_PARTNERS: usize = 3;
-const PROD_TARGET_CAP: usize = 450;
-const TOTAL_TARGET_CAP: usize = 800;
+const PROD_TARGET_CAP: usize = 800;
+const TOTAL_TARGET_CAP: usize = 1100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MapZoneEntry {

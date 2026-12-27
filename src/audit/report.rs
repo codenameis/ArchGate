@@ -83,6 +83,8 @@ pub(super) fn finalize_audit_report(
                     | "HYG-DUP-MOD-001"
                     | "HYG-STRUCT-EXPECT-001"
                     | "HYG-LINTS-GAP-001"
+                    | "HYG-OVER-SLICE-001"
+                    | "HYG-LAYOUT-TOPDOWN-001"
                     | "LINT-GOV-002"
             )
         }));
