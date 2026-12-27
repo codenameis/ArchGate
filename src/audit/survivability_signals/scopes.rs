@@ -6,11 +6,24 @@ use super::super::rm_signals::{
     collect_assign_lhs_paths, collect_cond_let_idents, collect_pat_idents, pair_rest_index,
     peel_pat_ref_type,
 };
-use super::predicates::{ClampBound, is_nan_expr, strip_wrappers};
+use super::predicates::{
+    ClampBound, collect_finite_guards, collect_is_none_guards, expr_root_name, is_nan_expr,
+    strip_wrappers,
+};
+
+const DROP_MUT_METHODS: [&str; 4] = ["clear", "remove", "swap_remove", "drain"];
+const OPTION_MUT_METHODS: [&str; 5] = [
+    "replace",
+    "insert",
+    "get_or_insert",
+    "get_or_insert_with",
+    "get_or_insert_default",
+];
 
 #[derive(Default, Clone)]
 pub(super) struct SurvScopes {
     pub(super) finite_guarded_vars: BTreeSet<String>,
+    pub(super) none_guarded_vars: BTreeSet<String>,
     pub(super) ordered_clamp_locals: BTreeMap<String, ClampBound>,
     pub(super) nan_locals: BTreeSet<String>,
     pub(super) active_mut_guards: BTreeSet<String>,
@@ -27,6 +40,7 @@ pub(super) fn invalidate_surv_guards_only(scopes: &mut SurvScopes, name: &str) {
     let pfx = format!("{name}.");
     let matches = |k: &str| k == name || k.starts_with(&pfx);
     scopes.finite_guarded_vars.retain(|k| !matches(k));
+    scopes.none_guarded_vars.retain(|k| !matches(k));
     scopes.ordered_clamp_locals.retain(|k, b| {
         let peer = match b {
             ClampBound::AtLeast(p) | ClampBound::AtMost(p) => p.as_str(),
@@ -269,4 +283,97 @@ pub(super) fn enter_inner_scope(scopes: &mut SurvScopes) -> SurvScopes {
     scopes.shadowed_names.clear();
     scopes.reassigned_outer.clear();
     saved
+}
+
+pub(super) struct CondGuards {
+    pub(super) finite_pos: BTreeSet<String>,
+    pub(super) finite_neg: BTreeSet<String>,
+    pub(super) none_pos: BTreeSet<String>,
+    pub(super) none_neg: BTreeSet<String>,
+}
+
+pub(super) fn collect_cond_guards(cond: &Expr) -> CondGuards {
+    let (mut finite_pos, mut finite_neg, mut none_pos, mut none_neg) = (
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+    );
+    collect_finite_guards(cond, &mut finite_pos, &mut finite_neg);
+    collect_is_none_guards(cond, &mut none_pos, &mut none_neg);
+    CondGuards {
+        finite_pos,
+        finite_neg,
+        none_pos,
+        none_neg,
+    }
+}
+
+pub(super) fn extend_guards(
+    scopes: &mut SurvScopes,
+    finite: BTreeSet<String>,
+    none: BTreeSet<String>,
+) {
+    scopes.finite_guarded_vars.extend(finite);
+    scopes.none_guarded_vars.extend(none);
+}
+
+fn invalidate_none_guard(scopes: &mut SurvScopes, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    let pfx = format!("{name}.");
+    scopes
+        .none_guarded_vars
+        .retain(|k| k != name && !k.starts_with(&pfx));
+    let root = name.split('.').next().unwrap_or(name);
+    if !scopes.shadowed_names.contains(root) {
+        scopes
+            .reassigned_outer
+            .entry(name.to_owned())
+            .or_insert(false);
+    }
+}
+
+fn peel_deref_root_name(mut expr: &Expr) -> String {
+    while let Expr::Unary(u) = strip_wrappers(expr)
+        && matches!(u.op, syn::UnOp::Deref(_))
+    {
+        expr = &u.expr;
+    }
+    expr_root_name(expr)
+}
+
+pub(super) fn invalidate_none_for_method(scopes: &mut SurvScopes, method: &str, receiver: &Expr) {
+    if OPTION_MUT_METHODS.contains(&method) {
+        let root = peel_deref_root_name(receiver);
+        invalidate_none_guard(scopes, &root);
+    }
+}
+
+pub(super) fn invalidate_none_for_call_args(
+    scopes: &mut SurvScopes,
+    args: &syn::punctuated::Punctuated<Expr, syn::Token![,]>,
+) {
+    for arg in args {
+        if let Expr::Reference(r) = arg
+            && r.mutability.is_some()
+        {
+            let root = peel_deref_root_name(&r.expr);
+            invalidate_none_guard(scopes, &root);
+        }
+    }
+}
+
+pub(super) fn is_unguarded_deref_target(scopes: &SurvScopes, target: &str) -> bool {
+    scopes.active_mut_guards.contains(target) && !scopes.none_guarded_vars.contains(target)
+}
+
+pub(super) fn is_guard_drop_method(scopes: &SurvScopes, recv_root: &str, method: &str) -> bool {
+    DROP_MUT_METHODS.contains(&method)
+        && (scopes.active_mut_guards.contains(recv_root)
+            || scopes
+                .guard_sources
+                .values()
+                .any(|sources| sources.contains(recv_root)))
 }

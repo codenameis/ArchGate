@@ -4,7 +4,7 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{BinOp, Block, Expr, Item, Lit, Macro, Pat, Stmt};
 
-use super::super::match_cqs_signals::push_sig;
+use super::super::match_cqs_signals::{arm_is_thin_wildcard_dispatch, push_sig};
 use super::super::rm_signals::{block_always_diverges, is_compound_assign_op};
 use super::super::signals::SignalFinding;
 use super::predicates::{
@@ -13,12 +13,11 @@ use super::predicates::{
     is_clamp_ordered, is_float_literal, local_ident, pat_is_err_or_none, strip_wrappers,
 };
 use super::scopes::{
-    SurvScopes, apply_cond_muts, collect_pat_nan_locals, enter_inner_scope,
-    invalidate_surv_guards_only, merge_reassigned, record_assign_invalidation, replay_reassigned,
-    shadow_let_ids, shadow_pat_idents,
+    SurvScopes, apply_cond_muts, collect_cond_guards, collect_pat_nan_locals, enter_inner_scope,
+    extend_guards, invalidate_none_for_call_args, invalidate_none_for_method,
+    invalidate_surv_guards_only, is_guard_drop_method, is_unguarded_deref_target, merge_reassigned,
+    record_assign_invalidation, replay_reassigned, shadow_let_ids, shadow_pat_idents,
 };
-
-const DROP_MUT_METHODS: [&str; 4] = ["clear", "remove", "swap_remove", "drain"];
 
 pub(super) struct ProdSurvVisitor<'a> {
     pub(super) rel_path: &'a str,
@@ -153,6 +152,24 @@ fn with_isolated_scope(
     (v.error_depth, v.is_hash_fn, v.scopes) = saved;
 }
 
+fn visit_loop_body(
+    v: &mut ProdSurvVisitor<'_>,
+    cond: Option<&Expr>,
+    body: &Block,
+    setup: impl FnOnce(&mut ProdSurvVisitor<'_>),
+) {
+    let saved = enter_inner_scope(&mut v.scopes);
+    v.scopes.none_guarded_vars.clear();
+    if let Some(c) = cond {
+        v.visit_expr(c);
+    }
+    setup(v);
+    v.visit_block(body);
+    let inner_mut = std::mem::take(&mut v.scopes.reassigned_outer);
+    v.scopes = saved;
+    replay_reassigned(&mut v.scopes, inner_mut);
+}
+
 impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
     fn visit_item(&mut self, node: &'ast Item) {
         with_isolated_scope(self, false, |this| visit::visit_item(this, node));
@@ -175,9 +192,8 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
                 && e.else_branch.is_none()
                 && block_always_diverges(&e.then_branch)
             {
-                let (mut pos, mut neg) = (BTreeSet::new(), BTreeSet::new());
-                collect_finite_guards(&e.cond, &mut pos, &mut neg);
-                self.scopes.finite_guarded_vars.extend(neg);
+                let cg = collect_cond_guards(&e.cond);
+                extend_guards(&mut self.scopes, cg.finite_neg, cg.none_neg);
                 for (name, is_nan) in &stmt_mut {
                     invalidate_surv_guards_only(&mut self.scopes, name);
                     if *is_nan {
@@ -244,7 +260,9 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         let mut arm_muts = BTreeMap::new();
         for arm in &node.arms {
             let saved = enter_inner_scope(&mut self.scopes);
-            self.check_hash_struct_pat(&arm.pat);
+            if !arm_is_thin_wildcard_dispatch(&node.expr, arm) {
+                self.check_hash_struct_pat(&arm.pat);
+            }
             shadow_pat_idents(&mut self.scopes, &arm.pat);
             let entered = pat_is_err_or_none(&arm.pat);
             self.error_depth += usize::from(entered);
@@ -263,13 +281,12 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        let (mut pos, mut neg) = (BTreeSet::new(), BTreeSet::new());
-        collect_finite_guards(&node.cond, &mut pos, &mut neg);
+        let cg = collect_cond_guards(&node.cond);
         let pre_mut = std::mem::take(&mut self.scopes.reassigned_outer);
         self.visit_expr(&node.cond);
         let cond_mut = std::mem::take(&mut self.scopes.reassigned_outer);
         let saved = enter_inner_scope(&mut self.scopes);
-        self.scopes.finite_guarded_vars.extend(pos);
+        extend_guards(&mut self.scopes, cg.finite_pos, cg.none_pos);
         apply_cond_muts(&mut self.scopes, &cond_mut);
         shadow_let_ids(&mut self.scopes, &node.cond);
         self.visit_block(&node.then_branch);
@@ -277,7 +294,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         self.scopes = saved;
         if let Some((_, else_expr)) = &node.else_branch {
             let saved_else = enter_inner_scope(&mut self.scopes);
-            self.scopes.finite_guarded_vars.extend(neg);
+            extend_guards(&mut self.scopes, cg.finite_neg, cg.none_neg);
             apply_cond_muts(&mut self.scopes, &cond_mut);
             let entered = cond_has_let(&node.cond);
             self.error_depth += usize::from(entered);
@@ -300,24 +317,21 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.visit_expr(&node.cond);
-        let saved = enter_inner_scope(&mut self.scopes);
-        shadow_let_ids(&mut self.scopes, &node.cond);
-        self.visit_block(&node.body);
-        let inner_mut = std::mem::take(&mut self.scopes.reassigned_outer);
-        self.scopes = saved;
-        replay_reassigned(&mut self.scopes, inner_mut);
+        visit_loop_body(self, Some(&node.cond), &node.body, |v| {
+            shadow_let_ids(&mut v.scopes, &node.cond);
+        });
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         self.check_hash_struct_pat(&node.pat);
         self.visit_expr(&node.expr);
-        let saved = enter_inner_scope(&mut self.scopes);
-        shadow_pat_idents(&mut self.scopes, &node.pat);
-        self.visit_block(&node.body);
-        let inner_mut = std::mem::take(&mut self.scopes.reassigned_outer);
-        self.scopes = saved;
-        replay_reassigned(&mut self.scopes, inner_mut);
+        visit_loop_body(self, None, &node.body, |v| {
+            shadow_pat_idents(&mut v.scopes, &node.pat);
+        });
+    }
+
+    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        visit_loop_body(self, None, &node.body, |_| {});
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
@@ -374,12 +388,10 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
     }
 
     fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        self.visit_expr(&node.right);
         if let Expr::Unary(u) = &*node.left
             && matches!(u.op, syn::UnOp::Deref(_))
-            && self
-                .scopes
-                .active_mut_guards
-                .contains(&expr_root_name(&u.expr))
+            && is_unguarded_deref_target(&self.scopes, &expr_root_name(&u.expr))
         {
             self.emit(
                 "SIG-REFCELL-DROP-001",
@@ -388,7 +400,6 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
                 "overwriting `*target` under `borrow_mut`/`lock` guard runs `T::drop`".to_owned(),
             );
         }
-        self.visit_expr(&node.right);
         self.visit_expr(&node.left);
         record_assign_invalidation(&mut self.scopes, &node.left, &node.right);
     }
@@ -415,6 +426,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
             }
         }
         visit::visit_expr_call(self, node);
+        invalidate_none_for_call_args(&mut self.scopes, &node.args);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
@@ -422,13 +434,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         self.check_dynamic_clamp(node);
         self.check_bench_call(&method, &node.args);
         let recv_root = expr_root_name(&node.receiver);
-        let matches_guard = self.scopes.active_mut_guards.contains(&recv_root)
-            || self
-                .scopes
-                .guard_sources
-                .values()
-                .any(|sources| sources.contains(&recv_root));
-        if matches_guard && DROP_MUT_METHODS.contains(&method.as_str()) {
+        if is_guard_drop_method(&self.scopes, &recv_root, &method) {
             let msg = format!("`.{method}()` under `borrow_mut`/`lock` guard runs `T::drop`");
             self.emit(
                 "SIG-REFCELL-DROP-001",
@@ -438,5 +444,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
             );
         }
         visit::visit_expr_method_call(self, node);
+        invalidate_none_for_method(&mut self.scopes, &method, &node.receiver);
+        invalidate_none_for_call_args(&mut self.scopes, &node.args);
     }
 }

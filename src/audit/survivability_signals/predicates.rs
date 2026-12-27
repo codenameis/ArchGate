@@ -368,6 +368,42 @@ fn ty_mentions_hasher(ty: &syn::Type) -> bool {
     }
 }
 
+pub(super) fn collect_is_none_guards(
+    cond: &Expr,
+    pos: &mut BTreeSet<String>,
+    neg: &mut BTreeSet<String>,
+) {
+    match cond {
+        Expr::Paren(p) => collect_is_none_guards(&p.expr, pos, neg),
+        Expr::Group(g) => collect_is_none_guards(&g.expr, pos, neg),
+        Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+            collect_is_none_guards(&u.expr, neg, pos);
+        }
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::And(_)) => {
+            let mut ignore = BTreeSet::new();
+            collect_is_none_guards(&b.left, pos, &mut ignore);
+            collect_is_none_guards(&b.right, pos, &mut ignore);
+        }
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::Or(_)) => {
+            let mut ignore = BTreeSet::new();
+            collect_is_none_guards(&b.left, &mut ignore, neg);
+            collect_is_none_guards(&b.right, &mut ignore, neg);
+        }
+        Expr::MethodCall(mc) if mc.args.is_empty() => {
+            let root = expr_root_name(&mc.receiver);
+            if root.is_empty() {
+                return;
+            }
+            if mc.method == "is_none" {
+                pos.insert(root);
+            } else if mc.method == "is_some" {
+                neg.insert(root);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn find_mem_take_scratch(node: &syn::ExprCall) -> Option<String> {
     let Expr::Path(ep) = &*node.func else {
         return None;

@@ -19,6 +19,7 @@ pub(crate) use collectors::{Tier2RunInput, run_mermaid_diff_checks, run_tier2_st
 use collectors::{format_failure_output, resolve_spec_list};
 use gates::{run_check_gates_with_ctx, run_review_mutants};
 pub(crate) use packet_collect::{PacketCollectInput, collect_slm_candidates_and_context};
+pub(crate) use slm_stage::{ArchGovernanceBundle, collect_arch_governance_for_packet};
 use slm_stage::{
     ReviewPacketInput, assemble_review_packet, empty_mutation_summary, finalize_review_output,
     run_slm_stage, select_review_target_files,
@@ -604,7 +605,7 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "pub mod domain;\n").unwrap();
         std::fs::write(
             root.join("src/domain.rs"),
-            "pub struct Tx;\npub fn init_tx() -> Tx { Tx }\npub fn validate_tx(tx: &mut Tx) -> bool { let _ = tx; true }\npub fn commit_tx(tx: Tx) { let _ = tx; }\n",
+            "pub struct Tx { valid: bool }\npub fn init_tx() -> Tx { Tx { valid: false } }\npub fn validate_tx(tx: &mut Tx) -> bool { tx.valid = true; tx.valid }\npub fn commit_tx(tx: Tx) { let _ = tx.valid; }\n",
         )
         .unwrap();
         let zone = "[[zones]]\nname=\"domain\"\nprofile=\"domain_model\"\nmodules=[\"domain\"]\nallow_depends_on=[]\n";
@@ -652,28 +653,70 @@ mod tests {
                  #[test] fn check_discount() {{ let got = discounted_price(1000, 200); assert_eq!(got, 1200); }} }}\n"
             )
         };
-        let v1 = dom("v1", "price_cents");
-        std::fs::write(root.join("Cargo.toml"), "[package]\nname=\"r02_f\"\nversion=\"0.1.0\"\nedition=\"2024\"\n").unwrap();
-        std::fs::write(root.join("src/lib.rs"), "pub mod domain;\n").unwrap();
-        std::fs::write(root.join("src/domain.rs"), v1).unwrap();
+        let write = |p: &str, s: &str| std::fs::write(root.join(p), s).unwrap();
+        write(
+            "Cargo.toml",
+            "[package]\nname=\"r02_f\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        );
+        write("src/lib.rs", "pub mod domain;\n");
+        write("src/domain.rs", &dom("v1", "price_cents"));
         let git = |cmd: &str| {
-            let a: Vec<&str> = cmd.split_whitespace().collect();
-            assert!(std::process::Command::new("git").args(&a).current_dir(root).status().unwrap().success(), "{cmd}");
+            let st = std::process::Command::new("git")
+                .args(cmd.split_whitespace())
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(st.success(), "{cmd}");
         };
-        for cmd in ["init", "config user.email t@e", "config user.name t", "add .", "commit -m c1"] { git(cmd); }
-        std::fs::write(root.join("src/domain.rs"), dom("v2", "price_cents.saturating_add(discount_cents)")).unwrap();
-        for cmd in ["add .", "commit -m c2"] { git(cmd); }
+        for cmd in "init|config user.email t@e|config user.name t|add .|commit -m c1".split('|') {
+            git(cmd);
+        }
+        write(
+            "src/domain.rs",
+            &dom("v2", "price_cents.saturating_add(discount_cents)"),
+        );
+        for cmd in ["add .", "commit -m c2"] {
+            git(cmd);
+        }
         let wp = crate::workspace::WorkspacePaths::new(root, None).unwrap();
-        let mut opts = RattleReviewOptions { slm_policy: SlmRunPolicy::Disabled, skip_mutants: true, fail_on_escalation: false, arch_warn_policy: ArchWarnPolicy::Fail, emit_packet_dir: None, format: RattleOutputFormat::Json, network: crate::policy::NetworkMode::Offline };
+        let mut opts = RattleReviewOptions {
+            slm_policy: SlmRunPolicy::Disabled,
+            skip_mutants: true,
+            fail_on_escalation: false,
+            arch_warn_policy: ArchWarnPolicy::Fail,
+            emit_packet_dir: None,
+            format: RattleOutputFormat::Json,
+            network: crate::policy::NetworkMode::Offline,
+        };
         let res = run_rattle_review_with_base(&wp, &opts, Some("HEAD~1")).unwrap();
         assert_eq!(res.exit_code, 0, "{}", res.stdout);
         let pkt: serde_json::Value = serde_json::from_str(&res.stdout).unwrap();
-        let r02 = pkt["business_logic_review_units"].as_array().unwrap().iter().find(|u| u["symbol_path"].as_str().is_some_and(|s| s.ends_with("discounted_price"))).unwrap();
-        let ok = r02["focus_reasons"].as_array().is_some_and(|a| !a.is_empty()) && r02["paired_test_assertions"].as_array().is_some_and(|a| a.iter().any(|x| x == "assert_eq!(got, 1200);"));
-        assert!(ok, "{r02}");
+        let r02 = pkt["business_logic_review_units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| {
+                u["symbol_path"]
+                    .as_str()
+                    .is_some_and(|s| s.ends_with("discounted_price"))
+            })
+            .unwrap();
+        let has_focus = r02["focus_reasons"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let has_assert = r02["paired_test_assertions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x == "assert_eq!(got, 1200);"));
+        assert!(has_focus && has_assert, "{r02}");
         opts.format = RattleOutputFormat::Compact;
         let cmp = run_rattle_review_with_base(&wp, &opts, Some("HEAD~1")).unwrap();
-        assert_eq!(cmp.exit_code, 0, "{}", cmp.stdout);
-        assert!(cmp.stdout.contains("formula_focus=1") && cmp.stdout.contains("[REVIEW-FOCUS]") && cmp.stdout.contains("paired_asserts=1"), "{}", cmp.stdout);
+        assert!(
+            cmp.exit_code == 0
+                && cmp.stdout.contains("formula_focus=1")
+                && cmp.stdout.contains("[REVIEW-FOCUS]")
+                && cmp.stdout.contains("paired_asserts=1"),
+            "{}",
+            cmp.stdout
+        );
     }
 }

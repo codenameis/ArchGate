@@ -575,3 +575,86 @@ fn audit_v6_plus_pure_lib_sans_io_and_god_bucket_rules() {
         "missing COH-GOD-BUCKET-005 in {rules:?}"
     );
 }
+
+#[test]
+fn survivability_and_partial_destructure_skip_none_guarded_and_thin_dispatchers() {
+    let lib_src = concat!(
+        "use std::cell::RefCell;\n",
+        "use std::hash::{Hash, Hasher};\n",
+        "pub struct Inner { a: i32 }\n",
+        "pub enum Prim { Box { x: i32, y: i32 }, Img { id: u32 }, Wrap(Inner) }\n",
+        "fn hash_box(h: &mut impl Hasher, p: &Prim) { let _ = (h, p); }\n",
+        "fn hash_img(h: &mut impl Hasher, p: &Prim) { let _ = (h, p); }\n",
+        "pub fn hash_clean(p: &Prim, h: &mut impl Hasher) {\n",
+        "    match p {\n",
+        "        Prim::Box { .. } => hash_box(h, p),\n",
+        "        Prim::Img { .. } => { hash_img(h, p); }\n",
+        "        Prim::Wrap(_) => hash_box(h, p),\n",
+        "    }\n",
+        "}\n",
+        "pub fn hash_bad(p: &Prim, h: &mut impl Hasher) {\n",
+        "    match p {\n",
+        "        Prim::Box { x, .. } => x.hash(h),\n",
+        "        Prim::Img { .. } => {}\n",
+        "        Prim::Wrap(_) => {}\n",
+        "    }\n",
+        "}\n",
+        "pub fn hash_decoy_and_nested(p: &Prim, h: &mut impl Hasher) {\n",
+        "    match p {\n",
+        "        Prim::Box { .. } => (|_| {})(p),\n",
+        "        Prim::Img { .. } => std::mem::forget(p),\n",
+        "        Prim::Wrap(Inner { a: _, .. }) => hash_box(h, p),\n",
+        "    }\n",
+        "}\n",
+        "pub fn init_none_once(slot: &RefCell<Option<Vec<u8>>>) {\n",
+        "    let mut cell = slot.borrow_mut();\n",
+        "    if cell.is_none() { *cell = Some(Vec::new()); }\n",
+        "}\n",
+        "pub fn overwrite_guards(slot: &RefCell<Option<Vec<u8>>>, svc: &mut Svc) {\n",
+        "    let mut cell = slot.borrow_mut();\n",
+        "    if cell.is_none() { cell.replace(Vec::new()); *cell = Some(vec![1]); }\n",
+        "    if cell.is_none() { let _ = std::mem::replace(&mut *cell, Some(Vec::new())); *cell = Some(vec![1]); }\n",
+        "    if cell.is_none() { svc.populate(&mut cell); *cell = Some(vec![1]); }\n",
+        "    if cell.is_none() { while { *cell = Some(Vec::new()); false } {} }\n",
+        "    if cell.is_none() { *cell = { *cell = Some(Vec::new()); Some(vec![1]) }; }\n",
+        "    if cell.is_none() { for _ in 0..2 { *cell = Some(Vec::new()); } }\n",
+        "    *cell = Some(Vec::new());\n",
+        "}\n",
+    );
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"fp_guard\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(tmp.path(), "src/lib.rs", lib_src);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.unwrap_or_default();
+    let lines_for = |r: &str| -> Vec<usize> {
+        signals
+            .iter()
+            .filter(|s| s.rule_id == r)
+            .map(|s| s.line)
+            .collect()
+    };
+    assert_eq!(
+        lines_for("SIG-REFCELL-DROP-001"),
+        vec![34, 35, 36, 37, 38, 39, 40]
+    );
+    assert_eq!(lines_for("SIG-HASH-WILDCARD-001"), vec![16, 17, 23, 24, 25]);
+    assert_eq!(
+        lines_for("SIG-PARTIAL-DESTRUCTURE-001"),
+        vec![16, 17, 23, 24, 25]
+    );
+}

@@ -2,6 +2,7 @@ mod antipattern_checks;
 mod body_antipattern_visitor;
 mod cohesion_checks;
 mod encapsulation_checks;
+mod error_swallow_checks;
 mod hack_test_checks;
 mod lint_attr_checks;
 mod literal_oracle;
@@ -359,6 +360,82 @@ mod tests {
                 .filter(|d| d.rule_id == "RG-TEST-003")
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn hollow_stub_distinguishes_real_mutations_from_decoys() {
+        use super::{RattleFileInput, check_file_rattle_rules, collect_workspace_facts};
+        use crate::policy::RattleGateConfig;
+
+        let cfg = RattleGateConfig::default();
+        let src = concat!(
+            "pub fn hollow(input: &str) -> String { let _ = input; String::new() }\n",
+            "pub fn drop_decoy(x: String) -> i32 { drop(x); 0 }\n",
+            "pub fn unused_local_stub(x: i32) -> i32 { let _y = x.abs(); 0 }\n",
+            "pub fn dead_assign(x: i32) -> i32 { let mut d = 0; d = x; 0 }\n",
+            "pub fn dead_compound(x: i32) -> i32 { let mut d = 0; d += x; 0 }\n",
+            "pub fn dead_vec_push(x: u64, y: u32) -> bool { let mut g = Vec::new(); g.push((x, y)); true }\n",
+            "pub fn qual_box_decoy(x: &str) -> i32 { std::boxed::Box::new(x); 0 }\n",
+            "pub fn save_via_decoy_len(input: &str) -> bool { persist(input).len(); true }\n",
+            "fn persist(_s: &str) -> String { String::new() }\n",
+            "pub struct S { alive: bool, w: u32, h: u32, queue: Vec<(u64, u32)> }\n",
+            "impl S {\n",
+            "  fn update_dimensions(&mut self, w: u32, h: u32) { self.w = w; self.h = h; }\n",
+            "  pub fn on_surface_created(&mut self, w: u32, h: u32) -> bool { self.update_dimensions(w, h); self.alive = true; true }\n",
+            "  pub fn try_queue_patch(&mut self, entity: u64, patch: u32) -> bool { let q = &mut self.queue; q.push((entity, patch)); true }\n",
+            "  pub fn shadow_queue(&mut self, x: u64) -> bool { let acc = Vec::<u64>::new(); let _ = acc.len(); let acc = &mut self.queue; acc.push((x, 0)); true }\n",
+            "  pub fn record_branch(&mut self, item: u64) -> bool { let mut buf = Vec::new(); if self.alive { buf.push((item, 0)); } self.queue.extend(buf); true }\n",
+            "}\n",
+            "pub fn promote(inner: &mut Option<bool>, id: u32) -> bool { let Some(n) = inner.as_mut() else { return false; }; let _ = id; *n = true; true }\n",
+            "#[cfg(not(windows))]\n",
+            "pub mod unix_only { pub fn is_reparse_point(_meta: &u8) -> bool { false } }\n",
+            "#[cfg(any(target_os = \"linux\", not(target_os = \"linux\")))]\n",
+            "pub fn tautology_cfg_stub(x: i32) -> i32 { let _ = x; 0 }\n",
+            "#[cfg(any(target_os = \"linux\", not(all(target_os = \"linux\"))))]\n",
+            "pub fn nested_tautology_cfg_stub(x: i32) -> i32 { let _ = x; 0 }\n",
+            "pub struct CacheSlot;\n",
+            "impl PartialEq for CacheSlot { fn eq(&self, _other: &Self) -> bool { true } }\n",
+        );
+        let file = RattleFileInput {
+            rel_path: "src/stubs.rs",
+            crate_name: "demo",
+            source: src,
+            is_dedicated_test: false,
+            is_workspace_lib_or_mod: false,
+        };
+        let facts = collect_workspace_facts(std::slice::from_ref(&file), &cfg);
+        let diags = check_file_rattle_rules(&file, &cfg, &facts, None);
+        let stubs: Vec<&str> = diags
+            .iter()
+            .filter(|d| d.rule_id == "RG-HACK-004")
+            .map(|d| d.message.as_str())
+            .collect();
+        for expected in [
+            "'hollow'",
+            "'drop_decoy'",
+            "'unused_local_stub'",
+            "'dead_assign'",
+            "'dead_compound'",
+            "'dead_vec_push'",
+            "'qual_box_decoy'",
+            "'tautology_cfg_stub'",
+            "'nested_tautology_cfg_stub'",
+        ] {
+            assert!(
+                stubs.iter().any(|m| m.contains(expected)),
+                "missing {expected} in {stubs:?}"
+            );
+        }
+        assert!(
+            !stubs.iter().any(|m| m.contains("on_surface_created")
+                || m.contains("try_queue_patch")
+                || m.contains("shadow_queue")
+                || m.contains("record_branch")
+                || m.contains("save_via_decoy_len")
+                || m.contains("is_reparse_point")
+                || m.contains("'eq'")),
+            "unexpected FP in {stubs:?}"
         );
     }
 }

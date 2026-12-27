@@ -50,7 +50,7 @@ pub(super) fn run_slm_stage(
     let triaged = candidates.get(..split_at).unwrap_or(&[]);
     let overflow = candidates.get(split_at..).unwrap_or(&[]);
     let (mut slm_status, mut slm_records) =
-        run_optional_slm_triage(&paths.root, cfg, triaged, slm_policy)?;
+        run_optional_slm_triage(paths, cfg, triaged, slm_policy)?;
     if let Some(block_out) =
         evaluate_slm_overflow_fallback(paths, cfg, &slm_status, triaged, deferred_swallows)
     {
@@ -126,7 +126,7 @@ fn evaluate_slm_overflow_fallback(
 }
 
 fn run_optional_slm_triage(
-    root: &Path,
+    paths: &WorkspacePaths,
     cfg: &RattleGateConfig,
     candidates: &[SlmSliceCandidate],
     slm_policy: SlmRunPolicy,
@@ -142,12 +142,15 @@ fn run_optional_slm_triage(
         slm_policy,
         SlmRunPolicy::RequiredAutostart | SlmRunPolicy::RequiredNoAutostart
     );
-    match slm_sidecar::triage_candidates_with_log(
-        root,
+    let audit_log = paths
+        .should_write_repo_logs()
+        .then_some(cfg.workspace().slm_audit_log.as_str());
+    match slm_sidecar::triage_candidates_optional_log(
+        &paths.root,
         cfg.slm_sidecar(),
         candidates,
         autostart,
-        &cfg.workspace().slm_audit_log,
+        audit_log,
     ) {
         Ok(recs) => {
             let any_esc = recs.iter().any(|r| r.escalated);
@@ -218,13 +221,13 @@ pub(super) fn assemble_review_packet(input: &ReviewPacketInput<'_>) -> FrontierR
     packet
 }
 
-pub(super) struct ArchGovernanceBundle {
-    pub(super) arch_warnings: Vec<ArchitectureWarning>,
-    pub(super) approved_governance: Vec<ApprovedGovernanceNote>,
-    pub(super) expired_waivers: Vec<crate::policy::Diagnostic>,
+pub(crate) struct ArchGovernanceBundle {
+    pub(crate) arch_warnings: Vec<ArchitectureWarning>,
+    pub(crate) approved_governance: Vec<ApprovedGovernanceNote>,
+    pub(crate) expired_waivers: Vec<crate::policy::Diagnostic>,
 }
 
-pub(super) fn collect_arch_governance_for_packet(
+pub(crate) fn collect_arch_governance_for_packet(
     paths: &WorkspacePaths,
     cfg: &RattleGateConfig,
     graph: &crate::graph::WorkspaceGraph,

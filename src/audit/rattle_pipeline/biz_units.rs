@@ -33,8 +33,16 @@ fn is_math_method(name: &str) -> bool {
 }
 
 pub(super) struct TestAssertionEntry {
-    pub(super) referenced_idents: BTreeSet<String>,
-    pub(super) assertions: Vec<String>,
+    referenced_idents: BTreeSet<String>,
+    assertions: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct UnitSpan {
+    slice_start: usize,
+    slice_end: usize,
+    fact_start: usize,
+    fact_end: usize,
 }
 
 pub(super) struct FileBizUnitsReq<'a> {
@@ -127,8 +135,21 @@ pub(super) fn collect_file_biz_units(
                     meta: &mut Vec<(StaticFacts, Vec<String>)>| {
         if let (Some(&first), Some(&last)) = (req.diff_lines.first(), req.diff_lines.last()) {
             let start = first.saturating_sub(3).max(1);
-            let end = (last + 3).min(lines.len()).min(start + MAX_FALLBACK_LINES - 1);
-            if let Some((u, f)) = make_unit(req, &lines, (start, end), (first, last), req.rel.to_owned(), Vec::new()) {
+            let end = (last + 3)
+                .min(lines.len())
+                .min(start + MAX_FALLBACK_LINES - 1);
+            if let Some((u, f)) = make_unit(
+                req,
+                &lines,
+                UnitSpan {
+                    slice_start: start,
+                    slice_end: end,
+                    fact_start: first,
+                    fact_end: last,
+                },
+                req.rel.to_owned(),
+                Vec::new(),
+            ) {
                 units.push(u);
                 meta.push((f, reasons));
             }
@@ -143,7 +164,11 @@ pub(super) fn collect_file_biz_units(
     let mut fns = Vec::new();
     collect_overlapping_prod_fns(&ast.items, req.diff_lines, &mut fns);
     if fns.is_empty() {
-        let reasons = if touched_numeric_const(&ast.items, req.diff_lines) { vec![SIG_CONST.to_owned()] } else { Vec::new() };
+        let reasons = if touched_numeric_const(&ast.items, req.diff_lines) {
+            vec![SIG_CONST.to_owned()]
+        } else {
+            Vec::new()
+        };
         fallback(reasons, biz_units, biz_meta);
         return;
     }
@@ -156,7 +181,18 @@ pub(super) fn collect_file_biz_units(
                 |ty| format!("{}::{ty}::{}", req.rel, f.name),
             );
             let asserts = pair_assertions(&f.name, &inline_tests, req.workspace_test_entries);
-            let (unit, facts) = make_unit(req, &lines, slice, f.span, sym, asserts)?;
+            let (unit, facts) = make_unit(
+                req,
+                &lines,
+                UnitSpan {
+                    slice_start: slice.0,
+                    slice_end: slice.1,
+                    fact_start: f.span.0,
+                    fact_end: f.span.1,
+                },
+                sym,
+                asserts,
+            )?;
             Some((slice.0, unit, facts, detect_formula_focus_reasons(f.block)))
         })
         .collect();
@@ -170,24 +206,23 @@ pub(super) fn collect_file_biz_units(
 fn make_unit(
     req: &FileBizUnitsReq<'_>,
     lines: &[&str],
-    slice: (usize, usize),
-    fact_span: (usize, usize),
+    span: UnitSpan,
     fallback_sym: String,
     paired_test_assertions: Vec<String>,
 ) -> Option<(BusinessLogicUnit, StaticFacts)> {
     let snippet = lines
-        .get(slice.0.saturating_sub(1)..slice.1)
+        .get(span.slice_start.saturating_sub(1)..span.slice_end)
         .unwrap_or(&[])
         .join("\n");
     if snippet.trim().is_empty() {
         return None;
     }
     let (symbol_path, facts) =
-        extract_fn_static_facts(req.src, req.layer_role, fact_span.0, fact_span.1)
+        extract_fn_static_facts(req.src, req.layer_role, span.fact_start, span.fact_end)
             .map_or((fallback_sym, StaticFacts::default()), |(enc, sf)| {
                 (format!("{}::{enc}", req.rel), sf)
             });
-    let file_range = format!("{}:{}-{}", req.rel, slice.0, slice.1);
+    let file_range = format!("{}:{}-{}", req.rel, span.slice_start, span.slice_end);
     Some((
         BusinessLogicUnit {
             symbol_path,
@@ -199,12 +234,25 @@ fn make_unit(
     ))
 }
 
-fn push_fn_hit<'a>(owner: Option<String>, f: (&syn::Signature, &'a Block, &[syn::Attribute]), diff_lines: &BTreeSet<usize>, out: &mut Vec<ProdFnSpan<'a>>) {
+fn push_fn_hit<'a>(
+    owner: Option<String>,
+    f: (&syn::Signature, &'a Block, &[syn::Attribute]),
+    diff_lines: &BTreeSet<usize>,
+    out: &mut Vec<ProdFnSpan<'a>>,
+) {
     let (sig, block, attrs) = f;
     let s = sig.span().start().line.max(1);
     let span = (s, block.span().end().line.max(s));
-    if !attrs_have_cfg_test(attrs) && !attrs.iter().any(is_test_fn_attr) && diff_lines.range(span.0..=span.1).next().is_some() {
-        out.push(ProdFnSpan { owner, name: sig.ident.to_string(), span, block });
+    if !attrs_have_cfg_test(attrs)
+        && !attrs.iter().any(is_test_fn_attr)
+        && diff_lines.range(span.0..=span.1).next().is_some()
+    {
+        out.push(ProdFnSpan {
+            owner,
+            name: sig.ident.to_string(),
+            span,
+            block,
+        });
     }
 }
 
@@ -243,7 +291,8 @@ fn slice_window(s: usize, e: usize, diff_lines: &BTreeSet<usize>, total: usize) 
         return (s, clamped);
     }
     let first = diff_lines.range(s..=clamped).next().copied().unwrap_or(s);
-    let end = (first.saturating_sub(MAX_BIZ_UNIT_LINES / 2).max(s) + MAX_BIZ_UNIT_LINES - 1).min(clamped);
+    let end =
+        (first.saturating_sub(MAX_BIZ_UNIT_LINES / 2).max(s) + MAX_BIZ_UNIT_LINES - 1).min(clamped);
     (end.saturating_sub(MAX_BIZ_UNIT_LINES - 1).max(s), end)
 }
 
@@ -254,7 +303,12 @@ fn touched_numeric_const(items: &[Item], diff_lines: &BTreeSet<usize>) -> bool {
             Item::Static(s) => (&s.attrs, s.span(), s.expr.as_ref()),
             _ => return false,
         };
-        if attrs_have_cfg_test(attrs) || diff_lines.range(span.start().line..=span.end().line).next().is_none() {
+        if attrs_have_cfg_test(attrs)
+            || diff_lines
+                .range(span.start().line..=span.end().line)
+                .next()
+                .is_none()
+        {
             return false;
         }
         let mut v = FormulaVisitor::default();
@@ -359,8 +413,17 @@ fn extract_macro_stmt(lines: &[&str], mac: &syn::Macro) -> Option<String> {
     let slice_line = |ln: usize| {
         let raw = lines.get(ln.saturating_sub(1))?;
         let from = if ln == start.line { start.column } else { 0 };
-        let to = if ln == end.line { end.column } else { usize::MAX };
-        Some(raw.chars().skip(from).take(to.saturating_sub(from)).collect::<String>())
+        let to = if ln == end.line {
+            end.column
+        } else {
+            usize::MAX
+        };
+        Some(
+            raw.chars()
+                .skip(from)
+                .take(to.saturating_sub(from))
+                .collect::<String>(),
+        )
     };
     let mut collapsed: String = (start.line..=end.line.min(lines.len()))
         .filter_map(slice_line)

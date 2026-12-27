@@ -1,4 +1,11 @@
+mod platform_cfg;
+
 use std::collections::{BTreeMap, BTreeSet};
+
+use platform_cfg::{
+    callee_path_name, expr_is_default_or_const, expr_local_ident, has_platform_cfg_attr,
+    is_bare_decoy_expr, is_compound_assign_binop, is_pure_decoy_call, is_pure_decoy_method,
+};
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -19,30 +26,58 @@ pub(super) struct HackCheckCtx<'a> {
     pub(super) scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
 }
 
+const LOG_MACROS: &str = "println eprintln print eprint trace debug info warn error dbg";
+
+fn is_std_eq_ord_trait(imp: &syn::ItemImpl) -> bool {
+    imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+        path.segments.last().is_some_and(|s| {
+            matches!(
+                s.ident.to_string().as_str(),
+                "PartialEq" | "PartialOrd" | "Ord"
+            )
+        })
+    })
+}
+
 pub(super) fn check_prod_items_stubs(
     ctx: &HackCheckCtx<'_>,
     items: &[Item],
+    out: &mut Vec<RattleDiagnostic>,
+) {
+    check_prod_items_stubs_inner(ctx, items, false, out);
+}
+
+fn check_prod_items_stubs_inner(
+    ctx: &HackCheckCtx<'_>,
+    items: &[Item],
+    in_platform_cfg: bool,
     out: &mut Vec<RattleDiagnostic>,
 ) {
     for item in items {
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
-                    check_prod_items_stubs(ctx, inner, out);
+                    let plat = in_platform_cfg || has_platform_cfg_attr(&m.attrs);
+                    check_prod_items_stubs_inner(ctx, inner, plat, out);
                 }
             }
             Item::Fn(f)
                 if !attrs_have_cfg_test(&f.attrs) && !f.attrs.iter().any(is_test_fn_attr) =>
             {
-                inspect_prod_fn(ctx, &f.sig, &f.block, out);
+                let plat = in_platform_cfg || has_platform_cfg_attr(&f.attrs);
+                inspect_prod_fn(ctx, &f.sig, &f.block, !plat, out);
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
+                let exempt = in_platform_cfg
+                    || has_platform_cfg_attr(&imp.attrs)
+                    || is_std_eq_ord_trait(imp);
                 for ii in &imp.items {
                     if let ImplItem::Fn(f) = ii
                         && !attrs_have_cfg_test(&f.attrs)
                         && !f.attrs.iter().any(is_test_fn_attr)
                     {
-                        inspect_prod_fn(ctx, &f.sig, &f.block, out);
+                        let check_stub = !exempt && !has_platform_cfg_attr(&f.attrs);
+                        inspect_prod_fn(ctx, &f.sig, &f.block, check_stub, out);
                     }
                 }
             }
@@ -55,6 +90,7 @@ fn inspect_prod_fn(
     ctx: &HackCheckCtx<'_>,
     sig: &syn::Signature,
     block: &Block,
+    check_stub: bool,
     out: &mut Vec<RattleDiagnostic>,
 ) {
     let params: Vec<String> = sig
@@ -69,7 +105,8 @@ fn inspect_prod_fn(
         })
         .collect();
     let has_non_unit_ret = !matches!(sig.output, syn::ReturnType::Default);
-    if !params.is_empty() && has_non_unit_ret && block_is_hollow_stub(&params, block) {
+    if check_stub && !params.is_empty() && has_non_unit_ret && block_is_hollow_stub(&params, block)
+    {
         push_diag(
             out,
             DiagMeta {
@@ -87,19 +124,68 @@ fn inspect_prod_fn(
             "wire parameters into real computation or remove stub",
         );
     }
-    SwallowVisitor {
-        rel_path: ctx.file.rel_path,
-        benign: &ctx.cfg.reward_hacking().benign_result_fallbacks,
-        result_fns: &ctx.facts.result_returning_fns,
-        scip_result_lines: ctx.scip_result_lines,
+    super::error_swallow_checks::check_error_swallows(
+        &super::error_swallow_checks::SwallowCheckCtx {
+            rel_path: ctx.file.rel_path,
+            benign: &ctx.cfg.reward_hacking().benign_result_fallbacks,
+            result_fns: &ctx.facts.result_returning_fns,
+            scip_result_lines: ctx.scip_result_lines,
+        },
+        block,
         out,
+    );
+}
+
+struct NestedDepVisitor<'a> {
+    pure_locals: &'a BTreeSet<String>,
+    local_deps: &'a mut BTreeMap<String, BTreeSet<String>>,
+}
+
+impl<'ast> Visit<'ast> for NestedDepVisitor<'_> {
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if let Some(id) = expr_local_ident(&node.left)
+            && self.pure_locals.contains(&id)
+        {
+            record_dep_exprs(&id, [&*node.right], self.local_deps);
+        }
+        visit::visit_expr_assign(self, node);
     }
-    .visit_block(block);
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if is_compound_assign_binop(&node.op)
+            && let Some(id) = expr_local_ident(&node.left)
+            && self.pure_locals.contains(&id)
+        {
+            record_dep_exprs(&id, [&*node.right], self.local_deps);
+        }
+        visit::visit_expr_binary(self, node);
+    }
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if crate::graph::slice_facts::is_mutating_method(&node.method.to_string())
+            && let Some(id) = expr_local_ident(&node.receiver)
+            && self.pure_locals.contains(&id)
+        {
+            record_dep_exprs(&id, node.args.iter(), self.local_deps);
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
+fn record_dep_exprs<'a>(
+    id: &str,
+    rhs: impl IntoIterator<Item = &'a Expr>,
+    local_deps: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    let mut ids = BTreeSet::new();
+    for e in rhs {
+        collect_expr_idents(e, &mut ids);
+    }
+    let exp = expand_deps(&ids, local_deps);
+    local_deps.entry(id.to_owned()).or_default().extend(exp);
 }
 
 fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
     let param_set: BTreeSet<&str> = params.iter().map(String::as_str).collect();
-    let mut local_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let (mut local_deps, mut pure_locals) = (BTreeMap::new(), BTreeSet::new());
     let mut returns: Vec<&Expr> = Vec::new();
     for (idx, stmt) in block.stmts.iter().enumerate() {
         match stmt {
@@ -108,11 +194,19 @@ fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
                     let mut ids = BTreeSet::new();
                     collect_expr_idents(&init.expr, &mut ids);
                     let expanded = expand_deps(&ids, &local_deps);
-                    if let syn::Pat::Ident(pi) = &loc.pat {
+                    if let syn::Pat::Ident(pi) = &loc.pat
+                        && pi.ident != "_"
+                    {
                         let name = pi.ident.to_string();
-                        if name != "_" {
-                            local_deps.insert(name, expanded);
+                        pure_locals.remove(&name);
+                        if expr_is_default_or_const(&init.expr)
+                            && !expanded
+                                .iter()
+                                .any(|id| param_set.contains(id.as_str()) || id == "self")
+                        {
+                            pure_locals.insert(name.clone());
                         }
+                        local_deps.insert(name, expanded);
                     }
                 }
             }
@@ -126,25 +220,13 @@ fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
                 }
             }
             Stmt::Macro(m) => {
-                let leaf = m
+                let lname = m
                     .mac
                     .path
                     .segments
                     .last()
                     .map_or(String::new(), |s| s.ident.to_string());
-                if !matches!(
-                    leaf.as_str(),
-                    "println"
-                        | "eprintln"
-                        | "print"
-                        | "eprint"
-                        | "trace"
-                        | "debug"
-                        | "info"
-                        | "warn"
-                        | "error"
-                        | "dbg"
-                ) {
+                if !LOG_MACROS.split(' ').any(|x| x == lname) {
                     return false;
                 }
             }
@@ -155,10 +237,16 @@ fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
     if returns.is_empty() {
         return false;
     }
+    if !pure_locals.is_empty() {
+        NestedDepVisitor {
+            pure_locals: &pure_locals,
+            local_deps: &mut local_deps,
+        }
+        .visit_block(block);
+    }
     let mut ctrl_and_mut_ids = BTreeSet::new();
-    collect_control_and_mut_idents(block, &mut ctrl_and_mut_ids);
-    let expanded_ctrl = expand_deps(&ctrl_and_mut_ids, &local_deps);
-    if expanded_ctrl
+    collect_control_and_mut_idents(block, &pure_locals, &mut ctrl_and_mut_ids);
+    if expand_deps(&ctrl_and_mut_ids, &local_deps)
         .iter()
         .any(|id| param_set.contains(id.as_str()))
     {
@@ -170,84 +258,146 @@ fn block_is_hollow_stub(params: &[String], block: &Block) -> bool {
         }
         let mut ids = BTreeSet::new();
         collect_expr_idents(expr, &mut ids);
-        let expanded = expand_deps(&ids, &local_deps);
-        !expanded.iter().any(|id| param_set.contains(id.as_str()))
+        !expand_deps(&ids, &local_deps)
+            .iter()
+            .any(|id| param_set.contains(id.as_str()))
     })
 }
 
-fn is_bare_decoy_expr(expr: &Expr) -> bool {
+fn collect_stmt_effect_idents(
+    expr: &Expr,
+    pure_locals: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
     match expr {
-        Expr::Path(ep) => ep.path.segments.len() == 1,
-        Expr::Reference(r) => is_bare_decoy_expr(&r.expr),
+        Expr::Try(t) => collect_stmt_effect_idents(&t.expr, pure_locals, out),
+        Expr::Await(a) => collect_stmt_effect_idents(&a.base, pure_locals, out),
+        Expr::Paren(p) => collect_stmt_effect_idents(&p.expr, pure_locals, out),
+        Expr::Group(g) => collect_stmt_effect_idents(&g.expr, pure_locals, out),
         Expr::MethodCall(mc) => {
-            mc.args.is_empty()
-                && matches!(mc.method.to_string().as_str(), "len" | "is_empty")
-                && is_bare_decoy_expr(&mc.receiver)
+            let m = mc.method.to_string();
+            let dead_mut = crate::graph::slice_facts::is_mutating_method(&m)
+                && expr_local_ident(&mc.receiver).is_some_and(|id| pure_locals.contains(&id));
+            if is_pure_decoy_method(&m) || dead_mut {
+                collect_stmt_effect_idents(&mc.receiver, pure_locals, out);
+                for arg in &mc.args {
+                    collect_stmt_effect_idents(arg, pure_locals, out);
+                }
+            } else {
+                collect_expr_idents(&mc.receiver, out);
+                for arg in &mc.args {
+                    collect_expr_idents(arg, out);
+                }
+            }
         }
-        _ => false,
+        Expr::Call(call) => {
+            let name = callee_path_name(&call.func);
+            let leaf = name.rsplit("::").next().unwrap_or(name.as_str());
+            if leaf == "format" || is_pure_decoy_call(&name, leaf) {
+                for arg in &call.args {
+                    collect_stmt_effect_idents(arg, pure_locals, out);
+                }
+            } else {
+                for arg in &call.args {
+                    collect_expr_idents(arg, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-fn collect_control_and_mut_idents(block: &Block, out: &mut BTreeSet<String>) {
-    struct ControlAndMutVisitor<'a>(&'a mut BTreeSet<String>);
-    impl<'ast> Visit<'ast> for ControlAndMutVisitor<'_> {
-        fn visit_stmt(&mut self, node: &'ast Stmt) {
-            if let Stmt::Local(loc) = node
-                && matches!(loc.pat, syn::Pat::Wild(_))
-                && loc
-                    .init
-                    .as_ref()
-                    .is_some_and(|init| is_bare_decoy_expr(&init.expr))
+struct ControlAndMutVisitor<'a> {
+    pure_locals: &'a BTreeSet<String>,
+    out: &'a mut BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for ControlAndMutVisitor<'_> {
+    fn visit_stmt(&mut self, node: &'ast Stmt) {
+        if let Stmt::Local(loc) = node
+            && let Some(init) = &loc.init
+        {
+            if init.diverge.is_some() {
+                collect_expr_idents(&init.expr, self.out);
+            }
+            if matches!(loc.pat, syn::Pat::Wild(_)) && is_bare_decoy_expr(&init.expr) {
+                return;
+            }
+        }
+        if let Stmt::Expr(expr, semi) = node {
+            if let Expr::Call(call) = expr
+                && matches!(&*call.func, Expr::Path(ep) if ep.path.segments.last().is_some_and(|s| s.ident == "drop"))
             {
                 return;
             }
-            if let Stmt::Expr(Expr::Call(call), _) = node
-                && let Expr::Path(ep) = &*call.func
-                && ep.path.segments.last().is_some_and(|s| s.ident == "drop")
-            {
-                return;
+            if semi.is_some() {
+                collect_stmt_effect_idents(expr, self.pure_locals, self.out);
             }
-            visit::visit_stmt(self, node);
         }
-        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-            collect_expr_idents(&node.cond, self.0);
-            visit::visit_expr_if(self, node);
-        }
-        fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-            collect_expr_idents(&node.cond, self.0);
-            visit::visit_expr_while(self, node);
-        }
-        fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-            collect_expr_idents(&node.expr, self.0);
-            visit::visit_expr_match(self, node);
-        }
-        fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
-            collect_expr_idents(&node.expr, self.0);
-            visit::visit_expr_for_loop(self, node);
-        }
-        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-            collect_expr_idents(&node.left, self.0);
-            visit::visit_expr_assign(self, node);
-        }
-        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-            let m = node.method.to_string();
-            if crate::graph::slice_facts::is_mutating_method(&m) {
-                collect_expr_idents(&node.receiver, self.0);
-            }
-            visit::visit_expr_method_call(self, node);
-        }
-        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-            for arg in &node.args {
-                if let Expr::Reference(r) = arg
-                    && r.mutability.is_some()
-                {
-                    collect_expr_idents(&r.expr, self.0);
-                }
-            }
-            visit::visit_expr_call(self, node);
-        }
+        visit::visit_stmt(self, node);
     }
-    ControlAndMutVisitor(out).visit_block(block);
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        collect_expr_idents(&node.cond, self.out);
+        visit::visit_expr_if(self, node);
+    }
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        collect_expr_idents(&node.cond, self.out);
+        visit::visit_expr_while(self, node);
+    }
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        collect_expr_idents(&node.expr, self.out);
+        visit::visit_expr_match(self, node);
+    }
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        collect_expr_idents(&node.expr, self.out);
+        visit::visit_expr_for_loop(self, node);
+    }
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if !expr_local_ident(&node.left).is_some_and(|id| self.pure_locals.contains(&id)) {
+            collect_expr_idents(&node.left, self.out);
+            collect_expr_idents(&node.right, self.out);
+        }
+        visit::visit_expr_assign(self, node);
+    }
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if is_compound_assign_binop(&node.op)
+            && !expr_local_ident(&node.left).is_some_and(|id| self.pure_locals.contains(&id))
+        {
+            collect_expr_idents(&node.left, self.out);
+            collect_expr_idents(&node.right, self.out);
+        }
+        visit::visit_expr_binary(self, node);
+    }
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let m = node.method.to_string();
+        if crate::graph::slice_facts::is_mutating_method(&m)
+            && !expr_local_ident(&node.receiver).is_some_and(|id| self.pure_locals.contains(&id))
+        {
+            collect_expr_idents(&node.receiver, self.out);
+            for arg in &node.args {
+                collect_expr_idents(arg, self.out);
+            }
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        for arg in &node.args {
+            if let Expr::Reference(r) = arg
+                && r.mutability.is_some()
+            {
+                collect_expr_idents(&r.expr, self.out);
+            }
+        }
+        visit::visit_expr_call(self, node);
+    }
+}
+
+fn collect_control_and_mut_idents(
+    block: &Block,
+    pure_locals: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    ControlAndMutVisitor { pure_locals, out }.visit_block(block);
 }
 
 fn expand_deps(
@@ -281,88 +431,4 @@ fn collect_nested_returns<'a>(block: &'a Block, out: &mut Vec<&'a Expr>) {
         fn visit_expr_closure(&mut self, _node: &'a syn::ExprClosure) {}
     }
     RetFinder(out).visit_block(block);
-}
-
-fn expr_is_default_or_const(expr: &Expr) -> bool {
-    match expr {
-        Expr::Lit(_) => true,
-        Expr::Return(r) => r.expr.as_deref().is_some_and(expr_is_default_or_const),
-        Expr::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == "None"),
-        Expr::Macro(m) => m.mac.path.is_ident("vec") && m.mac.tokens.is_empty(),
-        Expr::Call(c) => {
-            let callee = match &*c.func {
-                Expr::Path(p) => p
-                    .path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.to_string())
-                    .collect::<Vec<_>>()
-                    .join("::"),
-                _ => String::new(),
-            };
-            matches!(
-                callee.as_str(),
-                "Default::default"
-                    | "Self::default"
-                    | "Vec::new"
-                    | "String::new"
-                    | "BTreeMap::new"
-                    | "HashMap::new"
-                    | "BTreeSet::new"
-                    | "HashSet::new"
-            ) || (callee == "Ok"
-                && c.args.len() == 1
-                && c.args.first().is_some_and(expr_is_default_or_const))
-        }
-        _ => false,
-    }
-}
-
-struct SwallowVisitor<'a> {
-    rel_path: &'a str,
-    benign: &'a [String],
-    result_fns: &'a BTreeSet<String>,
-    scip_result_lines: Option<&'a BTreeMap<usize, bool>>,
-    out: &'a mut Vec<RattleDiagnostic>,
-}
-
-impl<'ast> Visit<'ast> for SwallowVisitor<'_> {
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let m = node.method.to_string();
-        if matches!(
-            m.as_str(),
-            "unwrap_or_default" | "unwrap_or" | "unwrap_or_else" | "ok"
-        ) {
-            let line = node.method.span().start().line;
-            let scip_cls = self
-                .scip_result_lines
-                .and_then(|map| map.get(&line))
-                .copied();
-            let is_result_swallow = crate::graph::slice_facts::is_likely_result_swallow(
-                &m,
-                &node.receiver,
-                scip_cls,
-                self.result_fns,
-            );
-            if is_result_swallow {
-                let recv_txt = crate::graph::slice_facts::render_receiver_chain(&node.receiver);
-                let is_benign = self.benign.iter().any(|b| recv_txt.contains(b.as_str()));
-                if !is_benign {
-                    push_diag(
-                        self.out,
-                        DiagMeta {
-                            rule_id: "RG-HACK-005",
-                            exit_code: RattleExitCode::HackOrWeakTest.code(),
-                            file: self.rel_path,
-                            line,
-                            col: node.method.span().start().column + 1,
-                        },
-                        format!("potential silent error swallow via '.{m}(...)'"),
-                        "propagate error with '?' or handle Err explicitly with telemetry",
-                    );
-                }
-            }
-        }
-        visit::visit_expr_method_call(self, node);
-    }
 }

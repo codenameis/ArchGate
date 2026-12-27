@@ -44,9 +44,10 @@ fn render_markdown(report: &StandaloneReport) -> Result<String, fmt::Error> {
     writeln!(out, "| Local LLM | {} |", report.slm_status)?;
     writeln!(
         out,
-        "| Total Issues | **{}** (boundary={}, rattle={}, cohesion={}, shotgun={}, hygiene={}, signals={}, slm_escalated={}/{}) |",
+        "| Total Issues | **{}** (boundary={}, arch_warns={}, rattle={}, cohesion={}, shotgun={}, hygiene={}, signals={}, slm_escalated={}/{}) |",
         s.total_issues,
         s.blocking_or_arch,
+        s.arch_warnings,
         s.rattle_diagnostics,
         s.cohesion_findings,
         s.shotgun_findings,
@@ -66,6 +67,7 @@ fn render_markdown(report: &StandaloneReport) -> Result<String, fmt::Error> {
 
     append_md_notes(&mut out, &report.notes)?;
     append_md_blocking_section(&mut out, report)?;
+    append_md_arch_warnings_section(&mut out, report)?;
     append_md_cohesion_and_signals(&mut out, report)?;
     append_md_slm_section(&mut out, report)?;
     append_md_top_files_and_checklist(&mut out, report)?;
@@ -111,6 +113,28 @@ fn append_md_blocking_section(out: &mut String, report: &StandaloneReport) -> fm
     writeln!(out)
 }
 
+fn append_md_arch_warnings_section(out: &mut String, report: &StandaloneReport) -> fmt::Result {
+    if report.architecture_warnings.is_empty() && report.approved_governance.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "## Architecture Warnings & Approved Governance")?;
+    for w in &report.architecture_warnings {
+        writeln!(
+            out,
+            "- `[{}]` `{}:{}` ({}) — {}",
+            w.rule_id, w.file, w.line, w.category, w.message
+        )?;
+    }
+    for note in &report.approved_governance {
+        writeln!(
+            out,
+            "- `[GOVERNANCE:{}]` `{}` ({}) — {}",
+            note.kind, note.id, note.scope, note.summary
+        )?;
+    }
+    writeln!(out)
+}
+
 fn append_md_cohesion_and_signals(out: &mut String, report: &StandaloneReport) -> fmt::Result {
     writeln!(out, "## 2. Cohesion, Anti-Patterns, Hygiene & Signals")?;
     let structural: Vec<&RattleDiagnostic> = report
@@ -120,6 +144,7 @@ fn append_md_cohesion_and_signals(out: &mut String, report: &StandaloneReport) -
         .collect();
     let signals = report.audit.signals.as_deref().unwrap_or(&[]);
     if structural.is_empty()
+        && report.enum_branching_hotspots.is_empty()
         && report.audit.cohesion.is_empty()
         && report.audit.shotgun.is_empty()
         && report.audit.hygiene.is_empty()
@@ -127,6 +152,26 @@ fn append_md_cohesion_and_signals(out: &mut String, report: &StandaloneReport) -
     {
         writeln!(out, "- None detected.")?;
         return writeln!(out);
+    }
+    if !report.enum_branching_hotspots.is_empty() {
+        writeln!(out, "### Top External Enum Branching Hotspots (RG-COH-004)")?;
+        writeln!(
+            out,
+            "| Enum | Defined In | Distinct Files | Branch Sites | Sample Files |"
+        )?;
+        writeln!(out, "|---|---|---|---|---|")?;
+        for hs in &report.enum_branching_hotspots {
+            writeln!(
+                out,
+                "| `{}` | `{}` | {} | {} | {} |",
+                hs.enum_name,
+                hs.defined_in,
+                hs.distinct_files,
+                hs.branch_sites,
+                hs.sample_files.join(", ")
+            )?;
+        }
+        writeln!(out)?;
     }
     for d in structural {
         writeln!(
@@ -254,10 +299,11 @@ fn render_text(report: &StandaloneReport) -> Result<String, fmt::Error> {
     let s = &report.summary;
     writeln!(
         out,
-        "REPORT root={} total={} boundary={} rattle={} cohesion={} shotgun={} hygiene={} signals={} slm={} ({}/{})",
+        "REPORT root={} total={} boundary={} arch_warns={} rattle={} cohesion={} shotgun={} hygiene={} signals={} slm={} ({}/{})",
         report.root,
         s.total_issues,
         s.blocking_or_arch,
+        s.arch_warnings,
         s.rattle_diagnostics,
         s.cohesion_findings,
         s.shotgun_findings,
@@ -272,6 +318,20 @@ fn render_text(report: &StandaloneReport) -> Result<String, fmt::Error> {
     }
     for d in &report.boundary_violations {
         writeln!(out, "[{}] {}:{}: {}", d.rule_id, d.file, d.line, d.message)?;
+    }
+    for w in &report.architecture_warnings {
+        writeln!(
+            out,
+            "[ARCH-WARN:{}] {}:{}: {}",
+            w.rule_id, w.file, w.line, w.message
+        )?;
+    }
+    for hs in &report.enum_branching_hotspots {
+        writeln!(
+            out,
+            "ENUM-HOTSPOT {} ({}): files={} sites={}",
+            hs.enum_name, hs.defined_in, hs.distinct_files, hs.branch_sites
+        )?;
     }
     for d in &report.rattle_diagnostics {
         writeln!(out, "{}", d.format_inline())?;

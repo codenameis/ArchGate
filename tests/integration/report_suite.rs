@@ -243,3 +243,208 @@ fn standalone_report_degrades_cleanly_when_slm_unreachable() {
     assert_eq!(deg_rep["slm_status"], "DEGRADED (xhigh)");
     assert!(deg_rep["summary"]["rattle_diagnostics"].as_u64().unwrap() >= 1);
 }
+
+#[test]
+fn standalone_report_surfaces_arch_warnings_and_enum_hotspots() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"gov_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod mode;\npub mod caller_a;\npub mod caller_b;\nfn internal(x: i32) -> i32 { x + 1 }\npub fn forward(x: i32) -> i32 { internal(x) }\npub fn shared() -> std::sync::Arc<std::sync::Mutex<i32>> { std::sync::Arc::new(std::sync::Mutex::new(0)) }\n",
+        ),
+        ("src/mode.rs", "pub enum Mode { A, B }\n"),
+        (
+            "src/caller_a.rs",
+            "use crate::mode::Mode;\npub fn is_a(m: Mode) -> bool { match m { Mode::A => true, Mode::B => false } }\n",
+        ),
+        (
+            "src/caller_b.rs",
+            "use crate::mode::Mode;\npub fn code(m: Mode) -> i32 { match m { Mode::A => 1, Mode::B => 2 } }\n",
+        ),
+    ];
+    for (p, body) in files {
+        write_file(root, p, body);
+    }
+    let before = list_rel_files(root);
+    let run_fmt = |fmt: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let args = [
+            "archgate",
+            "--stateless",
+            "report",
+            root.to_str().unwrap(),
+            "--format",
+            fmt,
+        ];
+        let code = archgate::cli::run_with_io(
+            args,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+        out
+    };
+    let rep: serde_json::Value = serde_json::from_slice(&run_fmt("json")).unwrap();
+    let warn_rules: BTreeSet<&str> = rep["architecture_warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["rule_id"].as_str())
+        .collect();
+    let hs = &rep["enum_branching_hotspots"][0];
+    assert!(
+        warn_rules.contains("ARCH-WARN-PASSTHROUGH")
+            && warn_rules.contains("ARCH-WARN-BOUNDARY-SYNC")
+            && hs["enum_name"] == "Mode"
+            && hs["distinct_files"] == 2
+            && rep["summary"]["arch_warnings"].as_u64() == Some(warn_rules.len() as u64),
+        "rep={rep}"
+    );
+    let md = String::from_utf8(run_fmt("markdown")).unwrap();
+    assert!(
+        md.contains("Top External Enum Branching Hotspots") && md.contains("ARCH-WARN-PASSTHROUGH"),
+        "md={md}"
+    );
+    assert_eq!(list_rel_files(root), before);
+}
+
+#[test]
+fn standalone_report_dedups_expired_waivers_and_renders_text() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let files = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"gov_exp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "boundaries.toml",
+            "[[waivers]]\nid = \"W-EXP\"\nrule = \"ARCH-WARN-PASSTHROUGH\"\nscope = \"src/lib.rs\"\nreason = \"old\"\nexpires = \"2020-01-01\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod mode;\npub mod caller;\nfn inner(x: i32) -> i32 { x + 1 }\npub fn fwd(x: i32) -> i32 { inner(x) }\n",
+        ),
+        ("src/mode.rs", "pub enum Mode { A, B }\n"),
+        (
+            "src/caller.rs",
+            "use crate::mode::Mode;\npub fn code(m: Mode) -> i32 { match m { Mode::A => 1, Mode::B => 2 } }\n",
+        ),
+    ];
+    for (p, body) in files {
+        write_file(root, p, body);
+    }
+    let run_fmt = |fmt: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let args = [
+            "archgate",
+            "--stateless",
+            "report",
+            root.to_str().unwrap(),
+            "--format",
+            fmt,
+        ];
+        let code = archgate::cli::run_with_io(
+            args,
+            std::io::Cursor::new(Vec::<u8>::new()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "stderr={}",
+            String::from_utf8_lossy(&err)
+        );
+        out
+    };
+    let rep: serde_json::Value = serde_json::from_slice(&run_fmt("json")).unwrap();
+    let expired = rep["boundary_violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["rule_id"] == "WAIVER-EXPIRED")
+        .count();
+    let has_cat = rep["top_files"].as_array().unwrap().iter().any(|f| {
+        f["categories"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|x| x == "arch-warn"))
+    });
+    assert!(expired == 1 && has_cat, "rep={rep}");
+    let txt = String::from_utf8(run_fmt("text")).unwrap();
+    assert!(
+        txt.contains("arch_warns=")
+            && txt.contains("[ARCH-WARN:ARCH-WARN-PASSTHROUGH]")
+            && txt.contains("ENUM-HOTSPOT Mode"),
+        "txt={txt}"
+    );
+}
+
+#[test]
+fn stateless_review_writes_zero_fail_logs_on_tier0_failure() {
+    use std::fmt::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"sl_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let mut src = String::new();
+    for i in 0..15 {
+        writeln!(src, "#[allow(dead_code)] pub fn f{i}() {{}}").unwrap();
+    }
+    write_file(tmp.path(), "src/lib.rs", &src);
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "t@example.com"],
+        vec!["config", "user.name", "t"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        let st = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = archgate::cli::run_with_io(
+        [
+            "archgate",
+            "--stateless",
+            "--root",
+            tmp.path().to_str().unwrap(),
+            "review",
+            "--skip-mutants",
+        ],
+        std::io::Cursor::new(Vec::<u8>::new()),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        code,
+        ExitCode::from(10),
+        "stderr={}",
+        String::from_utf8_lossy(&err)
+    );
+    let stdout = String::from_utf8(out).unwrap();
+    assert!(
+        stdout.contains("omitted in stateless mode"),
+        "stdout={stdout}"
+    );
+    assert!(!tmp.path().join(".rattle-gate").exists());
+}

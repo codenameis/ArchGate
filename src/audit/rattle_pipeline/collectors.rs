@@ -211,15 +211,22 @@ pub(super) fn format_failure_output(
     let cap = cfg.workspace().max_inline_diagnostics.max(1);
     let mut rendered: Vec<String> = all_lines.iter().take(cap).cloned().collect();
     if all_lines.len() > cap {
-        let log_path = paths.root.join(&cfg.workspace().fail_log);
-        let full = all_lines.join("\n") + "\n";
-        if let Err(err) = workspace::write_bytes_atomic(&log_path, full.as_bytes()) {
-            rendered.push(format!("(failed to write fail log: {err})"));
+        if paths.should_write_repo_logs() {
+            let log_path = paths.root.join(&cfg.workspace().fail_log);
+            let full = all_lines.join("\n") + "\n";
+            if let Err(err) = workspace::write_bytes_atomic(&log_path, full.as_bytes()) {
+                rendered.push(format!("(failed to write fail log: {err})"));
+            } else {
+                rendered.push(format!(
+                    "... (+{} more in {})",
+                    all_lines.len() - cap,
+                    cfg.workspace().fail_log
+                ));
+            }
         } else {
             rendered.push(format!(
-                "... (+{} more in {})",
-                all_lines.len() - cap,
-                cfg.workspace().fail_log
+                "... (+{} more omitted in stateless mode)",
+                all_lines.len() - cap
             ));
         }
     }
@@ -363,5 +370,38 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, 12, "stdout={}", out.stdout);
         assert!(out.stdout.contains("RG-COH-005"), "stdout={}", out.stdout);
+    }
+
+    #[test]
+    fn format_failure_output_skips_log_write_in_stateless_mode() {
+        use super::format_failure_output;
+        use crate::policy::{RattleDiagnostic, RattleExitCode, RattleGateConfig};
+        use crate::workspace::{ArtifactPersistence, WorkspacePaths};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let paths =
+            WorkspacePaths::standalone(tmp.path(), None, None, ArtifactPersistence::Stateless)
+                .unwrap();
+        let cfg = RattleGateConfig::default();
+        let diags: Vec<RattleDiagnostic> = (0..12)
+            .map(|i| RattleDiagnostic {
+                rule_id: "RG-TRUST-001".to_owned(),
+                exit_code: RattleExitCode::TrustViolation.code(),
+                file: "src/lib.rs".to_owned(),
+                line: i + 1,
+                col: 1,
+                message: format!("violation {i}"),
+                fix: "fix".to_owned(),
+            })
+            .collect();
+        let out = format_failure_output(&paths, &cfg, RattleExitCode::TrustViolation, None, &diags);
+        assert_eq!(out.exit_code, RattleExitCode::TrustViolation.code());
+        assert!(
+            out.stdout.contains("(+2 more omitted in stateless mode)"),
+            "stdout={}",
+            out.stdout
+        );
+        assert!(!tmp.path().join(".rattle-gate").exists());
     }
 }

@@ -1,18 +1,18 @@
 mod render;
+mod summary;
+
+pub use summary::EnumBranchingSummary;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use serde::Serialize;
 
+use crate::audit::frontier_packet::{ApprovedGovernanceNote, ArchitectureWarning};
 use crate::audit::rattle_pipeline::{
-    PacketCollectInput, RattleScopeMode, SlmRunPolicy, Tier2RunInput,
-    collect_slm_candidates_and_context, run_mermaid_diff_checks, run_tier2_static,
+    RattleScopeMode, SlmRunPolicy, Tier2RunInput, run_mermaid_diff_checks, run_tier2_static,
 };
-use crate::audit::slm_sidecar::{self, SlmTriageRecord, SlmVerdict};
 use crate::audit::{
-    AuditBaselineMode, AuditFormat, AuditOptions, AuditReport, AuditScopeMode, HygieneFinding,
-    SignalFinding, run_audit_with_ctx,
+    AuditBaselineMode, AuditFormat, AuditOptions, AuditReport, AuditScopeMode, run_audit_with_ctx,
 };
 use crate::boundary::{
     self, BoundaryBaselineAction, BoundaryMode, BoundaryOptions, ConfigLockRequest, ScopeEnforce,
@@ -21,14 +21,13 @@ use crate::boundary::{
 use crate::compressor::clippy_force;
 use crate::graph::{self, WorkspaceGraph};
 use crate::policy::{
-    Diagnostic, FileRole, NetworkMode, RattleDiagnostic, RattleExitCode, RattleGateConfig,
-    ToolStrictness, load_rattle_config,
+    Diagnostic, NetworkMode, RattleDiagnostic, RattleExitCode, RattleGateConfig, ToolStrictness,
+    load_rattle_config,
 };
 use crate::scip::{ScipMode, ScipRunOptions, ScipStatus, ScipSymbolLookup, run_rust_analyzer_scip};
 use crate::vcs::{self, GitMode, WorkspaceContext};
 use crate::workspace::{AgentEnv, WorkspacePaths, summarize_packages};
 
-const TOP_PROBLEM_FILES_LIMIT: usize = 15;
 const DEFAULT_MAX_SLM_SLICES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,6 +130,8 @@ impl Default for StandaloneReportOptions {
 pub struct ReportSummary {
     pub total_issues: usize,
     pub blocking_or_arch: usize,
+    #[serde(default)]
+    pub arch_warnings: usize,
     pub rattle_diagnostics: usize,
     pub cohesion_findings: usize,
     pub shotgun_findings: usize,
@@ -176,6 +177,12 @@ pub struct StandaloneReport {
     pub mermaid_specs_checked: Vec<String>,
     pub summary: ReportSummary,
     pub boundary_violations: Vec<Diagnostic>,
+    #[serde(default)]
+    pub architecture_warnings: Vec<ArchitectureWarning>,
+    #[serde(default)]
+    pub approved_governance: Vec<ApprovedGovernanceNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_branching_hotspots: Vec<EnumBranchingSummary>,
     pub rattle_diagnostics: Vec<RattleDiagnostic>,
     pub audit: AuditReport,
     pub slm_findings: Vec<SlmFindingSummary>,
@@ -228,7 +235,7 @@ pub fn run_standalone_report(
     let config_source = describe_config_source(paths, &cfg);
     let mut notes = Vec::new();
 
-    let boundary_res = run_boundary_pass(paths, opts, &ctx)?;
+    let mut boundary_res = run_boundary_pass(paths, opts, &ctx)?;
     notes.extend(
         boundary_res
             .skipped_tools
@@ -255,24 +262,22 @@ pub fn run_standalone_report(
         collect_rattle_and_clippy(&pass_ctx, &mut notes);
     rattle_diags.sort_by_key(|d| (d.exit_code, d.file.clone(), d.line, d.rule_id.clone()));
 
-    let slm_out = run_optional_slm_pass(&pass_ctx, &mut notes);
+    let gov = summary::collect_report_governance(paths, &cfg, &graph)?;
+    summary::merge_unique_violations(&mut boundary_res.violations, gov.expired_waivers);
+    let enum_branching_hotspots = summary::collect_enum_branching_hotspots(&rattle_diags);
+
+    let slm_out = summary::run_optional_slm_pass(&pass_ctx, &mut notes);
     drop(scip_lookup);
 
-    let top_files = rank_problem_files(
-        &boundary_res.violations,
-        &rattle_diags,
-        &audit_res.report.hygiene,
-        audit_res.report.signals.as_deref().unwrap_or(&[]),
-        &slm_out.findings,
-    );
-    let summary = build_summary(
-        &boundary_res.violations,
-        &rattle_diags,
-        &audit_res.report,
-        &slm_out.findings,
-        summaries.len(),
+    let (report_summary, top_files) = summary::summarize_and_rank(&summary::ReportSummaryInput {
+        boundary: &boundary_res.violations,
+        arch_warnings: &gov.arch_warnings,
+        rattle: &rattle_diags,
+        audit: &audit_res.report,
+        slm: &slm_out.findings,
+        packages_count: summaries.len(),
         files_scanned,
-    );
+    });
     let report = StandaloneReport {
         root: paths.root.display().to_string(),
         mode: "standalone-report-only".to_owned(),
@@ -282,8 +287,11 @@ pub fn run_standalone_report(
         scip_status,
         slm_status: slm_out.status,
         mermaid_specs_checked: specs_checked,
-        summary,
+        summary: report_summary,
         boundary_violations: boundary_res.violations,
+        architecture_warnings: gov.arch_warnings,
+        approved_governance: gov.approved_governance,
+        enum_branching_hotspots,
         rattle_diagnostics: rattle_diags,
         audit: audit_res.report,
         slm_findings: slm_out.findings,
@@ -379,12 +387,6 @@ fn load_optional_scip(
     }
 }
 
-struct SlmReviewOutcome {
-    status: String,
-    findings: Vec<SlmFindingSummary>,
-    unreachable_required: bool,
-}
-
 fn collect_rattle_and_clippy(
     rc: &ReportPassCtx<'_>,
     notes: &mut Vec<String>,
@@ -432,194 +434,4 @@ fn collect_rattle_and_clippy(
         },
     };
     (diags, files_scanned, specs_checked, clippy_status)
-}
-
-fn collect_prod_rs_files(graph: &WorkspaceGraph) -> BTreeSet<String> {
-    graph
-        .files
-        .iter()
-        .filter(|(rel, meta)| {
-            meta.role == FileRole::Prod
-                && Path::new(rel.as_str())
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-        })
-        .map(|(rel, _)| rel.clone())
-        .collect()
-}
-
-fn run_optional_slm_pass(rc: &ReportPassCtx<'_>, notes: &mut Vec<String>) -> SlmReviewOutcome {
-    if rc.opts.slm_policy == SlmRunPolicy::Disabled {
-        return SlmReviewOutcome {
-            status: "DISABLED (opt-in via --with-local-slm)".to_owned(),
-            findings: Vec::new(),
-            unreachable_required: false,
-        };
-    }
-    let prod_files = collect_prod_rs_files(rc.graph);
-    let empty_diffs = BTreeMap::new();
-    let bundle = collect_slm_candidates_and_context(&PacketCollectInput {
-        paths: rc.paths,
-        cfg: rc.cfg,
-        graph: rc.graph,
-        pkg_map: rc.pkg_map,
-        target_files: &prod_files,
-        diff_lines_by_file: &empty_diffs,
-        scip_lookup: rc.scip_lookup,
-    });
-    let cap = rc.opts.max_slm_slices.max(1).min(bundle.candidates.len());
-    let batch = bundle.candidates.get(..cap).unwrap_or(&[]);
-    if batch.is_empty() {
-        return SlmReviewOutcome {
-            status: "PASSED (xhigh, 0 candidates)".to_owned(),
-            findings: Vec::new(),
-            unreachable_required: false,
-        };
-    }
-    let mut slm_cfg = rc.cfg.slm_sidecar().clone();
-    slm_cfg.max_slices_per_audit = rc.opts.max_slm_slices.max(1);
-    triage_batch_outcome(&rc.paths.root, &slm_cfg, batch, rc.opts.slm_policy, notes)
-}
-
-fn triage_batch_outcome(
-    root: &Path,
-    slm_cfg: &crate::policy::SlmSidecarCfg,
-    batch: &[crate::graph::slice_facts::SlmSliceCandidate],
-    slm_policy: SlmRunPolicy,
-    notes: &mut Vec<String>,
-) -> SlmReviewOutcome {
-    let autostart = matches!(
-        slm_policy,
-        SlmRunPolicy::OptionalAutostart | SlmRunPolicy::RequiredAutostart
-    );
-    let required = matches!(
-        slm_policy,
-        SlmRunPolicy::RequiredAutostart | SlmRunPolicy::RequiredNoAutostart
-    );
-    match slm_sidecar::triage_candidates_optional_log(root, slm_cfg, batch, autostart, None) {
-        Ok(records) => {
-            let any_escalated = records.iter().any(|r| r.escalated);
-            SlmReviewOutcome {
-                status: if any_escalated {
-                    "ESCALATED (xhigh)"
-                } else {
-                    "PASSED (xhigh)"
-                }
-                .to_owned(),
-                findings: records.iter().map(record_to_summary).collect(),
-                unreachable_required: false,
-            }
-        }
-        Err(err) => {
-            notes.push(format!("DEGRADED: local SLM unavailable ({err})"));
-            SlmReviewOutcome {
-                status: if required {
-                    "UNREACHABLE (xhigh)"
-                } else {
-                    "DEGRADED (xhigh)"
-                }
-                .to_owned(),
-                findings: Vec::new(),
-                unreachable_required: required,
-            }
-        }
-    }
-}
-
-fn record_to_summary(rec: &SlmTriageRecord) -> SlmFindingSummary {
-    let verdict = match rec.response.verdict {
-        SlmVerdict::Violation => "VIOLATION",
-        SlmVerdict::Benign => "BENIGN",
-        SlmVerdict::Uncertain => "UNCERTAIN",
-    };
-    SlmFindingSummary {
-        request_id: rec.response.request_id.clone(),
-        task_kind: rec.candidate.task_kind.as_str().to_owned(),
-        file: rec.candidate.code_slice.file.clone(),
-        start_line: rec.candidate.code_slice.start_line,
-        end_line: rec.candidate.code_slice.end_line,
-        target_line: rec.candidate.target_line,
-        verdict: verdict.to_owned(),
-        confidence: rec.response.confidence,
-        escalated: rec.escalated,
-        cited_lines: rec.response.cited_lines.clone(),
-        rationale: rec.response.rationale.clone(),
-    }
-}
-
-fn build_summary(
-    boundary: &[Diagnostic],
-    rattle: &[RattleDiagnostic],
-    audit: &AuditReport,
-    slm: &[SlmFindingSummary],
-    packages_count: usize,
-    files_scanned: usize,
-) -> ReportSummary {
-    let signal_findings = audit.signals.as_deref().map_or(0, <[SignalFinding]>::len);
-    let slm_escalated = slm.iter().filter(|f| f.escalated).count();
-    let total_issues = boundary.len()
-        + rattle.len()
-        + audit.cohesion.len()
-        + audit.shotgun.len()
-        + audit.hygiene.len()
-        + signal_findings
-        + slm_escalated;
-    ReportSummary {
-        total_issues,
-        blocking_or_arch: boundary.len(),
-        rattle_diagnostics: rattle.len(),
-        cohesion_findings: audit.cohesion.len(),
-        shotgun_findings: audit.shotgun.len(),
-        hygiene_findings: audit.hygiene.len(),
-        signal_findings,
-        slm_escalated,
-        slm_total_checked: slm.len(),
-        packages_count,
-        files_scanned,
-    }
-}
-
-fn rank_problem_files(
-    boundary: &[Diagnostic],
-    rattle: &[RattleDiagnostic],
-    hygiene: &[HygieneFinding],
-    signals: &[SignalFinding],
-    slm: &[SlmFindingSummary],
-) -> Vec<FileIssueSummary> {
-    let mut counts: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
-    let mut bump = |file: &str, cat: &str| {
-        if file.is_empty() {
-            return;
-        }
-        let entry = counts
-            .entry(file.to_owned())
-            .or_insert_with(|| (0, BTreeSet::new()));
-        entry.0 += 1;
-        entry.1.insert(cat.to_owned());
-    };
-    for d in boundary {
-        bump(&d.file, "boundary");
-    }
-    for d in rattle {
-        bump(&d.file, "rattle");
-    }
-    for h in hygiene {
-        bump(&h.file, "hygiene");
-    }
-    for s in signals {
-        bump(&s.file, "signal");
-    }
-    for f in slm.iter().filter(|x| x.escalated) {
-        bump(&f.file, "slm-xhigh");
-    }
-    let mut items: Vec<FileIssueSummary> = counts
-        .into_iter()
-        .map(|(file, (count, cats))| FileIssueSummary {
-            file,
-            count,
-            categories: cats.into_iter().collect(),
-        })
-        .collect();
-    items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.file.cmp(&b.file)));
-    items.into_iter().take(TOP_PROBLEM_FILES_LIMIT).collect()
 }

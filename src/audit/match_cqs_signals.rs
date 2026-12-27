@@ -1,3 +1,5 @@
+mod partial_destructure;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
@@ -10,6 +12,7 @@ use crate::policy::FileRole;
 
 use super::mod_index::{ModKey, ResolvedTarget, WorkspaceModIndex};
 use super::signals::SignalFinding;
+pub(super) use partial_destructure::arm_is_thin_wildcard_dispatch;
 
 const CRITICAL_FALLIBLE_METHODS: [&str; 7] = [
     "set_cursor_grab",
@@ -84,7 +87,7 @@ pub(super) fn inspect_file_match_and_err_signals(
         return;
     }
     inspect_wildcard_chains(rel_path, &ast.items, findings);
-    inspect_partial_destructures(rel_path, &ast.items, findings);
+    partial_destructure::inspect_partial_destructures(rel_path, &ast.items, findings);
     inspect_err_swallows(rel_path, &ast.items, result_table, findings);
 }
 
@@ -268,72 +271,6 @@ fn collect_direct_callee_names(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn inspect_partial_destructures(rel_path: &str, items: &[Item], findings: &mut Vec<SignalFinding>) {
-    struct PartialVis<'a> {
-        rel_path: &'a str,
-        findings: &'a mut Vec<SignalFinding>,
-    }
-    impl<'ast> Visit<'ast> for PartialVis<'_> {
-        fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
-            if node.rest.is_some() {
-                let path = node
-                    .path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.to_string())
-                    .collect::<Vec<_>>()
-                    .join("::");
-                push_sig(
-                    self.findings,
-                    "SIG-PARTIAL-DESTRUCTURE-001",
-                    self.rel_path,
-                    node.span().start().line,
-                    format!("{path} {{ .. }}"),
-                    format!(
-                        "partial destructure `{path} {{ .. }}` inside hash/eq/damage logic silently skips fields"
-                    ),
-                );
-            }
-            visit::visit_pat_struct(self, node);
-        }
-    }
-
-    for item in items {
-        match item {
-            Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
-                if let Some((_, inner)) = &m.content {
-                    inspect_partial_destructures(rel_path, inner, findings);
-                }
-            }
-            Item::Fn(f)
-                if !attrs_have_cfg_test(&f.attrs)
-                    && !f.attrs.iter().any(is_test_fn_attr)
-                    && is_exhaustive_hash_or_eq_fn(&f.sig.ident.to_string()) =>
-            {
-                PartialVis { rel_path, findings }.visit_block(&f.block);
-            }
-            Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
-                let is_hash_or_eq_impl = imp.trait_.as_ref().is_some_and(|(_, p, _)| {
-                    p.segments.last().is_some_and(|s| {
-                        matches!(s.ident.to_string().as_str(), "Hash" | "PartialEq")
-                    })
-                });
-                for ii in &imp.items {
-                    if let ImplItem::Fn(f) = ii
-                        && !attrs_have_cfg_test(&f.attrs)
-                        && !f.attrs.iter().any(is_test_fn_attr)
-                        && (is_hash_or_eq_impl
-                            || is_exhaustive_hash_or_eq_fn(&f.sig.ident.to_string()))
-                    {
-                        PartialVis { rel_path, findings }.visit_block(&f.block);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn inspect_err_swallows(
     rel_path: &str,
     items: &[Item],
@@ -414,16 +351,6 @@ fn inspect_err_swallows(
     for item in items {
         v.visit_item(item);
     }
-}
-
-fn is_exhaustive_hash_or_eq_fn(name: &str) -> bool {
-    name.contains("hash")
-        || name.contains("fingerprint")
-        || name.contains("damage")
-        || name == "eq"
-        || name.starts_with("eq_")
-        || name.ends_with("_eq")
-        || name.contains("_eq_")
 }
 
 pub(super) fn push_sig(
