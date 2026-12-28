@@ -276,6 +276,10 @@ impl AuditArgs {
         self.unlock_config
     }
 
+    pub(super) const fn writes_baseline(&self) -> bool {
+        self.baseline.write_baseline
+    }
+
     pub(super) const fn wants_rattle_review(&self) -> bool {
         self.rattle.slm.rattle
             || self.rattle.slm.with_local_slm

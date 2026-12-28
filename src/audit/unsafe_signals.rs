@@ -133,6 +133,7 @@ fn append_diff_unsafe_signals(
                 if seen_lines.insert(line) {
                     findings.push(SignalFinding {
                         rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
+                        severity: crate::policy::Severity::Warning,
                         file: rel_path.clone(),
                         line,
                         detail: format!("{}:{}", usage.kind, usage.symbol),
@@ -166,6 +167,7 @@ fn append_explicit_full_repo_signals(
         for surf in &analyzed.summary.unsafe_surfaces {
             findings.push(SignalFinding {
                 rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
+                severity: crate::policy::Severity::Warning,
                 file: rel_path.clone(),
                 line: surf.line.max(1),
                 detail: format!("{}:{}", surf.kind, surf.symbol),
@@ -179,6 +181,7 @@ fn append_explicit_full_repo_signals(
             if usage.kind == "unsafe_block" {
                 findings.push(SignalFinding {
                     rule_id: "SIG-UNSAFE-SURFACE-001".to_owned(),
+                    severity: crate::policy::Severity::Warning,
                     file: rel_path.clone(),
                     line: usage.line.max(1),
                     detail: format!("unsafe_block:{}", usage.symbol),

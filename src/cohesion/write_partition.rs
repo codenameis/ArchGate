@@ -6,7 +6,7 @@ use syn::{Block, Expr, Fields, File, ImplItem, Item, ReturnType, Type, Visibilit
 use crate::graph::{WorkspaceGraph, rules::attrs_have_cfg_test};
 use crate::scip::{ReceiverAccess, ScipDocument, ScipIndex, ScipSymbolKey};
 
-const STDLIB_MUT_METHODS: [&str; 12] = [
+const STDLIB_MUT_METHODS: [&str; 32] = [
     "push",
     "pop",
     "insert",
@@ -19,6 +19,26 @@ const STDLIB_MUT_METHODS: [&str; 12] = [
     "truncate",
     "swap_remove",
     "entry",
+    "as_mut",
+    "take",
+    "replace",
+    "get_or_insert",
+    "get_or_insert_with",
+    "get_or_insert_default",
+    "reserve",
+    "reserve_exact",
+    "resize",
+    "shrink_to_fit",
+    "set",
+    "swap",
+    "sort",
+    "sort_by",
+    "sort_unstable",
+    "dedup",
+    "splice",
+    "split_off",
+    "fill",
+    "copy_from_slice",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -54,13 +74,12 @@ pub(super) struct StructWriteFacts {
     pub(super) file: String,
     pub(super) line: usize,
     pub(super) struct_name: String,
-    pub(super) private_fields: BTreeSet<String>,
+    pub(super) all_fields: BTreeSet<String>,
     pub(super) methods: BTreeMap<String, MutMethodEffects>,
 }
 
 struct StructDefInfo {
     line: usize,
-    private_fields: BTreeSet<String>,
     all_fields: BTreeSet<String>,
 }
 
@@ -158,7 +177,7 @@ fn collect_items_facts(
                 file: rel_path.to_owned(),
                 line: def_info.line,
                 struct_name,
-                private_fields: def_info.private_fields,
+                all_fields: def_info.all_fields,
                 methods,
             });
         }
@@ -185,7 +204,6 @@ fn collect_struct_def_info(s: &syn::ItemStruct, structs: &mut BTreeMap<String, S
             s.ident.to_string(),
             StructDefInfo {
                 line: s.ident.span().start().line,
-                private_fields: priv_f,
                 all_fields: all_f,
             },
         );

@@ -25,7 +25,7 @@ pub(super) struct GlobalCliOpts<'a> {
     pub(super) config: Option<PathBuf>,
     pub(super) baseline: Option<PathBuf>,
     pub(super) offline: bool,
-    pub(super) stateless: bool,
+    pub(super) force_stateless: bool,
     pub(super) terminal_mode: TerminalMode,
 }
 
@@ -69,21 +69,35 @@ struct InitSummary {
 
 pub(super) fn run_subcommand(opts: &GlobalCliOpts<'_>, command: &Command) -> CommandOutput {
     match command {
-        Command::Scan(a) => dispatch_standalone(opts, a.path.as_deref(), a.no_cache(), |p| {
+        Command::Scan(a) => dispatch_standalone(opts, a.path.as_deref(), |p| {
             scan_cmd::run_scan(p, a, opts.offline).map(|o| (o.exit_code, o.stdout))
         }),
-        Command::Report(a) => dispatch_standalone(opts, a.path.as_deref(), a.no_cache(), |p| {
+        Command::Report(a) => dispatch_standalone(opts, a.path.as_deref(), |p| {
             report_cmd::run_report(p, a, opts.offline).map(|o| (o.exit_code, o.stdout))
         }),
         _ => dispatch_workspace_cmd(opts, command),
     }
 }
 
+fn command_explicitly_writes_repo(command: &Command) -> bool {
+    match command {
+        Command::Init(_) | Command::SpecLock(_) | Command::TrustLock(_) | Command::Hook(_) => true,
+        Command::Boundary(a) => {
+            a.baseline_action() == crate::boundary::BoundaryBaselineAction::Write
+                || a.snapshot_update_requested()
+        }
+        Command::Audit(a) => a.writes_baseline(),
+        Command::Infer(a) => a.writes_file(),
+        _ => false,
+    }
+}
+
 fn dispatch_workspace_cmd(opts: &GlobalCliOpts<'_>, command: &Command) -> CommandOutput {
     let resolved_cfg = resolve_cli_optional_path(opts.root, opts.config.clone());
     let resolved_base = resolve_cli_optional_path(opts.root, opts.baseline.clone());
-    let mut paths = match WorkspacePaths::new(opts.root, resolved_cfg) {
-        Ok(p) => p.with_baseline(resolved_base),
+    let force_stateless = opts.force_stateless || WorkspacePaths::env_forces_stateless();
+    let mut paths = match WorkspacePaths::new(opts.root, resolved_cfg.clone()) {
+        Ok(p) => p.with_baseline(resolved_base.clone()),
         Err(err) => {
             return err_output(&format!(
                 "error: invalid workspace root {}: {err}",
@@ -91,8 +105,23 @@ fn dispatch_workspace_cmd(opts: &GlobalCliOpts<'_>, command: &Command) -> Comman
             ));
         }
     };
-    if opts.stateless {
+    if force_stateless {
         paths = paths.with_persistence(ArtifactPersistence::Stateless);
+    } else if !paths.is_harness_initialized() && !command_explicitly_writes_repo(command) {
+        paths = match WorkspacePaths::standalone(
+            opts.root,
+            resolved_cfg,
+            resolved_base,
+            ArtifactPersistence::ExternalCache,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return err_output(&format!(
+                    "error: invalid workspace root {}: {err}",
+                    opts.root.display()
+                ));
+            }
+        };
     }
 
     if let Some(err) = validate_explicit_files(&paths) {
@@ -157,11 +186,11 @@ fn dispatch_workspace_cmd(opts: &GlobalCliOpts<'_>, command: &Command) -> Comman
 fn dispatch_standalone(
     opts: &GlobalCliOpts<'_>,
     explicit_root: Option<&Path>,
-    stateless: bool,
     run: impl FnOnce(&WorkspacePaths) -> Result<(u8, String), String>,
 ) -> CommandOutput {
     let target_root = explicit_root.unwrap_or(opts.root);
-    let cache = if opts.stateless || stateless {
+    let force_stateless = opts.force_stateless || WorkspacePaths::env_forces_stateless();
+    let cache = if force_stateless {
         ArtifactPersistence::Stateless
     } else {
         ArtifactPersistence::ExternalCache

@@ -58,6 +58,15 @@ pub struct PubStructField {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CharBoundaryFnFact {
+    #[serde(default)]
+    pub inline_mod: Vec<String>,
+    pub owner_type: Option<String>,
+    pub name: String,
+    pub str_param_idx: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleViolation {
     pub rule_id: String,
@@ -350,6 +359,8 @@ pub struct LocalAstSummary {
     pub sans_io_calls: Vec<SansIoFact>,
     #[serde(default)]
     pub short_duration_consts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub char_boundary_fns: Vec<CharBoundaryFnFact>,
     #[serde(default)]
     pub test_ast_locks: Vec<TestAstLockFact>,
     #[serde(default)]

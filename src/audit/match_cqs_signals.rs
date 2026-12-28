@@ -1,3 +1,5 @@
+mod err_swallow;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
@@ -25,11 +27,16 @@ const CRITICAL_FALLIBLE_PREFIXES: [&str; 2] = ["present_scene", "tessellate_"];
 pub(super) struct WorkspaceResultTable<'a> {
     mod_idx: &'a WorkspaceModIndex<'a>,
     returns_result: BTreeMap<(ModKey, Option<String>, String), bool>,
+    type_method_summary: BTreeMap<(ModKey, String, String), (bool, bool)>,
 }
 
 impl<'a> WorkspaceResultTable<'a> {
     pub(super) fn new(graph: &WorkspaceGraph, mod_idx: &'a WorkspaceModIndex<'a>) -> Self {
-        let mut returns_result = BTreeMap::new();
+        let mut table = Self {
+            mod_idx,
+            returns_result: BTreeMap::new(),
+            type_method_summary: BTreeMap::new(),
+        };
         for (rel_path, analyzed) in &graph.files {
             if analyzed.role != FileRole::Prod {
                 continue;
@@ -38,16 +45,60 @@ impl<'a> WorkspaceResultTable<'a> {
                 continue;
             };
             for f in &analyzed.summary.prod_fns {
-                returns_result.insert(
+                if let Some(ref owner) = f.owner_type {
+                    let (owner_mod, owner_name) =
+                        match mod_idx.resolve_path(rel_path, std::slice::from_ref(owner), true) {
+                            Some(ResolvedTarget::Item { mod_key: mk, item }) => (mk, item),
+                            _ => (mod_key.clone(), owner.clone()),
+                        };
+                    table.add_method_result(
+                        owner_mod,
+                        owner_name,
+                        &f.name,
+                        f.effects.returns_result,
+                    );
+                }
+                table.returns_result.insert(
                     (mod_key.clone(), f.owner_type.clone(), f.name.clone()),
                     f.effects.returns_result,
                 );
             }
         }
-        Self {
-            mod_idx,
-            returns_result,
+        table
+    }
+
+    fn add_method_result(
+        &mut self,
+        owner_mod: ModKey,
+        owner: String,
+        method: &str,
+        returns_result: bool,
+    ) {
+        let entry = self
+            .type_method_summary
+            .entry((owner_mod, owner, method.to_owned()))
+            .or_insert((false, false));
+        if returns_result {
+            entry.0 = true;
+        } else {
+            entry.1 = true;
         }
+    }
+
+    fn resolved_type_method_is_proven_non_result(
+        &self,
+        from_file: &str,
+        owner_segs: &[String],
+        method: &str,
+    ) -> bool {
+        let Some(ResolvedTarget::Item { mod_key, item }) =
+            self.mod_idx.resolve_path(from_file, owner_segs, true)
+        else {
+            return false;
+        };
+        self.type_method_summary
+            .get(&(mod_key, item, method.to_owned()))
+            == Some(&(false, true))
     }
 
     fn call_returns_result(&self, from_file: &str, segs: &[String]) -> bool {
@@ -85,7 +136,7 @@ pub(super) fn inspect_file_match_and_err_signals(
     }
     inspect_wildcard_chains(rel_path, &ast.items, findings);
     inspect_partial_destructures(rel_path, &ast.items, findings);
-    inspect_err_swallows(rel_path, &ast.items, result_table, findings);
+    err_swallow::inspect_err_swallows(rel_path, &ast.items, result_table, findings);
 }
 
 struct MatchFnInfo {
@@ -268,88 +319,6 @@ fn collect_direct_callee_names(expr: &Expr, out: &mut Vec<String>) {
     }
 }
 
-fn inspect_err_swallows(
-    rel_path: &str,
-    items: &[Item],
-    result_table: &WorkspaceResultTable<'_>,
-    findings: &mut Vec<SignalFinding>,
-) {
-    struct SwallowVis<'a> {
-        rel_path: &'a str,
-        result_table: &'a WorkspaceResultTable<'a>,
-        findings: &'a mut Vec<SignalFinding>,
-    }
-    impl<'ast> Visit<'ast> for SwallowVis<'_> {
-        fn visit_item(&mut self, node: &'ast Item) {
-            let attrs = match node {
-                Item::Mod(m) => m.attrs.as_slice(),
-                Item::Fn(f) => f.attrs.as_slice(),
-                Item::Impl(i) => i.attrs.as_slice(),
-                _ => &[],
-            };
-            if attrs_have_cfg_test(attrs) {
-                return;
-            }
-            if matches!(node, Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr)) {
-                return;
-            }
-            visit::visit_item(self, node);
-        }
-
-        fn visit_local(&mut self, node: &'ast syn::Local) {
-            if matches!(node.pat, Pat::Wild(_))
-                && let Some(init) = &node.init
-            {
-                let swallowed = match &*init.expr {
-                    Expr::Call(call) => {
-                        if let Expr::Path(ep) = &*call.func {
-                            let segs: Vec<String> = ep
-                                .path
-                                .segments
-                                .iter()
-                                .map(|s| s.ident.to_string())
-                                .collect();
-                            self.result_table
-                                .call_returns_result(self.rel_path, &segs)
-                                .then(|| segs.join("::"))
-                        } else {
-                            None
-                        }
-                    }
-                    Expr::MethodCall(mc) => {
-                        let m = mc.method.to_string();
-                        (CRITICAL_FALLIBLE_METHODS.contains(&m.as_str())
-                            || CRITICAL_FALLIBLE_PREFIXES.iter().any(|p| m.starts_with(p)))
-                        .then_some(format!(".{m}()"))
-                    }
-                    _ => None,
-                };
-                if let Some(target) = swallowed {
-                    push_sig(
-                        self.findings,
-                        "SIG-ERR-SWALLOW-001",
-                        self.rel_path,
-                        init.expr.span().start().line,
-                        target.clone(),
-                        format!(
-                            "fallible call `{target}` result silently discarded via `let _ = ...`"
-                        ),
-                    );
-                }
-            }
-            visit::visit_local(self, node);
-        }
-    }
-    let mut v = SwallowVis {
-        rel_path,
-        result_table,
-        findings,
-    };
-    for item in items {
-        v.visit_item(item);
-    }
-}
-
 pub(super) fn push_sig(
     findings: &mut Vec<SignalFinding>,
     rule_id: &str,
@@ -360,6 +329,7 @@ pub(super) fn push_sig(
 ) {
     findings.push(SignalFinding {
         rule_id: rule_id.to_owned(),
+        severity: crate::policy::Severity::Warning,
         file: file.to_owned(),
         line,
         detail,

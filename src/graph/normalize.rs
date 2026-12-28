@@ -88,9 +88,133 @@ fn attrs_match_cfg_test(attrs: &[Attribute], include_not: bool) -> bool {
     found
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TriBool {
+    True,
+    False,
+    Unknown,
+}
+
+fn eval_cfg_tri(meta: &Meta, test_val: bool) -> TriBool {
+    match meta {
+        Meta::Path(p) if p.is_ident("test") => {
+            if test_val {
+                TriBool::True
+            } else {
+                TriBool::False
+            }
+        }
+        Meta::List(ml) if ml.path.is_ident("not") => {
+            let Ok(inner) = ml.parse_args::<Meta>() else {
+                return TriBool::Unknown;
+            };
+            match eval_cfg_tri(&inner, test_val) {
+                TriBool::True => TriBool::False,
+                TriBool::False => TriBool::True,
+                TriBool::Unknown => TriBool::Unknown,
+            }
+        }
+        Meta::List(ml) if ml.path.is_ident("all") => {
+            let Ok(items) =
+                ml.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+            else {
+                return TriBool::Unknown;
+            };
+            let mut saw_unknown = false;
+            for item in &items {
+                match eval_cfg_tri(item, test_val) {
+                    TriBool::False => return TriBool::False,
+                    TriBool::Unknown => saw_unknown = true,
+                    TriBool::True => {}
+                }
+            }
+            if saw_unknown {
+                TriBool::Unknown
+            } else {
+                TriBool::True
+            }
+        }
+        Meta::List(ml) if ml.path.is_ident("any") => {
+            let Ok(items) =
+                ml.parse_args_with(Punctuated::<Meta, syn::Token![,]>::parse_terminated)
+            else {
+                return TriBool::Unknown;
+            };
+            let mut saw_unknown = false;
+            for item in &items {
+                match eval_cfg_tri(item, test_val) {
+                    TriBool::True => return TriBool::True,
+                    TriBool::Unknown => saw_unknown = true,
+                    TriBool::False => {}
+                }
+            }
+            if saw_unknown {
+                TriBool::Unknown
+            } else {
+                TriBool::False
+            }
+        }
+        _ => TriBool::Unknown,
+    }
+}
+
+fn for_each_unconditional_cfg<F>(attrs: &[Attribute], test_val: bool, mut f: F)
+where
+    F: FnMut(&Meta),
+{
+    for attr in attrs {
+        visit_unconditional_cfg(&attr.meta, test_val, 0, &mut f);
+    }
+}
+
+fn visit_unconditional_cfg<F>(meta: &Meta, test_val: bool, depth: usize, f: &mut F)
+where
+    F: FnMut(&Meta),
+{
+    if depth >= 16 {
+        return;
+    }
+    let path_str = attr_path_string(meta.path());
+    if path_str == "cfg_attr" || path_str.ends_with("::cfg_attr") {
+        if let Meta::List(list) = meta {
+            let mut parts = split_top_level_commas(&list.tokens).into_iter();
+            let Some(cond_ts) = parts.next() else {
+                return;
+            };
+            let Ok(cond_meta) = syn::parse2::<Meta>(cond_ts) else {
+                return;
+            };
+            if eval_cfg_tri(&cond_meta, test_val) != TriBool::True {
+                return;
+            }
+            for inner_ts in parts {
+                if let Ok(inner_meta) = syn::parse2::<Meta>(inner_ts) {
+                    visit_unconditional_cfg(&inner_meta, test_val, depth + 1, f);
+                }
+            }
+        }
+        return;
+    }
+    if meta.path().is_ident("cfg")
+        && let Ok(ml) = meta.require_list()
+        && let Ok(inner) = ml.parse_args::<Meta>()
+    {
+        f(&inner);
+    }
+}
+
 #[must_use]
 pub fn attrs_have_cfg_test(attrs: &[Attribute]) -> bool {
-    attrs_match_cfg_test(attrs, false)
+    let mut found = false;
+    for_each_unconditional_cfg(attrs, false, |inner| {
+        if !found
+            && eval_cfg_tri(inner, false) == TriBool::False
+            && eval_cfg_tri(inner, true) != TriBool::False
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 #[must_use]
@@ -100,7 +224,16 @@ pub fn attrs_mention_cfg_test_anywhere(attrs: &[Attribute]) -> bool {
 
 #[must_use]
 pub(super) fn attrs_have_cfg_not_test(attrs: &[Attribute]) -> bool {
-    attrs_mention_cfg_test_anywhere(attrs) && !attrs_have_cfg_test(attrs)
+    let mut found = false;
+    for_each_unconditional_cfg(attrs, true, |inner| {
+        if !found
+            && eval_cfg_tri(inner, true) == TriBool::False
+            && eval_cfg_tri(inner, false) != TriBool::False
+        {
+            found = true;
+        }
+    });
+    found
 }
 
 #[must_use]
@@ -438,5 +571,59 @@ fn foreign_item_attrs_mut(item: &mut ForeignItem) -> Option<&mut Vec<Attribute>>
         ForeignItem::Type(i) => Some(&mut i.attrs),
         ForeignItem::Macro(i) => Some(&mut i.attrs),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn cfg_any_with_non_test_feature_is_not_strictly_test_only() {
+        use super::{
+            attrs_have_cfg_not_test, attrs_have_cfg_test, attrs_mention_cfg_test_anywhere,
+        };
+
+        let parse_attrs = |src: &str| {
+            syn::parse_file(src)
+                .unwrap()
+                .items
+                .into_iter()
+                .next()
+                .and_then(|it| match it {
+                    syn::Item::Fn(f) => Some(f.attrs),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mixed = parse_attrs("#[cfg(any(test, feature = \"x\"))] fn f() {}");
+        assert!(!attrs_have_cfg_test(&mixed));
+        assert!(!attrs_have_cfg_not_test(&mixed));
+        assert!(attrs_mention_cfg_test_anywhere(&mixed));
+
+        let not_test = parse_attrs("#[cfg(not(test))] fn f() {}");
+        assert!(attrs_have_cfg_not_test(&not_test));
+
+        let all_test = parse_attrs("#[cfg(all(test, unix))] fn f() {}");
+        assert!(attrs_have_cfg_test(&all_test));
+
+        let any_all_test = parse_attrs("#[cfg(any(test, all(test, unix)))] fn f() {}");
+        assert!(attrs_have_cfg_test(&any_all_test));
+
+        let negated = parse_attrs("#[cfg(all(test, not(test)))] fn f() {}");
+        assert!(!attrs_have_cfg_test(&negated));
+
+        let dbl_not = parse_attrs("#[cfg(not(not(test)))] fn f() {}");
+        assert!(attrs_have_cfg_test(&dbl_not));
+        assert!(!attrs_have_cfg_not_test(&dbl_not));
+
+        let nested_mixed = parse_attrs("#[cfg(all(test, any(not(test), unix)))] fn f() {}");
+        assert!(attrs_have_cfg_test(&nested_mixed));
+        assert!(!attrs_have_cfg_not_test(&nested_mixed));
+
+        let cond_cfg_attr = parse_attrs("#[cfg_attr(unix, cfg(test))] fn f() {}");
+        assert!(!attrs_have_cfg_test(&cond_cfg_attr));
+        assert!(!attrs_have_cfg_not_test(&cond_cfg_attr));
+
+        let uncond_cfg_attr = parse_attrs("#[cfg_attr(all(), cfg(test))] fn f() {}");
+        assert!(attrs_have_cfg_test(&uncond_cfg_attr));
     }
 }

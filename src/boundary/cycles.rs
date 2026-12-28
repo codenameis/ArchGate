@@ -25,7 +25,73 @@ pub(super) fn find_scoped_module_sccs_by_pkg(
     }
     let mut out = Vec::new();
     for pkg_edges in by_pkg.into_values() {
-        out.extend(find_scoped_graph_sccs(&pkg_edges, "module", scope_files));
+        let mut seen_keys = BTreeSet::new();
+        for diag in find_scoped_graph_sccs(&pkg_edges, "module", scope_files) {
+            seen_keys.insert(diag.baseline_key.clone());
+            out.push(diag);
+        }
+        let mut parents = BTreeSet::from([String::new()]);
+        for e in &pkg_edges {
+            collect_parent_namespaces(&e.from_mod, &mut parents);
+            collect_parent_namespaces(&e.to_mod, &mut parents);
+        }
+        for parent in parents {
+            let projected = project_sibling_edges(&pkg_edges, &parent);
+            if projected.is_empty() {
+                continue;
+            }
+            for diag in find_scoped_graph_sccs(&projected, "module", scope_files) {
+                if seen_keys.insert(diag.baseline_key.clone()) {
+                    out.push(diag);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_parent_namespaces(mod_path: &str, out: &mut BTreeSet<String>) {
+    let mut cur = mod_path;
+    while let Some((prefix, _)) = cur.rsplit_once("::") {
+        out.insert(prefix.to_owned());
+        cur = prefix;
+    }
+}
+
+fn subtree_child(parent: &str, mod_path: &str) -> Option<String> {
+    if parent.is_empty() {
+        if mod_path.is_empty() || mod_path == "lib" || mod_path == "main" {
+            return None;
+        }
+        return mod_path.split("::").next().map(str::to_owned);
+    }
+    let rest = mod_path
+        .strip_prefix(parent)
+        .and_then(|s| s.strip_prefix("::"))?;
+    let child = rest.split("::").next()?;
+    Some(format!("{parent}::{child}"))
+}
+
+fn project_sibling_edges(edges: &[ModuleGraphEdge], parent: &str) -> Vec<ModuleGraphEdge> {
+    let mut out = Vec::new();
+    for e in edges {
+        let (Some(src), Some(dst)) = (
+            subtree_child(parent, &e.from_mod),
+            subtree_child(parent, &e.to_mod),
+        ) else {
+            continue;
+        };
+        if src == dst {
+            continue;
+        }
+        out.push(ModuleGraphEdge {
+            pkg_idx: e.pkg_idx,
+            from_mod: src,
+            to_mod: dst,
+            weight: e.weight,
+            from_file: e.from_file.clone(),
+            line: e.line,
+        });
     }
     out
 }

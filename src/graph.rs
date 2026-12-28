@@ -1,4 +1,5 @@
 mod boundary_facts;
+mod char_boundary_flow;
 mod evasion_facts;
 mod extract;
 mod fn_facts;
@@ -38,13 +39,14 @@ use crate::workspace::{
 
 pub use extract::parse_local_ast_summary;
 pub use summary::{
-    BoundaryWrapperKind, DeadSilencerFact, DirectCallFact, FileContentKind, FnEffectsFact,
-    FnMutProfile, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary, ModDecl,
-    MutationEventFact, ProdFnFact, ProdItemKindFact, PubApiTypeRef, PubBoundaryWrapperFact,
-    PubPassThroughFact, PubStructField, PubTemporalChainFact, ReexportEntry, RestrictedPubSymbol,
-    ReturnTypeKind, RuleViolation, SansIoFact, SelfReceiverKind, StructuralExpectFact,
-    TestAstLockFact, TestOnlyImportFact, TupleSmuggleFact, TypeMutSummary, UnderscoreUseFact,
-    UnsafeDocStatus, UnsafeSurfaceFact, UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
+    BoundaryWrapperKind, CharBoundaryFnFact, DeadSilencerFact, DirectCallFact, FileContentKind,
+    FnEffectsFact, FnMutProfile, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary,
+    ModDecl, MutationEventFact, ProdFnFact, ProdItemKindFact, PubApiTypeRef,
+    PubBoundaryWrapperFact, PubPassThroughFact, PubStructField, PubTemporalChainFact,
+    ReexportEntry, RestrictedPubSymbol, ReturnTypeKind, RuleViolation, SansIoFact,
+    SelfReceiverKind, StructuralExpectFact, TestAstLockFact, TestOnlyImportFact, TupleSmuggleFact,
+    TypeMutSummary, UnderscoreUseFact, UnsafeDocStatus, UnsafeSurfaceFact, UnsafeUsageFact,
+    UnusedParamFact, UseEdge, UseGlobKind,
 };
 
 #[derive(Debug, Error)]
@@ -73,7 +75,7 @@ pub struct CachedAstEntry {
     pub summary: LocalAstSummary,
 }
 
-pub const AST_CACHE_SCHEMA_VERSION: u32 = 13;
+pub const AST_CACHE_SCHEMA_VERSION: u32 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AstDiskCache {

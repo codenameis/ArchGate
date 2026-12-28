@@ -379,6 +379,7 @@ fn execute_audit_core(
         paths,
         &ctx.metadata,
         graph,
+        &policy,
         scope.all,
         &mut signals,
     );

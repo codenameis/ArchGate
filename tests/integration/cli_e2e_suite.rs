@@ -394,9 +394,9 @@ fn cli_e2e_full_scan_audit_and_override() {
         concat!(
             "#[cfg(feature = \"gpu\")] pub const fn gpu_a() -> i32 { 1 }\n",
             "#[cfg(feature = \"gpu\")] pub const fn gpu_b() -> i32 { 2 }\n",
+            "pub const fn ok() -> i32 { 1 }\n",
             "#[cfg(feature = \"gpu\")] pub const fn gpu_c() -> i32 { 3 }\n",
             "#[cfg(feature = \"gpu\")] pub const fn gpu_d() -> i32 { 4 }\n",
-            "pub const fn ok() -> i32 { 1 }\n",
         ),
     );
     write_file(
@@ -724,7 +724,7 @@ fn v6_unified_baseline_merges_boundary_and_audit_atomically() {
     use archgate::vcs::GitMode;
     use archgate::workspace::{AgentEnv, WorkspacePaths};
 
-    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
+    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\npub fn mid() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
     let repo = make_temp_crate(
         "unified_baseline_demo",
         &[
@@ -1590,4 +1590,71 @@ fn v63_circuit_breaker_loc_800_prod_1100_total_and_mechanical_filenames() {
             .iter()
             .any(|d| d.rule_id == "RG-COH-002")
     );
+}
+
+#[test]
+fn v64_uninitialized_repo_never_creates_archgate_artifacts_on_any_readonly_subcmd() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"clean_zero_fp\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+    );
+    let ext_cfg_dir = TempDir::new().unwrap();
+    write_file(
+        ext_cfg_dir.path(),
+        "boundaries.toml",
+        "[[zones]]\nname = \"app\"\nprofile = \"application\"\ncrates = [\"clean_zero_fp\"]\n",
+    );
+    let ext_cfg_s = ext_cfg_dir
+        .path()
+        .join("boundaries.toml")
+        .to_string_lossy()
+        .into_owned();
+    for args in [
+        &["audit", "--full-repo", "--scip", "off", "--git", "off"][..],
+        &["boundary", "--full", "--git", "off"][..],
+        &["check", "--full", "--fast-ast-only"][..],
+        &["vet", "--git", "off"][..],
+        &["map", "--git", "off"][..],
+        &[
+            "--no-cache",
+            "audit",
+            "--full-repo",
+            "--scip",
+            "off",
+            "--git",
+            "off",
+        ][..],
+        &[
+            "--config",
+            ext_cfg_s.as_str(),
+            "audit",
+            "--full-repo",
+            "--scip",
+            "off",
+            "--git",
+            "off",
+        ][..],
+    ] {
+        let out = run_bin(tmp.path(), args, None, &[]);
+        assert!(
+            out.status.code().is_some(),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !tmp.path().join(".archgate").exists(),
+            "args={args:?} leaked .archgate/"
+        );
+        assert!(
+            !tmp.path().join(".rattle-gate").exists(),
+            "args={args:?} leaked .rattle-gate/"
+        );
+    }
 }

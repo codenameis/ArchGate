@@ -6,6 +6,7 @@ use syn::visit::{self, Visit};
 use syn::{Expr, ExprCall, ExprMethodCall, ImplItem, Item, Lit, Macro, TraitItem};
 
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
+use crate::policy::Severity;
 
 const MAX_MILLIS_POLL: u64 = 50;
 const MAX_MICROS_POLL: u64 = 50_000;
@@ -31,6 +32,7 @@ const POLL_WAIT_METHODS: [&str; 8] = [
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SignalFinding {
     pub rule_id: String,
+    pub severity: Severity,
     pub file: String,
     pub line: usize,
     pub detail: String,
@@ -59,9 +61,30 @@ pub(super) fn inspect_file_signals_with_consts(
     .visit_file(ast);
 }
 
+const fn severity_rank(severity: Severity) -> u8 {
+    match severity {
+        Severity::Error => 0,
+        Severity::Warning => 1,
+        Severity::Info => 2,
+    }
+}
+
 pub(super) fn sort_signals(findings: &mut [SignalFinding]) {
     findings.sort_by(|a, b| {
-        (&a.file, a.line, &a.rule_id, &a.detail).cmp(&(&b.file, b.line, &b.rule_id, &b.detail))
+        (
+            severity_rank(a.severity),
+            &a.file,
+            a.line,
+            &a.rule_id,
+            &a.detail,
+        )
+            .cmp(&(
+                severity_rank(b.severity),
+                &b.file,
+                b.line,
+                &b.rule_id,
+                &b.detail,
+            ))
     });
 }
 
@@ -76,6 +99,7 @@ impl SignalVisitor<'_> {
     fn emit(&mut self, rule_id: &str, line: usize, detail: String, message: String) {
         self.findings.push(SignalFinding {
             rule_id: rule_id.to_owned(),
+            severity: Severity::Warning,
             file: self.file.to_owned(),
             line,
             detail,

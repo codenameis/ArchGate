@@ -47,8 +47,6 @@ pub(super) struct ScanArgs {
     pub(super) path: Option<PathBuf>,
     #[arg(long)]
     diff: bool,
-    #[arg(long)]
-    no_cache: bool,
     #[arg(long, value_enum, default_value_t = ScanFormat::Text)]
     format: ScanFormat,
     #[arg(long, value_enum, default_value_t = ScanChecks::All)]
@@ -65,12 +63,6 @@ pub(super) struct ScanArgs {
         num_args = 0..=1
     )]
     clippy: ScanClippyMode,
-}
-
-impl ScanArgs {
-    pub(super) const fn no_cache(&self) -> bool {
-        self.no_cache
-    }
 }
 
 #[derive(Serialize)]
@@ -363,6 +355,14 @@ fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error
     Ok(out)
 }
 
+fn severity_tag(severity: crate::policy::Severity) -> &'static str {
+    match severity {
+        crate::policy::Severity::Error => "ERR",
+        crate::policy::Severity::Warning => "WARN",
+        crate::policy::Severity::Info => "INFO",
+    }
+}
+
 fn render_audit_sections(out: &mut String, audit: &AuditReport) -> Result<(), std::fmt::Error> {
     if !audit.cohesion.is_empty() {
         writeln!(out, "[cohesion]")?;
@@ -375,7 +375,8 @@ fn render_audit_sections(out: &mut String, audit: &AuditReport) -> Result<(), st
         for f in &audit.shotgun {
             writeln!(
                 out,
-                "  - [{}] {} (score={:.1}, co_changes={})",
+                "  - [{}][{}] {} (score={:.1}, co_changes={})",
+                severity_tag(f.severity),
                 f.rule_id,
                 f.files.join(", "),
                 f.score,
@@ -400,8 +401,13 @@ fn render_audit_sections(out: &mut String, audit: &AuditReport) -> Result<(), st
         for f in signals {
             writeln!(
                 out,
-                "  - [{}] {}:{} ({}) - {}",
-                f.rule_id, f.file, f.line, f.detail, f.message
+                "  - [{}][{}] {}:{} ({}) - {}",
+                severity_tag(f.severity),
+                f.rule_id,
+                f.file,
+                f.line,
+                f.detail,
+                f.message
             )?;
         }
     }

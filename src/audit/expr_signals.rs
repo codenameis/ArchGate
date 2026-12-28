@@ -153,6 +153,7 @@ impl<'ast> Visit<'ast> for CmdSwallowVisitor<'_> {
         {
             self.findings.push(SignalFinding {
                 rule_id: "SIG-CMD-SWALLOW-001".to_owned(),
+                severity: crate::policy::Severity::Warning,
                 file: self.rel_path.to_owned(),
                 line: node.method.span().start().line,
                 detail: format!("status.success().{method}()"),
@@ -175,6 +176,7 @@ impl<'ast> Visit<'ast> for CmdSwallowVisitor<'_> {
         {
             self.findings.push(SignalFinding {
                 rule_id: "SIG-CMD-SWALLOW-001".to_owned(),
+                severity: crate::policy::Severity::Warning,
                 file: self.rel_path.to_owned(),
                 line,
                 detail: "if status.success()".to_owned(),

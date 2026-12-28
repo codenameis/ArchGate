@@ -587,8 +587,10 @@ mod tests {
 
     #[test]
     fn cfg_test_predicate_and_fail_closed_parse_work() {
-        let item_pos: syn::ItemFn = syn::parse_str("#[cfg(any(test, unix))] fn f() {}").unwrap();
+        let item_pos: syn::ItemFn = syn::parse_str("#[cfg(all(test, unix))] fn f() {}").unwrap();
         assert!(attrs_have_cfg_test(&item_pos.attrs));
+        let item_any: syn::ItemFn = syn::parse_str("#[cfg(any(test, unix))] fn h() {}").unwrap();
+        assert!(!attrs_have_cfg_test(&item_any.attrs));
         let item_neg: syn::ItemFn = syn::parse_str("#[cfg(not(test))] fn g() {}").unwrap();
         assert!(!attrs_have_cfg_test(&item_neg.attrs));
 

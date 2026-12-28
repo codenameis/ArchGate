@@ -208,6 +208,19 @@ impl WorkspacePaths {
     }
 
     #[must_use]
+    pub fn is_harness_initialized(&self) -> bool {
+        self.root.join(".archgate").is_dir()
+            || self.boundaries_toml.is_file()
+            || self.root.join("rattle-gate.toml").is_file()
+            || self.root.join(".agents").join("hooks.json").is_file()
+    }
+
+    #[must_use]
+    pub fn env_forces_stateless() -> bool {
+        read_truthy_env("ARCHGATE_STATELESS") || read_truthy_env("ARCHGATE_NO_CACHE")
+    }
+
+    #[must_use]
     pub fn with_baseline(mut self, explicit_baseline: Option<PathBuf>) -> Self {
         let resolved = explicit_baseline.map(|path| resolve_cfg_path(&self.root, path));
         if let Some(ref baseline_path) = resolved {

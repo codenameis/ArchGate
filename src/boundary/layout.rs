@@ -178,7 +178,11 @@ pub(super) fn resolve_same_crate_mod(
         base.extend(segs.get(rest_idx..).unwrap_or(&[]).iter().cloned());
         base
     } else if first == "self" {
-        let mut base: Vec<String> = finfo.mod_path.split("::").map(str::to_owned).collect();
+        let mut base: Vec<String> = if finfo.mod_path == "lib" || finfo.mod_path == "main" {
+            Vec::new()
+        } else {
+            finfo.mod_path.split("::").map(str::to_owned).collect()
+        };
         base.extend(segs.get(1..).unwrap_or(&[]).iter().cloned());
         base
     } else if direct_mods.contains(first) {

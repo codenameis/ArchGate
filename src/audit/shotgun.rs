@@ -7,7 +7,7 @@ use crate::git_history::{
     GitHistoryError, GitHistoryOptions, GitHistoryReport, collect_fn_hotspots_with_vcs,
 };
 use crate::graph::{AnalyzedFile, WorkspaceGraph};
-use crate::policy::FileRole;
+use crate::policy::{FileRole, Severity};
 use crate::vcs::VcsBackend;
 use crate::workspace::{self, WorkspacePaths, strip_windows_verbatim_prefix};
 
@@ -27,6 +27,7 @@ pub struct HotFnEntry {
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ShotgunFinding {
     pub rule_id: String,
+    pub severity: Severity,
     pub score: f64,
     #[serde(skip_serializing)]
     pub score_tenths: u32,
@@ -85,6 +86,7 @@ pub(super) fn analyze_shotgun(
         let score_tenths = count_u32.saturating_mul(weight_tenths);
         findings.push(ShotgunFinding {
             rule_id: rule_id.to_owned(),
+            severity: Severity::Warning,
             score: f64::from(score_tenths) / 10.0,
             score_tenths,
             files: vec![pair.file_a.clone(), pair.file_b.clone()],
@@ -105,6 +107,7 @@ pub(super) fn analyze_shotgun(
             let score_tenths = u32::try_from(churn).unwrap_or(u32::MAX).saturating_mul(15);
             findings.push(ShotgunFinding {
                 rule_id: "CHURN-HUB".to_owned(),
+                severity: Severity::Warning,
                 score: f64::from(score_tenths) / 10.0,
                 score_tenths,
                 files: vec![file.clone()],

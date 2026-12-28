@@ -15,6 +15,14 @@ use super::analysis_args::{
     network_mode, tool_strictness,
 };
 
+#[derive(Debug, Args)]
+struct PersistenceFlags {
+    #[arg(long, global = true)]
+    stateless: bool,
+    #[arg(long, global = true)]
+    no_cache: bool,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "archgate",
@@ -30,8 +38,8 @@ pub(super) struct Cli {
     baseline: Option<PathBuf>,
     #[arg(long, global = true)]
     offline: bool,
-    #[arg(long, global = true)]
-    stateless: bool,
+    #[command(flatten)]
+    persistence: PersistenceFlags,
     #[command(subcommand)]
     command: Command,
 }
@@ -53,8 +61,8 @@ impl Cli {
         self.offline
     }
 
-    pub(super) const fn stateless(&self) -> bool {
-        self.stateless
+    pub(super) const fn force_stateless(&self) -> bool {
+        self.persistence.stateless || self.persistence.no_cache
     }
 
     pub(super) const fn command(&self) -> &Command {
@@ -220,6 +228,10 @@ pub(super) struct BoundaryArgs {
 impl BoundaryArgs {
     pub(super) const fn scope_path(&self) -> Option<&PathBuf> {
         self.scope.as_ref()
+    }
+
+    pub(super) const fn snapshot_update_requested(&self) -> bool {
+        self.snapshot_update
     }
 
     pub(super) const fn baseline_action(&self) -> BoundaryBaselineAction {

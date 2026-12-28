@@ -109,7 +109,7 @@ where
                     config: cli.config().cloned(),
                     baseline: cli.baseline().cloned(),
                     offline: cli.offline(),
-                    stateless: cli.stateless(),
+                    force_stateless: cli.force_stateless(),
                     terminal_mode,
                 },
                 other,

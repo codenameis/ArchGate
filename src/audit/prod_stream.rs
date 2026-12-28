@@ -31,6 +31,7 @@ pub(in crate::audit) fn stream_prod_files(
     let mut extra_skipped = BTreeSet::new();
     let ret_table = mod_index::WorkspaceReturnTable::new(graph, mod_idx);
     let result_table = match_cqs_signals::WorkspaceResultTable::new(graph, mod_idx);
+    let char_boundary_fns = rm_signals::WorkspaceCharBoundaryTable::new(graph, mod_idx);
 
     for (rel_path, analyzed) in &graph.files {
         if analyzed.role != FileRole::Prod {
@@ -59,7 +60,7 @@ pub(in crate::audit) fn stream_prod_files(
                     &mut signals,
                 );
             }
-            rm_signals::inspect_rm_signals(rel_path, &ast, &mut signals);
+            rm_signals::inspect_rm_signals(rel_path, &ast, &char_boundary_fns, &mut signals);
             survivability_signals::inspect_survivability_signals(rel_path, &ast, &mut signals);
             match_cqs_signals::inspect_file_match_and_err_signals(
                 rel_path,

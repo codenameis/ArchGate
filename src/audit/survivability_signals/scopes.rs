@@ -7,8 +7,8 @@ use super::super::rm_signals::{
     peel_pat_ref_type,
 };
 use super::predicates::{
-    ClampBound, collect_finite_guards, collect_is_none_guards, expr_root_name, is_nan_expr,
-    strip_wrappers,
+    ClampBound, collect_finite_guards, collect_is_none_guards, collect_order_guards,
+    expr_root_name, is_nan_expr, strip_wrappers,
 };
 
 const DROP_MUT_METHODS: [&str; 4] = ["clear", "remove", "swap_remove", "drain"];
@@ -25,7 +25,10 @@ pub(super) struct SurvScopes {
     pub(super) finite_guarded_vars: BTreeSet<String>,
     pub(super) none_guarded_vars: BTreeSet<String>,
     pub(super) ordered_clamp_locals: BTreeMap<String, ClampBound>,
+    pub(super) ordered_pairs: BTreeSet<(String, String)>,
+    pub(super) int_locals: BTreeSet<String>,
     pub(super) nan_locals: BTreeSet<String>,
+    pub(super) bound_locals: BTreeSet<String>,
     pub(super) active_mut_guards: BTreeSet<String>,
     pub(super) shadowed_guards: BTreeSet<String>,
     pub(super) guard_sources: BTreeMap<String, BTreeSet<String>>,
@@ -41,12 +44,13 @@ pub(super) fn invalidate_surv_guards_only(scopes: &mut SurvScopes, name: &str) {
     let matches = |k: &str| k == name || k.starts_with(&pfx);
     scopes.finite_guarded_vars.retain(|k| !matches(k));
     scopes.none_guarded_vars.retain(|k| !matches(k));
-    scopes.ordered_clamp_locals.retain(|k, b| {
-        let peer = match b {
-            ClampBound::AtLeast(p) | ClampBound::AtMost(p) => p.as_str(),
-        };
-        !matches(k) && !matches(peer)
+    scopes.ordered_clamp_locals.retain(|k, b| match b {
+        ClampBound::GePeer(p) | ClampBound::LePeer(p) => !matches(k) && !matches(p.as_str()),
+        ClampBound::GeLit(_) | ClampBound::LeLit(_) => !matches(k),
     });
+    scopes
+        .ordered_pairs
+        .retain(|(lo, hi)| !matches(lo) && !matches(hi));
 }
 
 fn invalidate_surv_binding(scopes: &mut SurvScopes, name: &str) {
@@ -259,9 +263,11 @@ pub(super) fn shadow_pat_idents(scopes: &mut SurvScopes, pat: &Pat) {
     collect_pat_idents(pat, &mut ids);
     for id in ids {
         invalidate_surv_binding(scopes, &id);
+        scopes.int_locals.remove(&id);
         if scopes.active_mut_guards.contains(&id) {
             scopes.shadowed_guards.insert(id.clone());
         }
+        scopes.bound_locals.insert(id.clone());
         scopes.shadowed_names.insert(id);
     }
 }
@@ -271,9 +277,11 @@ pub(super) fn shadow_let_ids(scopes: &mut SurvScopes, expr: &Expr) {
     collect_cond_let_idents(expr, &mut ids);
     for id in ids {
         invalidate_surv_binding(scopes, &id);
+        scopes.int_locals.remove(&id);
         if scopes.active_mut_guards.contains(&id) {
             scopes.shadowed_guards.insert(id.clone());
         }
+        scopes.bound_locals.insert(id.clone());
         scopes.shadowed_names.insert(id);
     }
 }
@@ -290,6 +298,8 @@ pub(super) struct CondGuards {
     pub(super) finite_neg: BTreeSet<String>,
     pub(super) none_pos: BTreeSet<String>,
     pub(super) none_neg: BTreeSet<String>,
+    pub(super) order_pos: BTreeSet<(String, String)>,
+    pub(super) order_neg: BTreeSet<(String, String)>,
 }
 
 pub(super) fn collect_cond_guards(cond: &Expr) -> CondGuards {
@@ -299,13 +309,17 @@ pub(super) fn collect_cond_guards(cond: &Expr) -> CondGuards {
         BTreeSet::new(),
         BTreeSet::new(),
     );
+    let (mut order_pos, mut order_neg) = (BTreeSet::new(), BTreeSet::new());
     collect_finite_guards(cond, &mut finite_pos, &mut finite_neg);
     collect_is_none_guards(cond, &mut none_pos, &mut none_neg);
+    collect_order_guards(cond, &mut order_pos, &mut order_neg);
     CondGuards {
         finite_pos,
         finite_neg,
         none_pos,
         none_neg,
+        order_pos,
+        order_neg,
     }
 }
 
@@ -313,9 +327,11 @@ pub(super) fn extend_guards(
     scopes: &mut SurvScopes,
     finite: BTreeSet<String>,
     none: BTreeSet<String>,
+    order: BTreeSet<(String, String)>,
 ) {
     scopes.finite_guarded_vars.extend(finite);
     scopes.none_guarded_vars.extend(none);
+    scopes.ordered_pairs.extend(order);
 }
 
 fn invalidate_none_guard(scopes: &mut SurvScopes, name: &str) {

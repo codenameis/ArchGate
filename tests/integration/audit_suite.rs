@@ -81,6 +81,10 @@ fn audit_shotgun_hidden_with_hot_fns_and_sibling_exclusion() {
             ("src/b.rs", "pub fn hot_b() -> i32 {\n    1\n}\n"),
             ("src/guard.rs", "pub mod shell;\npub fn g() -> i32 { 1 }\n"),
             ("src/guard/shell.rs", "pub fn sh() -> i32 { 1 }\n"),
+            (
+                "boundaries.toml",
+                "[[zones]]\nname = \"app\"\nprofile = \"application\"\nmodules = [\"a\", \"b\", \"guard\"]\nallow_intra_zone = true\n",
+            ),
         ],
     );
     run_git(repo.path(), &["init"]);
@@ -207,7 +211,7 @@ fn audit_touched_only_isolation_and_zero_change_exit() {
 
 #[test]
 fn audit_baseline_write_guards_and_diff_ratchet() {
-    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
+    let legacy_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\npub fn mid() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
     let repo = make_temp_crate(
         "ratchet_demo",
         &[
@@ -857,5 +861,417 @@ fn v63_audit_shallow_wrapper_mirror_dto_god_struct_and_encap_leak() {
     assert!(
         sigs.iter()
             .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.file == "src/god.rs")
+    );
+}
+
+#[test]
+fn v64_float_nan_guard_precision_and_true_positives() {
+    let src = concat!(
+        "pub fn int_clamp(width: u32, max_dim: u32) -> u32 { width.clamp(1, max_dim) }\n",
+        "pub fn const_expr_clamp(dt: f32) -> f32 { dt.clamp(1.0 / 2000.0, 0.05) }\n",
+        "pub fn literal_max_clamp(scroll: f32, raw: f32) -> f32 { let hi = raw.max(0.0); scroll.clamp(0.0, hi) }\n",
+        "pub fn inline_max_clamp(scroll: f32, raw: f32) -> f32 { scroll.clamp(0.0, raw.max(0.0)) }\n",
+        "pub fn guarded_clamp(v: f32, lo: f32, hi: f32) -> f32 { if lo <= hi && lo.is_finite() && hi.is_finite() { v.clamp(lo, hi) } else { 0.0 } }\n",
+        "pub fn bad_dynamic(scroll: f32, max_scroll: f32) -> f32 { scroll.clamp(0.0, max_scroll) }\n",
+        "pub struct M { pub radius: f32 }\n",
+        "pub fn bad_radius(m: M) -> bool { m.radius <= 0.0 }\n",
+        "const RGB_SCALE_MAX: f32 = 255.0;\n",
+        "pub fn ok_const_clamp(v: f32) -> f32 { v.clamp(0.0, RGB_SCALE_MAX) }\n",
+        "const BAD_NAN: f32 = f32::NAN;\n",
+        "pub fn bad_const_nan(v: f32) -> f32 { v.clamp(0.0, BAD_NAN) }\n",
+        "const MAX: f32 = 1.0;\n",
+        "pub fn shadowed_param(v: f32, MAX: f32) -> f32 { v.clamp(0.0, MAX) }\n",
+        "#[cfg(feature = \"a\")] const HI: f32 = 1.0;\n",
+        "#[cfg(not(feature = \"a\"))] const HI: f32 = 2.0;\n",
+        "pub fn bad_cfg_conflict(v: f32) -> f32 { v.clamp(0.0, HI) }\n",
+        "const U8_SCALE: f32 = u8::MAX as f32;\n",
+        "pub fn ok_u8_cast(v: f32) -> f32 { v.clamp(0.0, U8_SCALE) }\n",
+        "pub fn fn_local_const_shadow(v: f32) -> f32 { const MAX: f32 = f32::NAN; v.clamp(0.0, MAX) }\n",
+        "mod sub { pub fn f(v: f32) -> f32 { v.clamp(0.0, MAX) } }\n",
+        "const OVERFLOW_F32: f32 = 1e39_f64 as f32;\n",
+        "pub fn bad_f32_overflow(v: f32) -> f32 { v.clamp(0.0, OVERFLOW_F32) }\n",
+    );
+    let tmp = make_temp_crate("v64_float_prec", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let lines: Vec<usize> = res
+        .report
+        .signals
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-FLOAT-NAN-GUARD-001")
+        .map(|s| s.line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![6, 8, 12, 14, 17, 20, 21, 23],
+        "unexpected float findings lines: {lines:?}"
+    );
+}
+
+#[test]
+fn v64_utf8_slice_ast_provenance_and_anti_name_spoof() {
+    let src = concat!(
+        "pub fn clamp_to_char_boundary_floor(text: &str, mut byte_idx: usize) -> usize {\n",
+        "    byte_idx = byte_idx.min(text.len());\n",
+        "    while byte_idx > 0 && !text.is_char_boundary(byte_idx) { byte_idx -= 1; }\n",
+        "    byte_idx\n",
+        "}\n",
+        "pub fn fake_char_boundary(_text: &str, byte_idx: usize) -> usize { byte_idx }\n",
+        "pub fn ok_helper(text: &str, n: usize) -> &str { let c = clamp_to_char_boundary_floor(text, n); &text[..c] }\n",
+        "pub fn ok_iter(text: &str) -> &str { for (i, _) in text.char_indices() { return &text[..i]; } \"\" }\n",
+        "pub fn bad_spoof(text: &str, n: usize) -> &str { let c = fake_char_boundary(text, n); &text[..c] }\n",
+        "pub fn bad_inclusive(text: &str, n: usize) -> &str { let c = clamp_to_char_boundary_floor(text, n); &text[..=c] }\n",
+        "pub fn ok_is_ascii(hex: &str) -> &str { if !hex.is_ascii() { return \"\"; } &hex[0..2] }\n",
+        "pub fn ok_hex_all(hex: &str) -> &str { if !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return \"\"; } &hex[0..2] }\n",
+        "pub fn bad_non_ascii_all(hex: &str) -> &str { if !hex.bytes().all(|b| b != b'x') { return \"\"; } &hex[0..2] }\n",
+        "pub fn unproven_ret(text: &str, n: usize) -> usize { let _ = text.floor_char_boundary(n); n }\n",
+        "pub fn bad_unproven_ret(text: &str, n: usize) -> &str { let c = unproven_ret(text, n); &text[..c] }\n",
+        "pub fn pick(n: usize, a: &str, _b: &str) -> usize { a.floor_char_boundary(n) }\n",
+        "pub fn ok_pick(a: &str, b: &str, n: usize) -> &str { let c = pick(n, a, b); &a[..c] }\n",
+        "pub fn bad_pick(a: &str, b: &str, n: usize) -> &str { let c = pick(n, a, b); &b[..c] }\n",
+        "pub fn bad_mutated(text: &mut String, n: usize) -> &str { let c = text.floor_char_boundary(n); text.clear(); &text[..c] }\n",
+        "mod other_mod { pub fn offset(s: &str, n: usize) -> usize { s.floor_char_boundary(n) } }\n",
+        "pub fn offset(_s: &str, n: usize) -> usize { n }\n",
+        "pub fn bad_shadow_mod_fn(s: &str, n: usize) -> &str { let c = offset(s, n); &s[..c] }\n",
+        "pub fn mut_after_branch(s: &str, n: usize) -> usize { let mut c = s.floor_char_boundary(n); if n > 0 { c += 1; } c }\n",
+        "pub fn bad_mut_after_branch(s: &str, n: usize) -> &str { let c = mut_after_branch(s, n); &s[..c] }\n",
+        "pub trait MyExt { fn bad(&self, other: &str, n: usize) -> usize; }\n",
+        "impl MyExt for str { fn bad(&self, other: &str, n: usize) -> usize { other.floor_char_boundary(n) } }\n",
+        "pub fn bad_ufcs(s: &str, other: &str, n: usize) -> &str { let c = MyExt::bad(s, other, n); &s[..c] }\n",
+        "pub fn rebound_param(mut s: &str, other: &str, n: usize) -> usize { s = other; s.floor_char_boundary(n) }\n",
+        "pub fn bad_rebound(s: &str, other: &str, n: usize) -> &str { let c = rebound_param(s, other, n); &s[..c] }\n",
+        "pub fn tuple_shadow(s: &str, n: usize) -> usize { let x = s.floor_char_boundary(n); let (x, _) = (n, 0); x }\n",
+        "pub fn bad_tuple_shadow(s: &str, n: usize) -> &str { let c = tuple_shadow(s, n); &s[..c] }\n",
+        "pub fn bitor_mut(s: &str, n: usize) -> usize { let mut x = s.floor_char_boundary(n); x |= 1; x }\n",
+        "pub fn bad_bitor_mut(s: &str, n: usize) -> &str { let c = bitor_mut(s, n); &s[..c] }\n",
+        "pub fn if_opts_leak(s: &str, cond: bool, bad: Option<usize>) -> Option<usize> { let o = bad; if cond { let o = s.find('x'); o } else { o } }\n",
+        "pub fn bad_if_opts_leak(s: &str, cond: bool, bad: Option<usize>) -> &str { let c = if_opts_leak(s, cond, bad).unwrap_or(0); &s[..c] }\n",
+        "pub fn sneaky_diverge(mut s: &str, other: &str, cond: bool, n: usize) -> usize { if cond { s = other; return s.floor_char_boundary(n); } 0 }\n",
+        "pub fn bad_sneaky_diverge(s: &str, other: &str, cond: bool, n: usize) -> &str { let c = sneaky_diverge(s, other, cond, n); &s[..c] }\n",
+    );
+    let tmp = make_temp_crate("v64_utf8_ast", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let lines: Vec<usize> = res
+        .report
+        .signals
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-UTF8-SLICE-001")
+        .map(|s| s.line)
+        .collect();
+    assert_eq!(
+        lines,
+        vec![9, 10, 13, 15, 18, 19, 22, 24, 27, 29, 31, 33, 35, 37],
+        "unexpected utf8 findings lines: {lines:?}"
+    );
+}
+
+#[test]
+fn v64_err_swallow_respects_workspace_non_result_methods() {
+    let src = concat!(
+        "pub mod a;\n",
+        "pub mod ext_use;\n",
+        "pub struct Presenter;\n",
+        "impl Presenter {\n",
+        "    pub fn present_scene_damaged(&mut self) -> Option<usize> { Some(1) }\n",
+        "    pub fn poll(&mut self) -> bool { false }\n",
+        "    pub fn present_scene_result(&mut self) -> Result<(), ()> { Ok(()) }\n",
+        "}\n",
+        "pub struct Buf;\n",
+        "impl Buf { pub fn new() -> Buf { Buf } pub fn write_all(&mut self) {} pub fn try_send(&self, _: i32) {} pub fn open_file() -> File { File } }\n",
+        "pub struct File;\n",
+        "impl File { pub fn write_all(&mut self) -> Result<(), ()> { Ok(()) } }\n",
+        "pub struct ManagedWindow { presenter: Option<Presenter> }\n",
+        "impl ManagedWindow {\n",
+        "    pub fn draw(&mut self) {\n",
+        "        let presenter = &mut self.presenter;\n",
+        "        if let Some(p) = presenter { let _ = p.present_scene_damaged(); }\n",
+        "    }\n",
+        "}\n",
+        "pub fn run(p: &mut Presenter, b: &mut Buf, f: &mut File, items: Vec<other_crate::Sender>) {\n",
+        "    let _ = p.present_scene_damaged();\n",
+        "    let _ = p.poll();\n",
+        "    let _ = p.present_scene_result();\n",
+        "    let _ = b.write_all();\n",
+        "    let _ = f.write_all();\n",
+        "    let mut f2 = Buf::open_file();\n",
+        "    let _ = f2.write_all();\n",
+        "    let x = Buf::new();\n",
+        "    for x in items { let _ = x.try_send(1); }\n",
+        "    let _ = x.try_send(1);\n",
+        "}\n",
+    );
+    let tmp = make_temp_crate(
+        "v64_err_swallow",
+        &[
+            ("src/lib.rs", src),
+            (
+                "src/a.rs",
+                "pub struct Writer;\nimpl Writer { pub fn write_all(&mut self) {} }\n",
+            ),
+            (
+                "src/ext_use.rs",
+                "pub fn ext_writer(w: &mut other_crate::Writer) { let _ = w.write_all(); }\n",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let mut hits: Vec<(String, String)> = res
+        .report
+        .signals
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-ERR-SWALLOW-001")
+        .map(|s| (s.file, s.detail))
+        .collect();
+    hits.sort();
+    assert_eq!(
+        hits,
+        vec![
+            ("src/ext_use.rs".to_owned(), ".write_all()".to_owned()),
+            (
+                "src/lib.rs".to_owned(),
+                ".present_scene_result()".to_owned()
+            ),
+            ("src/lib.rs".to_owned(), ".try_send()".to_owned()),
+            ("src/lib.rs".to_owned(), ".write_all()".to_owned()),
+            ("src/lib.rs".to_owned(), ".write_all()".to_owned()),
+        ],
+        "hits={hits:?}"
+    );
+}
+
+#[test]
+fn v64_tuple_smuggle_ignores_fixed_array_element_expansion() {
+    let src = concat!(
+        "pub fn solve_channel(raw: [(f32, f32); 3], target: [f32; 3], inv_det: f32) -> [f32; 3] {\n",
+        "    [raw[0].0 + target[0] + inv_det, 0.0, 0.0]\n",
+        "}\n",
+        "pub fn bad_bools(flags: [bool; 3]) -> bool { flags[0] }\n",
+        "pub fn bad_wide_arr(x: [(i32, i32, i32, i32); 1]) -> i32 { x[0].0 }\n",
+        "pub fn bad_bool_tup_arr(x: [(bool, bool); 1]) -> bool { x[0].0 }\n",
+        "pub fn ok_single_bool(x: [bool; 1]) -> bool { x[0] }\n",
+    );
+    let tmp = make_temp_crate("v64_tuple_arr", &[("src/lib.rs", src)]);
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let hits: Vec<String> = res
+        .report
+        .hygiene
+        .into_iter()
+        .filter(|h| h.kind == "HYG-TUPLE-SMUGGLE-001")
+        .map(|h| h.symbol)
+        .collect();
+    assert!(
+        !hits.iter().any(|s| s.contains("solve_channel")),
+        "solve_channel false positive: {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|s| s.contains("ok_single_bool")),
+        "ok_single_bool false positive: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|s| s.contains("bad_bools")),
+        "expected bad_bools bool array hit: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|s| s.contains("bad_wide_arr")),
+        "expected bad_wide_arr hit: {hits:?}"
+    );
+    assert!(
+        hits.iter().any(|s| s.contains("bad_bool_tup_arr")),
+        "expected bad_bool_tup_arr hit: {hits:?}"
+    );
+}
+
+#[test]
+fn v64_zero_config_platform_shell_sans_io_alias_and_info_severity() {
+    let tmp = TempDir::new().unwrap();
+    write_file(
+        tmp.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"pure_core\", \"gui_shell\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "pure_core/Cargo.toml",
+        "[package]\nname = \"pure_core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        tmp.path(),
+        "pure_core/src/lib.rs",
+        "use std::fs as f;\npub fn read_it(p: &str) -> std::io::Result<String> { f::read_to_string(p) }\n",
+    );
+    write_file(
+        tmp.path(),
+        "gui_shell/Cargo.toml",
+        "[package]\nname = \"gui_shell\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nwinit = { path = \"../fake_winit\" }\n",
+    );
+    write_file(
+        tmp.path(),
+        "fake_winit/Cargo.toml",
+        "[package]\nname = \"winit\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(tmp.path(), "fake_winit/src/lib.rs", "pub struct Window;\n");
+    write_file(
+        tmp.path(),
+        "gui_shell/src/lib.rs",
+        "pub fn log_err() { eprintln!(\"shell log\"); }\n",
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let sigs = res.report.signals.unwrap_or_default();
+    let io_sigs: Vec<_> = sigs
+        .iter()
+        .filter(|s| s.rule_id == "ARCH-SANS-IO-002")
+        .collect();
+    assert!(
+        io_sigs
+            .iter()
+            .any(|s| s.file == "pure_core/src/lib.rs"
+                && s.severity == archgate::policy::Severity::Info),
+        "expected Info ARCH-SANS-IO-002 on aliased std::fs in pure_core: {io_sigs:?}"
+    );
+    assert!(
+        !io_sigs.iter().any(|s| s.file == "gui_shell/src/lib.rs"),
+        "winit shell must skip ARCH-SANS-IO-002: {io_sigs:?}"
+    );
+}
+
+#[test]
+fn v64_zero_config_shotgun_is_info_and_non_blocking() {
+    let repo = make_temp_crate(
+        "v64_shotgun_zero_cfg",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            ("src/a.rs", "pub fn hot_a() -> i32 {\n    1\n}\n"),
+            ("src/b.rs", "pub fn hot_b() -> i32 {\n    1\n}\n"),
+        ],
+    );
+    run_git(repo.path(), &["init"]);
+    run_git(repo.path(), &["add", "."]);
+    run_git(repo.path(), &["commit", "-m", "c1"]);
+
+    for n in 2..=4 {
+        write_file(
+            repo.path(),
+            "src/a.rs",
+            &format!("pub fn hot_a() -> i32 {{\n    {n}\n}}\n"),
+        );
+        write_file(
+            repo.path(),
+            "src/b.rs",
+            &format!("pub fn hot_b() -> i32 {{\n    {n}\n}}\n"),
+        );
+        run_git(repo.path(), &["add", "src/a.rs", "src/b.rs"]);
+        run_git(repo.path(), &["commit", "-m", &format!("ab{n}")]);
+    }
+
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let zero_res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::On,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(zero_res.exit_code, 0, "zero_res={:?}", zero_res.report);
+    assert_eq!(zero_res.report.status, "issues");
+    let zero_hidden = zero_res
+        .report
+        .shotgun
+        .iter()
+        .find(|s| s.rule_id == "SHOTGUN-HIDDEN")
+        .expect("expected SHOTGUN-HIDDEN in ZeroConfig");
+    assert_eq!(zero_hidden.severity, archgate::policy::Severity::Info);
+
+    write_file(
+        repo.path(),
+        "boundaries.toml",
+        "[[zones]]\nname = \"app\"\nprofile = \"application\"\nmodules = [\"a\", \"b\"]\nallow_intra_zone = true\n",
+    );
+    let explicit_paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let explicit_res = run_audit(
+        &explicit_paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::On,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        explicit_res.exit_code, 1,
+        "explicit_res={:?}",
+        explicit_res.report
+    );
+    let explicit_hidden = explicit_res
+        .report
+        .shotgun
+        .iter()
+        .find(|s| s.rule_id == "SHOTGUN-HIDDEN")
+        .expect("expected SHOTGUN-HIDDEN in ExplicitConfig");
+    assert_eq!(
+        explicit_hidden.severity,
+        archgate::policy::Severity::Warning
     );
 }

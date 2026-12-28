@@ -288,6 +288,7 @@ fn record_truncate_call(vis: &mut PostTruncateVisitor<'_, '_>, node: &syn::ExprM
         let sym = recv_key.unwrap_or_else(|| "<expr>".to_owned());
         vis.findings.push(SignalFinding {
             rule_id: "SIG-POST-TRUNCATE-001".to_owned(),
+            severity: crate::policy::Severity::Warning,
             file: vis.ctx.rel_path.to_owned(),
             line,
             detail: format!("{sym}.truncate()"),

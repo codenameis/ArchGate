@@ -12,9 +12,55 @@ use crate::fixtures::make_temp_crate;
 
 #[test]
 fn coh001_detects_split_and_borrow_fields_patterns_and_skips_safe_structs() {
-    let borrow_src = "pub struct Logger;\nimpl Logger { pub fn info(&self) {} }\npub struct Svc {\n    logger: Logger,\n    orders: Vec<i32>,\n    metrics: u64,\n}\nimpl Svc {\n    pub fn push_order(&mut self, id: i32) { self.logger.info(); self.orders.push(id); }\n}\nimpl Svc {\n    pub fn bump_metric(&mut self) { self.logger.info(); self.metrics += 1; }\n}\n";
-    let split_src = "pub struct SplitPair { a: Vec<i32>, b: Vec<i32> }\nimpl SplitPair {\n    pub fn add_a(&mut self, v: i32) { self.a.push(v); }\n    pub fn add_b(&mut self, v: i32) { self.b.push(v); }\n}\n";
-    let safe_src = "pub struct Setter { a: i32, b: i32 }\nimpl Setter {\n    pub fn set_a(&mut self, v: i32) { self.a = v; }\n    pub fn set_b(&mut self, v: i32) { self.b = v; }\n    pub fn with_a(mut self, v: i32) -> Self { self.a = v; self }\n}\npub struct PublicDto { pub x: Vec<i32>, pub y: u64 }\n";
+    let borrow_src = concat!(
+        "pub struct Logger;\n",
+        "impl Logger { pub fn info(&self) {} }\n",
+        "pub struct Svc {\n",
+        "    logger: Logger,\n",
+        "    orders: Vec<i32>,\n",
+        "    order_seq: u64,\n",
+        "    metrics: u64,\n",
+        "    metric_ticks: u64,\n",
+        "}\n",
+        "impl Svc {\n",
+        "    pub fn push_order(&mut self, id: i32) { self.logger.info(); self.orders.push(id); self.order_seq += 1; }\n",
+        "}\n",
+        "impl Svc {\n",
+        "    pub fn bump_metric(&mut self) { self.logger.info(); self.metrics += 1; self.metric_ticks += 1; }\n",
+        "}\n",
+    );
+    let split_src = concat!(
+        "pub struct SplitPair { a_items: Vec<i32>, a_count: usize, b_items: Vec<i32>, b_count: usize, b_cap: usize }\n",
+        "impl SplitPair {\n",
+        "    pub fn add_a(&mut self, v: i32) { self.a_items.push(v); self.a_count += 1; }\n",
+        "    pub fn add_b(&mut self, v: i32) { self.b_items.push(v); self.b_count += 1; self.b_cap += 1; }\n",
+        "}\n",
+    );
+    let safe_src = concat!(
+        "pub struct Setter { a: i32, b: i32 }\n",
+        "impl Setter {\n",
+        "    pub fn set_a(&mut self, v: i32) { self.a = v; }\n",
+        "    pub fn set_b(&mut self, v: i32) { self.b = v; }\n",
+        "    pub fn with_a(mut self, v: i32) -> Self { self.a = v; self }\n",
+        "}\n",
+        "pub struct SmallPair { a: Vec<i32>, b: Vec<i32> }\n",
+        "impl SmallPair {\n",
+        "    pub fn add_a(&mut self, v: i32) { self.a.push(v); }\n",
+        "    pub fn add_b(&mut self, v: i32) { self.b.push(v); }\n",
+        "}\n",
+        "pub struct SessionLike { pub renderer: Option<Vec<u8>>, width: u32, height: u32, scale: f32, scratch: Vec<i32> }\n",
+        "impl SessionLike {\n",
+        "    pub fn resize(&mut self, w: u32, h: u32, s: f32) { self.width = w; self.height = h; self.scale = s; }\n",
+        "    pub fn step(&mut self) { if self.width > 0 { if let Some(r) = self.renderer.as_mut() { r.push(1); } } }\n",
+        "    pub fn dump(&mut self) { if let Some(r) = self.renderer.as_mut() { r.clear(); } self.scratch.push(0); }\n",
+        "}\n",
+        "pub struct CoupledRaw { a1: u32, a2: u32, flag: bool, b1: u32, b2: u32 }\n",
+        "impl CoupledRaw {\n",
+        "    pub fn write_a(&mut self) { self.a1 += 1; self.a2 += 1; self.flag = true; }\n",
+        "    pub fn write_b(&mut self) { if self.flag { self.b1 += 1; self.b2 += 1; } }\n",
+        "}\n",
+        "pub struct PublicDto { pub x: Vec<i32>, pub y: u64 }\n",
+    );
     let tmp = make_temp_crate(
         "coh001_demo",
         &[
@@ -50,8 +96,8 @@ fn coh001_detects_split_and_borrow_fields_patterns_and_skips_safe_structs() {
     let scip = build_scip(vec![raw_doc(
         "src/borrow_svc.rs",
         vec![
-            ref_occ(8, "demo/Logger#info()."),
-            ref_occ(11, "demo/Logger#info()."),
+            ref_occ(10, "demo/Logger#info()."),
+            ref_occ(13, "demo/Logger#info()."),
         ],
         vec![sig_sym("demo/Logger#info().", "info", "fn info(&self)")],
     )]);
@@ -231,14 +277,36 @@ fn coh003_and_visibility_leak_enforce_prod_consumers_cfg_and_test_only() {
 }
 
 #[test]
-fn coh004_flags_four_scattered_cfg_features_and_allows_three() {
-    let four_src = "#[cfg(feature = \"gpu\")] pub fn g1() {}\n#[cfg(feature = \"gpu\")] pub fn g2() {}\n#[cfg(feature = \"gpu\")] pub fn g3() {}\n#[cfg(feature = \"gpu\")] pub fn g4() {}\n";
-    let three_src = "#[cfg(feature = \"gpu\")] pub fn k1() {}\n#[cfg(feature = \"gpu\")] pub fn k2() {}\n#[cfg(feature = \"gpu\")] pub fn k3() {}\n";
+fn coh004_flags_four_scattered_cfg_features_and_allows_three_or_contiguous() {
+    let four_src = concat!(
+        "#[cfg(feature = \"gpu\")] pub fn g1() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g2() {}\n",
+        "pub fn common_mid() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g3() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn g4() {}\n",
+    );
+    let contiguous_src = concat!(
+        "#[cfg(feature = \"tray\")] pub fn t1() {}\n",
+        "#[cfg(feature = \"tray\")] pub fn t2() {}\n",
+        "#[cfg(feature = \"tray\")] pub fn t3() {}\n",
+        "#[cfg(feature = \"tray\")] pub fn t4() {}\n",
+        "pub fn common_after() {}\n",
+    );
+    let three_src = concat!(
+        "#[cfg(feature = \"gpu\")] pub fn k1() {}\n",
+        "pub fn sep() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn k2() {}\n",
+        "#[cfg(feature = \"gpu\")] pub fn k3() {}\n",
+    );
     let tmp = make_temp_crate(
         "coh004_demo",
         &[
-            ("src/lib.rs", "pub mod four;\npub mod three;\n"),
+            (
+                "src/lib.rs",
+                "pub mod four;\npub mod contiguous;\npub mod three;\n",
+            ),
             ("src/four.rs", four_src),
+            ("src/contiguous.rs", contiguous_src),
             ("src/three.rs", three_src),
         ],
     );
@@ -519,6 +587,7 @@ fn w2_coh004_handles_cfg_all_with_key_value_predicates() {
     let src = concat!(
         "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g1() {}\n",
         "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g2() {}\n",
+        "pub fn common_mid() {}\n",
         "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g3() {}\n",
         "#[cfg(all(target_os = \"linux\", feature = \"gpu\"))]\npub fn g4() {}\n",
     );

@@ -9,7 +9,7 @@ use cargo_metadata::{Metadata, TargetKind};
 use toml::{Table, Value};
 
 use crate::graph::WorkspaceGraph;
-use crate::policy::FileRole;
+use crate::policy::{BoundariesPolicy, FileRole, PolicyMode, ZoneProfile};
 use crate::workspace::{
     WorkspacePaths, path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages,
 };
@@ -18,8 +18,8 @@ use super::match_cqs_signals::push_sig;
 use super::signals::SignalFinding;
 use super::survivability_signals;
 use facade_bucket::{
-    ProdAuditFacts, ProdFileScope, StructBucketInfo, emit_facade_trait_signals,
-    emit_god_bucket_signals, inspect_prod_file_audit,
+    ProdAuditFacts, StructBucketInfo, emit_facade_trait_signals, emit_god_bucket_signals,
+    inspect_prod_file_audit,
 };
 
 const REQUIRED_WS_RUST_LINTS: [&str; 3] = [
@@ -41,17 +41,38 @@ const REQUIRED_WS_CLIPPY_LINTS: [&str; 10] = [
 ];
 const ASYNC_WS_CLIPPY_LINTS: [&str; 2] = ["await_holding_lock", "await_holding_refcell_ref"];
 const ASYNC_DEP_NAMES: [&str; 4] = ["tokio", "futures", "async-std", "smol"];
+const IO_DEP_NAMES: [&str; 17] = [
+    "tokio",
+    "ureq",
+    "reqwest",
+    "sqlx",
+    "rusqlite",
+    "axum",
+    "winit",
+    "wgpu",
+    "libc",
+    "nix",
+    "windows",
+    "windows-sys",
+    "wasm-bindgen",
+    "web-sys",
+    "jni",
+    "drm",
+    "evdev",
+];
 
 pub(super) fn append_workspace_audit_signals(
     paths: &WorkspacePaths,
     metadata: &Metadata,
     graph: &WorkspaceGraph,
+    policy: &BoundariesPolicy,
     scope_files: Option<&BTreeSet<String>>,
     findings: &mut Vec<SignalFinding>,
 ) {
     check_workspace_lint_completeness(paths, metadata, scope_files, findings);
     check_feature_dag_pollution(paths, metadata, scope_files, findings);
-    let lib_roots = collect_pure_lib_pkg_dirs(paths, metadata);
+    let lib_roots = collect_pure_lib_pkg_dirs(paths, metadata, policy);
+    let lib_pub_mod_files = collect_lib_pub_mod_files(paths, metadata);
     let mut traits_seen: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut trait_impls: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut struct_defs: BTreeMap<String, StructBucketInfo> = BTreeMap::new();
@@ -79,25 +100,28 @@ pub(super) fn append_workspace_audit_signals(
         let Ok(ast) = syn::parse_file(&src) else {
             continue;
         };
+        let is_pure_lib = is_in_pure_lib(rel_path, &lib_roots);
         let mut facts = ProdAuditFacts {
             traits_seen: &mut traits_seen,
             trait_impls: &mut trait_impls,
             struct_defs: &mut struct_defs,
             type_usages: &mut type_usages,
         };
-        let file_scope = if !in_scope {
-            ProdFileScope::External
-        } else if is_in_pure_lib(rel_path, &lib_roots) {
-            ProdFileScope::PureLib
-        } else {
-            ProdFileScope::Workspace
-        };
-        crate_collector.visit_file(rel_path, analyzed.summary.prod_lines, &ast, in_scope);
+        crate_collector.visit_file(
+            &crate_checks::CrateFileVisit {
+                rel_path,
+                prod_lines: analyzed.summary.prod_lines,
+                ast: &ast,
+                in_scope,
+                is_pure_lib,
+            },
+            findings,
+        );
         cohesion_collector.visit_file(rel_path, &ast, in_scope);
         struct_smells.visit_file(rel_path, &ast, in_scope);
-        inspect_prod_file_audit(rel_path, &ast, file_scope, &mut facts, findings);
+        inspect_prod_file_audit(rel_path, &ast, in_scope, &mut facts, findings);
     }
-    crate_collector.finish(scope_files, findings);
+    crate_collector.finish(scope_files, &lib_pub_mod_files, findings);
     cohesion_collector.finish(findings);
     struct_smells.finish(metadata, scope_files, findings);
     emit_facade_trait_signals(&traits_seen, &trait_impls, scope_files, findings);
@@ -304,22 +328,44 @@ fn check_feature_dag_pollution(
     }
 }
 
-fn collect_pure_lib_pkg_dirs(paths: &WorkspacePaths, metadata: &Metadata) -> Vec<String> {
+fn collect_pure_lib_pkg_dirs(
+    paths: &WorkspacePaths,
+    metadata: &Metadata,
+    policy: &BoundariesPolicy,
+) -> Vec<String> {
     let mut dirs = Vec::new();
     for pkg in workspace_packages(metadata) {
         let has_bin = pkg
             .targets
             .iter()
             .any(|t| t.kind.contains(&TargetKind::Bin));
+        let has_ffi_lib = pkg.targets.iter().any(|t| {
+            t.kind.iter().any(|k| {
+                matches!(
+                    k,
+                    TargetKind::CDyLib | TargetKind::DyLib | TargetKind::StaticLib
+                )
+            })
+        });
         let has_lib = pkg
             .targets
             .iter()
             .any(|t| t.kind.contains(&TargetKind::Lib));
+        let pkg_norm = pkg.name.replace('-', "_");
+        let is_explicit_shell = policy.policy_mode == PolicyMode::Explicit
+            && policy.zones.iter().any(|z| {
+                if z.profile != ZoneProfile::AppShell {
+                    return false;
+                }
+                let in_crates = z.crates.iter().any(|c| c.replace('-', "_") == pkg_norm);
+                let in_mods = z.modules.iter().any(|m| m.replace('-', "_") == pkg_norm);
+                in_crates || in_mods
+            });
         let has_io_dep = pkg.dependencies.iter().any(|d| {
             !matches!(d.kind, cargo_metadata::DependencyKind::Development)
-                && facade_bucket::is_io_dep(d.name.as_str())
+                && IO_DEP_NAMES.contains(&d.name.as_str())
         });
-        if has_lib && !has_bin && !has_io_dep {
+        if has_lib && !has_bin && !has_ffi_lib && !is_explicit_shell && !has_io_dep {
             let dir = pkg
                 .manifest_path
                 .as_std_path()
@@ -329,6 +375,356 @@ fn collect_pure_lib_pkg_dirs(paths: &WorkspacePaths, metadata: &Metadata) -> Vec
         }
     }
     dirs
+}
+
+fn collect_lib_pub_mod_files(paths: &WorkspacePaths, metadata: &Metadata) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for pkg in workspace_packages(metadata) {
+        for target in &pkg.targets {
+            let is_lib_target = target.kind.iter().any(|k| {
+                matches!(
+                    k,
+                    TargetKind::Lib
+                        | TargetKind::ProcMacro
+                        | TargetKind::CDyLib
+                        | TargetKind::DyLib
+                        | TargetKind::RLib
+                        | TargetKind::StaticLib
+                )
+            });
+            if !is_lib_target {
+                continue;
+            }
+            let abs = strip_windows_verbatim_prefix(target.src_path.as_std_path().to_path_buf());
+            if abs.is_file() {
+                let crate_src_dir = abs.parent().unwrap_or(&paths.root);
+                walk_pub_mods(paths, &abs, crate_src_dir, true, &mut out);
+            }
+        }
+    }
+    out
+}
+
+struct ModWalkCtx<'a> {
+    paths: &'a WorkspacePaths,
+    crate_src_dir: &'a Path,
+    search_dir: &'a Path,
+    attr_base_dir: &'a Path,
+}
+
+fn walk_pub_mods(
+    paths: &WorkspacePaths,
+    abs_file: &Path,
+    crate_src_dir: &Path,
+    is_root: bool,
+    out: &mut BTreeSet<String>,
+) {
+    let Ok(rel) = paths.resolve_jailed_path(abs_file) else {
+        return;
+    };
+    if !out.insert(rel) {
+        return;
+    }
+    let Ok(src) = std::fs::read_to_string(abs_file) else {
+        return;
+    };
+    let Ok(ast) = syn::parse_file(&src) else {
+        return;
+    };
+    let (parent_dir, search_dir) = mod_dirs_for_file(paths, abs_file, is_root);
+    let ctx = ModWalkCtx {
+        paths,
+        crate_src_dir,
+        search_dir: &search_dir,
+        attr_base_dir: parent_dir,
+    };
+    walk_pub_mod_items(&ctx, &ast.items, out);
+}
+
+enum ExportedSym {
+    Glob,
+    Named(String),
+    Anon,
+}
+
+struct PubUseEntry {
+    segs: Vec<String>,
+    imported_name: Option<String>,
+    exported: ExportedSym,
+}
+
+fn walk_pub_use_reexports(
+    paths: &WorkspacePaths,
+    abs_file: &Path,
+    crate_src_dir: &Path,
+    wanted_sym: Option<&str>,
+    visited: &mut BTreeSet<(String, Option<String>)>,
+    out: &mut BTreeSet<String>,
+) {
+    let Ok(rel) = paths.resolve_jailed_path(abs_file) else {
+        return;
+    };
+    if !visited.insert((rel.clone(), wanted_sym.map(str::to_owned))) {
+        return;
+    }
+    out.insert(rel);
+    let Ok(src) = std::fs::read_to_string(abs_file) else {
+        return;
+    };
+    let Ok(ast) = syn::parse_file(&src) else {
+        return;
+    };
+    let (parent_dir, search_dir) = mod_dirs_for_file(paths, abs_file, false);
+    let ctx = ModWalkCtx {
+        paths,
+        crate_src_dir,
+        search_dir: &search_dir,
+        attr_base_dir: parent_dir,
+    };
+    walk_pub_use_items(&ctx, &ast.items, wanted_sym, visited, out);
+}
+
+fn mod_dirs_for_file<'a>(
+    paths: &'a WorkspacePaths,
+    abs_file: &'a Path,
+    is_root: bool,
+) -> (&'a Path, std::path::PathBuf) {
+    let parent_dir = abs_file.parent().unwrap_or(&paths.root);
+    let fname = abs_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let search_dir = if is_root || fname == "mod.rs" {
+        parent_dir.to_path_buf()
+    } else {
+        let stem = abs_file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        parent_dir.join(stem)
+    };
+    (parent_dir, search_dir)
+}
+
+fn walk_pub_use_items(
+    ctx: &ModWalkCtx<'_>,
+    items: &[syn::Item],
+    wanted_sym: Option<&str>,
+    visited: &mut BTreeSet<(String, Option<String>)>,
+    out: &mut BTreeSet<String>,
+) {
+    for item in items {
+        let syn::Item::Use(u) = item else {
+            continue;
+        };
+        if !matches!(u.vis, syn::Visibility::Public(_))
+            || crate::graph::rules::attrs_have_cfg_test(&u.attrs)
+        {
+            continue;
+        }
+        let mut entries = Vec::new();
+        flatten_pub_use_tree(&u.tree, &[], &mut entries);
+        for entry in entries {
+            if matches!(entry.exported, ExportedSym::Anon) {
+                continue;
+            }
+            if let Some(sym) = wanted_sym {
+                let matches_sym = matches!(&entry.exported, ExportedSym::Glob)
+                    || matches!(&entry.exported, ExportedSym::Named(n) if n == sym);
+                if !matches_sym {
+                    continue;
+                }
+            }
+            if let Some((target_file, matched_all)) = resolve_reexport_mod_file(ctx, &entry.segs) {
+                let next_sym = if matched_all {
+                    None
+                } else {
+                    entry.imported_name.as_deref()
+                };
+                walk_pub_use_reexports(
+                    ctx.paths,
+                    &target_file,
+                    ctx.crate_src_dir,
+                    next_sym,
+                    visited,
+                    out,
+                );
+            }
+        }
+    }
+}
+
+fn flatten_pub_use_tree(tree: &syn::UseTree, prefix: &[String], out: &mut Vec<PubUseEntry>) {
+    match tree {
+        syn::UseTree::Path(p) => {
+            let mut next = prefix.to_vec();
+            next.push(p.ident.to_string());
+            flatten_pub_use_tree(&p.tree, &next, out);
+        }
+        syn::UseTree::Name(n) => {
+            let mut full = prefix.to_vec();
+            let (imported, exported) = if n.ident == "self" {
+                let exp = prefix
+                    .last()
+                    .cloned()
+                    .map_or(ExportedSym::Glob, ExportedSym::Named);
+                (None, exp)
+            } else {
+                let name = n.ident.to_string();
+                full.push(name.clone());
+                (Some(name.clone()), ExportedSym::Named(name))
+            };
+            if !full.is_empty() {
+                out.push(PubUseEntry {
+                    segs: full,
+                    imported_name: imported,
+                    exported,
+                });
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let mut full = prefix.to_vec();
+            let rename = r.rename.to_string();
+            let imported = if r.ident == "self" {
+                None
+            } else {
+                let orig = r.ident.to_string();
+                full.push(orig.clone());
+                Some(orig)
+            };
+            let exported = if rename == "_" {
+                ExportedSym::Anon
+            } else {
+                ExportedSym::Named(rename)
+            };
+            if !full.is_empty() {
+                out.push(PubUseEntry {
+                    segs: full,
+                    imported_name: imported,
+                    exported,
+                });
+            }
+        }
+        syn::UseTree::Glob(_) => {
+            if !prefix.is_empty() {
+                out.push(PubUseEntry {
+                    segs: prefix.to_vec(),
+                    imported_name: None,
+                    exported: ExportedSym::Glob,
+                });
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                flatten_pub_use_tree(item, prefix, out);
+            }
+        }
+    }
+}
+
+fn resolve_reexport_mod_file(
+    ctx: &ModWalkCtx<'_>,
+    segs: &[String],
+) -> Option<(std::path::PathBuf, bool)> {
+    let first = segs.first()?.as_str();
+    let (mut cur_dir, start_idx) = match first {
+        "crate" => (ctx.crate_src_dir.to_path_buf(), 1),
+        "self" => (ctx.search_dir.to_path_buf(), 1),
+        "super" => {
+            let mut dir = ctx.search_dir.to_path_buf();
+            let mut idx = 0;
+            while segs.get(idx).map(String::as_str) == Some("super") {
+                if dir == ctx.crate_src_dir || !dir.starts_with(ctx.crate_src_dir) {
+                    return None;
+                }
+                let next = dir.parent()?.to_path_buf();
+                if !next.starts_with(ctx.crate_src_dir) {
+                    return None;
+                }
+                dir = next;
+                idx += 1;
+            }
+            (dir, idx)
+        }
+        _ => (ctx.search_dir.to_path_buf(), 0),
+    };
+    let mut last_file = None;
+    let mut matched_segs = start_idx;
+    for seg in segs.iter().skip(start_idx) {
+        let flat = cur_dir.join(format!("{seg}.rs"));
+        let mod_rs = cur_dir.join(seg).join("mod.rs");
+        if flat.is_file() {
+            last_file = Some(flat);
+            cur_dir = cur_dir.join(seg);
+            matched_segs += 1;
+        } else if mod_rs.is_file() {
+            last_file = Some(mod_rs);
+            cur_dir = cur_dir.join(seg);
+            matched_segs += 1;
+        } else {
+            break;
+        }
+    }
+    last_file.map(|f| (f, matched_segs == segs.len()))
+}
+
+fn walk_pub_mod_items(ctx: &ModWalkCtx<'_>, items: &[syn::Item], out: &mut BTreeSet<String>) {
+    let mut visited = BTreeSet::new();
+    walk_pub_use_items(ctx, items, None, &mut visited, out);
+    for item in items {
+        let syn::Item::Mod(m) = item else {
+            continue;
+        };
+        if !matches!(m.vis, syn::Visibility::Public(_))
+            || crate::graph::rules::attrs_have_cfg_test(&m.attrs)
+        {
+            continue;
+        }
+        let path_attr = m.attrs.iter().find_map(|a| {
+            a.path().is_ident("path").then_some(()).and_then(|()| {
+                let syn::Meta::NameValue(nv) = &a.meta else {
+                    return None;
+                };
+                let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = &nv.value
+                else {
+                    return None;
+                };
+                Some(s.value())
+            })
+        });
+        if let Some((_, inner)) = &m.content {
+            let child_dir = path_attr.as_ref().map_or_else(
+                || ctx.search_dir.join(m.ident.to_string()),
+                |p| ctx.attr_base_dir.join(p),
+            );
+            let inner_ctx = ModWalkCtx {
+                paths: ctx.paths,
+                crate_src_dir: ctx.crate_src_dir,
+                search_dir: &child_dir,
+                attr_base_dir: &child_dir,
+            };
+            walk_pub_mod_items(&inner_ctx, inner, out);
+            continue;
+        }
+        let child = if let Some(explicit) = path_attr {
+            let p = ctx.attr_base_dir.join(explicit);
+            p.is_file().then_some(p)
+        } else {
+            let flat = ctx.search_dir.join(format!("{}.rs", m.ident));
+            if flat.is_file() {
+                Some(flat)
+            } else {
+                let mod_rs = ctx.search_dir.join(m.ident.to_string()).join("mod.rs");
+                mod_rs.is_file().then_some(mod_rs)
+            }
+        };
+        if let Some(abs_child) = child {
+            walk_pub_mods(ctx.paths, &abs_child, ctx.crate_src_dir, false, out);
+        }
+    }
 }
 
 fn is_in_pure_lib(rel_path: &str, lib_roots: &[String]) -> bool {

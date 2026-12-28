@@ -91,6 +91,14 @@ fn v04_cross_file_ffi_tls_and_dead_large_pub_module_signals() {
     for i in 0..105 {
         writeln!(dead_mod, "fn helper_{i}() -> usize {{ {i} }}").unwrap();
     }
+    let mut external_api = String::from("pub fn exported_api() -> usize { 7 }\n");
+    for i in 0..105 {
+        writeln!(external_api, "fn api_h_{i}() -> usize {{ {i} }}").unwrap();
+    }
+    let mut used_internal = String::from("pub(crate) struct ActiveTray;\n");
+    for i in 0..105 {
+        writeln!(used_internal, "fn tray_h_{i}() -> usize {{ {i} }}").unwrap();
+    }
     let mut live_mod = String::from("pub fn live_entry() -> usize { 42 }\n");
     for i in 0..105 {
         writeln!(live_mod, "fn live_h_{i}() -> usize {{ {i} }}").unwrap();
@@ -105,7 +113,7 @@ fn v04_cross_file_ffi_tls_and_dead_large_pub_module_signals() {
     for (rel, body) in [
         (
             "src/lib.rs",
-            "pub mod ffi;\npub mod session;\npub mod dead_shader;\npub mod live_mod;\npub use dead_shader::DEAD_SHADER_SRC;\npub fn call_live() -> usize { live_mod::live_entry() }\n",
+            "pub mod ffi;\npub mod session;\nmod dead_shader;\npub mod external_api;\nmod used_internal;\npub mod live_mod;\nuse crate::used_internal::ActiveTray;\npub fn call_live() -> usize { let _ = core::mem::size_of::<ActiveTray>(); live_mod::live_entry() }\n",
         ),
         (
             "src/ffi.rs",
@@ -116,6 +124,8 @@ fn v04_cross_file_ffi_tls_and_dead_large_pub_module_signals() {
             "use std::cell::RefCell;\nuse std::collections::HashMap;\nthread_local! { static SESSIONS: RefCell<HashMap<i64, i32>> = RefCell::new(HashMap::new()); }\npub fn touch(k: i64) -> Option<i32> { SESSIONS.with(|s| s.try_borrow_mut().ok().and_then(|mut m| m.remove(&k))) }\n",
         ),
         ("src/dead_shader.rs", &dead_mod),
+        ("src/external_api.rs", &external_api),
+        ("src/used_internal.rs", &used_internal),
         ("src/live_mod.rs", &live_mod),
     ] {
         std::fs::write(tmp.path().join(rel), body).unwrap();
@@ -140,7 +150,19 @@ fn v04_cross_file_ffi_tls_and_dead_large_pub_module_signals() {
     assert!(
         sigs.iter()
             .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "src/dead_shader.rs"),
-        "expected dead large pub module SIG-FACADE-001 in {sigs:?}"
+        "expected dead internal module SIG-FACADE-001 in {sigs:?}"
+    );
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "src/external_api.rs"),
+        "library pub mod must not trigger SIG-FACADE-001: {sigs:?}"
+    );
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "src/used_internal.rs"),
+        "pub(crate) consumed via use must not trigger SIG-FACADE-001: {sigs:?}"
     );
     assert!(
         !sigs
@@ -397,5 +419,108 @@ fn v04_default_full_scan_and_derived_utf8_slice() {
         sigs.iter().any(|s| s["rule_id"] == "SIG-UTF8-SLICE-001"
             && s["detail"].as_str().is_some_and(|d| d.contains("rest"))),
         "expected derived utf8 slice hit in {sigs:?}"
+    );
+}
+
+#[test]
+fn v64_lib_pub_use_reexport_exempts_private_facade_module() {
+    use std::fmt::Write as _;
+
+    use archgate::audit::{AuditOptions, AuditScopeMode, run_audit};
+    use archgate::scip::ScipMode;
+    use archgate::vcs::GitMode;
+    use archgate::workspace::WorkspacePaths;
+    use tempfile::TempDir;
+
+    let mut reexported = String::from("pub struct ReexportedWidget;\n");
+    let mut dead_priv = String::from("pub struct NeverUsed;\n");
+    let mut dead_b = String::from("pub struct Dead;\n");
+    let mut dead_anon = String::from("pub struct DeadAnon;\n");
+    let mut dead_root_anon = String::from("pub struct RootAnon;\n");
+    let mut outside = String::from("pub struct Secret;\n");
+    for i in 0..105 {
+        writeln!(reexported, "fn r_h_{i}() -> usize {{ {i} }}").unwrap();
+        writeln!(dead_priv, "fn d_h_{i}() -> usize {{ {i} }}").unwrap();
+        writeln!(dead_b, "fn b_h_{i}() -> usize {{ {i} }}").unwrap();
+        writeln!(dead_anon, "fn a_h_{i}() -> usize {{ {i} }}").unwrap();
+        writeln!(dead_root_anon, "fn ra_h_{i}() -> usize {{ {i} }}").unwrap();
+        writeln!(outside, "fn o_h_{i}() -> usize {{ {i} }}").unwrap();
+    }
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("crate_a/src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("outside/src")).unwrap();
+    for (rel, body) in [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crate_a\", \"outside\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "crate_a/Cargo.toml",
+            "[package]\nname = \"v64_pub_use_reexport\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crate_a/src/lib.rs",
+            "mod reexported_api;\nmod dead_private;\nmod a;\nmod dead_b;\nmod dead_anon;\nmod dead_root_anon;\npub use reexported_api::ReexportedWidget;\npub use a::OneItem;\npub use dead_root_anon::RootAnon as _;\n",
+        ),
+        ("crate_a/src/reexported_api.rs", reexported.as_str()),
+        ("crate_a/src/dead_private.rs", dead_priv.as_str()),
+        (
+            "crate_a/src/a.rs",
+            "pub struct OneItem;\npub use crate::dead_b::Dead;\npub use crate::dead_anon::DeadAnon as _;\npub use super::super::outside::src::outside::Secret;\n",
+        ),
+        ("crate_a/src/dead_b.rs", dead_b.as_str()),
+        ("crate_a/src/dead_anon.rs", dead_anon.as_str()),
+        ("crate_a/src/dead_root_anon.rs", dead_root_anon.as_str()),
+        (
+            "outside/Cargo.toml",
+            "[package]\nname = \"outside_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("outside/src/lib.rs", "mod outside;\n"),
+        ("outside/src/outside.rs", outside.as_str()),
+    ] {
+        std::fs::write(tmp.path().join(rel), body).unwrap();
+    }
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let sigs = res.report.signals.unwrap_or_default();
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "crate_a/src/reexported_api.rs"),
+        "private module re-exported via lib.rs `pub use` must not trigger SIG-FACADE-001: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "crate_a/src/dead_private.rs"),
+        "unreferenced non-reexported private module must still trigger SIG-FACADE-001: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "crate_a/src/dead_b.rs"),
+        "unrelated pub use inside private module must not exempt dead_b.rs: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "crate_a/src/dead_anon.rs"),
+        "pub use ... as _ inside private module must not exempt dead_anon.rs: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "crate_a/src/dead_root_anon.rs"),
+        "root pub use ... as _ must not exempt dead_root_anon.rs: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-FACADE-001" && s.file == "outside/src/outside.rs"),
+        "super:: must not escape crate root into sibling crate: {sigs:?}"
     );
 }

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cargo_metadata::Metadata;
 use syn::visit::{self, Visit};
-use syn::{Attribute, Block, Expr, Fields, ImplItem, Item, Macro, Member, Type, Visibility};
+use syn::{Attribute, Block, Expr, Fields, ImplItem, Item, Member, Type, Visibility};
 
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use crate::workspace::workspace_packages;
@@ -11,8 +11,6 @@ use super::super::match_cqs_signals::push_sig;
 use super::super::signals::SignalFinding;
 
 const MOCK_PREFIXES: [&str; 4] = ["Mock", "Stub", "Fake", "Noop"];
-const IO_DEP_NAMES: [&str; 6] = ["tokio", "ureq", "reqwest", "sqlx", "rusqlite", "axum"];
-const SYNC_IO_METHODS: [&str; 4] = ["exists", "is_file", "is_dir", "canonicalize"];
 const GOD_BUCKET_FIELD_THRESHOLD: usize = 40;
 const GOD_BUCKET_FILE_THRESHOLD: usize = 10;
 
@@ -23,26 +21,14 @@ pub(super) struct ProdAuditFacts<'a> {
     pub(super) type_usages: &'a mut BTreeMap<String, BTreeSet<String>>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ProdFileScope {
-    External,
-    Workspace,
-    PureLib,
-}
-
 pub(super) fn inspect_prod_file_audit(
     rel_path: &str,
     ast: &syn::File,
-    scope: ProdFileScope,
+    in_scope: bool,
     facts: &mut ProdAuditFacts<'_>,
     findings: &mut Vec<SignalFinding>,
 ) {
-    if matches!(scope, ProdFileScope::PureLib) {
-        check_sans_io_calls(rel_path, ast, findings);
-    }
-    if !matches!(scope, ProdFileScope::External)
-        && (rel_path == "main.rs" || rel_path.ends_with("/main.rs"))
-    {
+    if in_scope && (rel_path == "main.rs" || rel_path.ends_with("/main.rs")) {
         check_main_mock_usage(rel_path, ast, findings);
     }
     collect_facade_items(
@@ -53,103 +39,6 @@ pub(super) fn inspect_prod_file_audit(
         facts.struct_defs,
     );
     RefScan(rel_path, facts.type_usages).visit_file(ast);
-}
-
-struct IoScan<'a> {
-    rel_path: &'a str,
-    findings: &'a mut Vec<SignalFinding>,
-}
-
-impl<'ast> Visit<'ast> for IoScan<'_> {
-    fn visit_item(&mut self, item: &'ast Item) {
-        let is_test = match item {
-            Item::Mod(m) => attrs_have_cfg_test(&m.attrs),
-            Item::Fn(f) => attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr),
-            Item::Impl(i) => attrs_have_cfg_test(&i.attrs),
-            _ => false,
-        };
-        if is_test {
-            return;
-        }
-        visit::visit_item(self, item);
-    }
-
-    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        let segs: Vec<String> = node
-            .path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect();
-        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        let matched = matches!(
-            refs.as_slice(),
-            ["std", "fs" | "net" | "process", ..]
-                | ["std", "env", "var" | "var_os", ..]
-                | ["ureq", ..]
-        );
-        if matched {
-            let target = refs.join("::");
-            push_sig(
-                self.findings,
-                "ARCH-SANS-IO-002",
-                self.rel_path,
-                node.path
-                    .segments
-                    .first()
-                    .map_or(1, |s| s.ident.span().start().line),
-                target.clone(),
-                format!("synchronous I/O or host call `{target}` inside library crate"),
-            );
-        }
-        visit::visit_expr_path(self, node);
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        let m = node.method.to_string();
-        if SYNC_IO_METHODS.contains(&m.as_str()) && node.args.is_empty() {
-            push_sig(
-                self.findings,
-                "ARCH-SANS-IO-002",
-                self.rel_path,
-                node.method.span().start().line,
-                format!(".{m}()"),
-                format!("synchronous filesystem probe `.{m}()` inside library crate"),
-            );
-        }
-        visit::visit_expr_method_call(self, node);
-    }
-
-    fn visit_macro(&mut self, mac: &'ast Macro) {
-        if mac
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "println" || s.ident == "eprintln")
-        {
-            let name = mac
-                .path
-                .segments
-                .last()
-                .map_or_else(|| "println".to_owned(), |s| s.ident.to_string());
-            push_sig(
-                self.findings,
-                "ARCH-SANS-IO-002",
-                self.rel_path,
-                mac.path
-                    .segments
-                    .first()
-                    .map_or(1, |s| s.ident.span().start().line),
-                format!("{name}!"),
-                format!("direct `{name}!` stdout/stderr I/O inside library crate"),
-            );
-        }
-        visit::visit_macro(self, mac);
-    }
-}
-
-fn check_sans_io_calls(rel_path: &str, ast: &syn::File, findings: &mut Vec<SignalFinding>) {
-    IoScan { rel_path, findings }.visit_file(ast);
 }
 
 pub(super) struct StructBucketInfo {
@@ -357,10 +246,6 @@ pub(super) fn emit_god_bucket_signals(
             );
         }
     }
-}
-
-pub(super) fn is_io_dep(name: &str) -> bool {
-    IO_DEP_NAMES.contains(&name)
 }
 
 fn is_mock_name(name: &str) -> bool {

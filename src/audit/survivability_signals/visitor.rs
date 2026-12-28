@@ -8,9 +8,11 @@ use super::super::match_cqs_signals::{arm_is_thin_wildcard_dispatch, push_sig};
 use super::super::rm_signals::{block_always_diverges, is_compound_assign_op};
 use super::super::signals::SignalFinding;
 use super::predicates::{
-    clamp_peer_bound, collect_finite_guards, collect_hash_struct_wildcard_lines, cond_has_let,
-    expr_is_mut_guard, expr_root_name, find_mem_take_scratch, float_guard_var_name,
-    is_clamp_ordered, is_float_literal, local_ident, pat_is_err_or_none, strip_wrappers,
+    ClampCheckCtx, clamp_peer_bound, collect_finite_guards, collect_hash_struct_wildcard_lines,
+    collect_order_guards, cond_has_let, expr_is_guaranteed_finite_if, expr_is_mut_guard,
+    expr_root_name, find_mem_take_scratch, float_guard_var_name, is_clamp_ordered,
+    is_float_literal, is_int_expr, local_ident, pat_has_int_type, pat_is_err_or_none,
+    strip_wrappers,
 };
 use super::scopes::{
     SurvScopes, apply_cond_muts, collect_cond_guards, collect_pat_nan_locals, enter_inner_scope,
@@ -23,6 +25,7 @@ pub(super) struct ProdSurvVisitor<'a> {
     pub(super) rel_path: &'a str,
     pub(super) fn_name: &'a str,
     pub(super) is_hash_fn: bool,
+    pub(super) file_consts: &'a BTreeMap<String, f64>,
     pub(super) scopes: SurvScopes,
     pub(super) bench_bool_calls: BTreeMap<String, BTreeSet<bool>>,
     pub(super) error_depth: usize,
@@ -102,12 +105,16 @@ impl ProdSurvVisitor<'_> {
         let (Some(lo), Some(hi)) = (iter.next(), iter.next()) else {
             return;
         };
-        if !is_clamp_ordered(
-            &self.scopes.ordered_clamp_locals,
-            &self.scopes.nan_locals,
-            lo,
-            hi,
-        ) {
+        let ctx = ClampCheckCtx {
+            ordered: &self.scopes.ordered_clamp_locals,
+            ordered_pairs: &self.scopes.ordered_pairs,
+            finite_vars: &self.scopes.finite_guarded_vars,
+            int_locals: &self.scopes.int_locals,
+            nan_locals: &self.scopes.nan_locals,
+            bound_locals: &self.scopes.bound_locals,
+            file_consts: self.file_consts,
+        };
+        if !is_clamp_ordered(&ctx, &node.receiver, lo, hi) {
             self.emit(
                 "SIG-FLOAT-NAN-GUARD-001",
                 node.method.span().start().line,
@@ -179,7 +186,14 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         for p in &node.inputs {
             self.check_hash_struct_pat(p);
         }
-        with_isolated_scope(self, true, |this| visit::visit_expr_closure(this, node));
+        let outer_bounds = self.scopes.bound_locals.clone();
+        with_isolated_scope(self, true, |this| {
+            this.scopes.bound_locals = outer_bounds;
+            for p in &node.inputs {
+                shadow_pat_idents(&mut this.scopes, p);
+            }
+            visit::visit_expr_closure(this, node);
+        });
     }
 
     fn visit_block(&mut self, node: &'ast Block) {
@@ -193,7 +207,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
                 && block_always_diverges(&e.then_branch)
             {
                 let cg = collect_cond_guards(&e.cond);
-                extend_guards(&mut self.scopes, cg.finite_neg, cg.none_neg);
+                extend_guards(&mut self.scopes, cg.finite_neg, cg.none_neg, cg.order_neg);
                 for (name, is_nan) in &stmt_mut {
                     invalidate_surv_guards_only(&mut self.scopes, name);
                     if *is_nan {
@@ -211,6 +225,15 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
 
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         let Stmt::Local(local) = stmt else {
+            match stmt {
+                Stmt::Item(Item::Const(c)) => {
+                    self.scopes.bound_locals.insert(c.ident.to_string());
+                }
+                Stmt::Item(Item::Static(s)) => {
+                    self.scopes.bound_locals.insert(s.ident.to_string());
+                }
+                _ => {}
+            }
             return visit::visit_stmt(self, stmt);
         };
         self.check_hash_struct_pat(&local.pat);
@@ -223,6 +246,19 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
             }
         }
         let mut pat_nans = Vec::new();
+        let init_is_int = local
+            .init
+            .as_ref()
+            .is_some_and(|i| is_int_expr(&i.expr, &self.scopes.int_locals));
+        let init_is_finite_if = local.init.as_ref().is_some_and(|i| {
+            expr_is_guaranteed_finite_if(
+                &i.expr,
+                &self.scopes.finite_guarded_vars,
+                self.file_consts,
+                &self.scopes.bound_locals,
+            )
+        });
+        let pat_is_int = pat_has_int_type(&local.pat);
         if let Some(init) = &local.init {
             collect_pat_nan_locals(
                 &local.pat,
@@ -233,10 +269,20 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         }
         shadow_pat_idents(&mut self.scopes, &local.pat);
         self.scopes.nan_locals.extend(pat_nans);
+        if let Some(name) = local_ident(&local.pat) {
+            if pat_is_int || init_is_int {
+                self.scopes.int_locals.insert(name.clone());
+            }
+            if init_is_finite_if {
+                self.scopes.finite_guarded_vars.insert(name);
+            }
+        }
         if let Some(init) = &local.init
             && let Some(name) = local_ident(&local.pat)
         {
-            if let Some(peer) = clamp_peer_bound(&init.expr) {
+            if let Some(peer) =
+                clamp_peer_bound(&init.expr, self.file_consts, &self.scopes.bound_locals)
+            {
                 self.scopes.ordered_clamp_locals.insert(name.clone(), peer);
             }
             if expr_is_mut_guard(&init.expr) {
@@ -286,7 +332,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         self.visit_expr(&node.cond);
         let cond_mut = std::mem::take(&mut self.scopes.reassigned_outer);
         let saved = enter_inner_scope(&mut self.scopes);
-        extend_guards(&mut self.scopes, cg.finite_pos, cg.none_pos);
+        extend_guards(&mut self.scopes, cg.finite_pos, cg.none_pos, cg.order_pos);
         apply_cond_muts(&mut self.scopes, &cond_mut);
         shadow_let_ids(&mut self.scopes, &node.cond);
         self.visit_block(&node.then_branch);
@@ -294,7 +340,7 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
         self.scopes = saved;
         if let Some((_, else_expr)) = &node.else_branch {
             let saved_else = enter_inner_scope(&mut self.scopes);
-            extend_guards(&mut self.scopes, cg.finite_neg, cg.none_neg);
+            extend_guards(&mut self.scopes, cg.finite_neg, cg.none_neg, cg.order_neg);
             apply_cond_muts(&mut self.scopes, &cond_mut);
             let entered = cond_has_let(&node.cond);
             self.error_depth += usize::from(entered);
@@ -368,10 +414,15 @@ impl<'ast> Visit<'ast> for ProdSurvVisitor<'_> {
             let saved = enter_inner_scope(&mut self.scopes);
             let (mut pos, mut neg) = (BTreeSet::new(), BTreeSet::new());
             collect_finite_guards(&node.left, &mut pos, &mut neg);
+            let (mut o_pos, mut o_neg) = (BTreeSet::new(), BTreeSet::new());
+            collect_order_guards(&node.left, &mut o_pos, &mut o_neg);
             let is_and = matches!(node.op, BinOp::And(_));
             self.scopes
                 .finite_guarded_vars
                 .extend(if is_and { pos } else { neg });
+            self.scopes
+                .ordered_pairs
+                .extend(if is_and { o_pos } else { o_neg });
             apply_cond_muts(&mut self.scopes, &lhs_mut);
             if is_and {
                 shadow_let_ids(&mut self.scopes, &node.left);

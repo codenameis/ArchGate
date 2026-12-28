@@ -624,3 +624,129 @@ fn v65_full_harness_allow_unsafe_false_still_blocks_disciplined_unsafe() {
     );
     assert!(res.violations.iter().any(|v| v.rule_id == "ARCH-001"));
 }
+
+#[test]
+fn v64_hierarchical_sibling_subtree_cycles_and_inline_super_detected() {
+    let repo = make_temp_crate(
+        "v64_subtree_cycles",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod browser_canvas2d;\npub mod browser_canvas2d_batch;\npub mod browser_events;\npub mod browser_gestures;\npub mod inl_a;\npub mod inl_b;\npub mod clean_parent;\n",
+            ),
+            (
+                "src/browser_canvas2d.rs",
+                "pub mod paint_style;\npub fn draw() { super::browser_canvas2d_batch::exec(); }\n",
+            ),
+            (
+                "src/browser_canvas2d/paint_style.rs",
+                "pub fn color() -> u32 { 0 }\n",
+            ),
+            (
+                "src/browser_canvas2d_batch.rs",
+                "use super::browser_canvas2d::paint_style::color;\npub fn exec() -> u32 { color() }\n",
+            ),
+            (
+                "src/browser_events.rs",
+                "pub mod dom_listener;\npub fn bind() { super::browser_gestures::attach(); }\n",
+            ),
+            ("src/browser_events/dom_listener.rs", "pub fn reg() {}\n"),
+            (
+                "src/browser_gestures.rs",
+                "use super::browser_events::dom_listener::reg;\npub fn attach() { reg(); }\n",
+            ),
+            (
+                "src/inl_a.rs",
+                "pub fn a() {}\nmod inner { pub fn call() { super::super::inl_b::b(); } }\npub fn run() { inner::call(); }\n",
+            ),
+            ("src/inl_b.rs", "pub fn b() { super::inl_a::a(); }\n"),
+            (
+                "src/clean_parent.rs",
+                "pub mod child;\npub fn top() -> u32 { child::val() }\n",
+            ),
+            ("src/clean_parent/child.rs", "pub fn val() -> u32 { 1 }\n"),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    let cycles: Vec<&str> = res
+        .violations
+        .iter()
+        .filter(|v| v.rule_id == "ARCH-002")
+        .map(|v| v.message.as_str())
+        .collect();
+    assert!(
+        cycles
+            .iter()
+            .any(|m| m.contains("browser_canvas2d") && m.contains("browser_canvas2d_batch")),
+        "missing canvas2d subtree cycle: {cycles:?}"
+    );
+    assert!(
+        cycles
+            .iter()
+            .any(|m| m.contains("browser_events") && m.contains("browser_gestures")),
+        "missing events subtree cycle: {cycles:?}"
+    );
+    assert!(
+        cycles
+            .iter()
+            .any(|m| m.contains("inl_a") && m.contains("inl_b")),
+        "missing inline mod super::super cycle: {cycles:?}"
+    );
+    assert!(
+        !cycles.iter().any(|m| m.contains("clean_parent")),
+        "parent->child must not report cycle: {cycles:?}"
+    );
+}
+
+#[test]
+fn v64_cfg_any_test_feature_is_not_treated_as_test_only() {
+    let repo = make_temp_crate(
+        "v64_cfg_any_bypass",
+        &[
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            (
+                "src/a.rs",
+                concat!(
+                    "#[cfg(any(test, feature = \"gpu\"))]\n",
+                    "use super::b::fb;\n",
+                    "pub fn fa() -> i32 { 1 }\n",
+                    "#[cfg(any(test, feature = \"gpu\"))]\n",
+                    "#",
+                    "[allow(dead_code)]\n",
+                    "pub fn call_b() -> i32 { fb() }\n",
+                ),
+            ),
+            (
+                "src/b.rs",
+                concat!(
+                    "#[cfg(any(test, feature = \"gpu\"))]\n",
+                    "use super::a::fa;\n",
+                    "pub fn fb() -> i32 { fa() }\n",
+                ),
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_boundary(&paths, &full_boundary_opts()).unwrap();
+    assert_eq!(res.exit_code, 1, "{}", res.output);
+    assert!(
+        res.violations.iter().any(|v| v.rule_id == "ARCH-002"),
+        "expected ARCH-002 cycle under cfg(any(test, feature)): {:?}",
+        res.violations
+    );
+    assert!(
+        res.violations
+            .iter()
+            .any(|v| v.rule_id == "ARCH-001" && v.message.contains("allow(dead_code)")),
+        "expected ARCH-001 allow violation under cfg(any(test, feature)): {:?}",
+        res.violations
+    );
+    assert!(
+        !res.violations
+            .iter()
+            .any(|v| v.rule_id == "SCOPE-002" && v.message.contains("not(test)")),
+        "cfg(any(test, feature)) must not be mislabeled as cfg(not(test)): {:?}",
+        res.violations
+    );
+}

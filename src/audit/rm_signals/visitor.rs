@@ -10,11 +10,13 @@ use super::super::match_cqs_signals::push_sig;
 use super::super::signals::SignalFinding;
 use super::scopes::{
     RmSets, collect_local_targets, enter_rm_inner, invalidate_utf8, peel_pat_ref_type,
-    peel_type_ref, record_rm_assign, replay_rm_reassigned, shadow_rm_let_ids, shadow_rm_pat,
+    peel_type_ref, record_rm_assign, record_rm_mut_target, replay_rm_reassigned, shadow_rm_let_ids,
+    shadow_rm_pat,
 };
 use super::utf8_scan::{
     AstScan, block_always_diverges, collect_utf8_guards, expr_dotted_path, is_compound_assign_op,
-    pair_rest_index, path_is, unwrap_expr,
+    is_safe_utf8_endpoint, pair_rest_index, path_is, safe_utf8_index_target, safe_utf8_iter_target,
+    unwrap_expr,
 };
 
 const GUARD_METHODS: [&str; 7] = [
@@ -28,12 +30,26 @@ const GUARD_METHODS: [&str; 7] = [
 ];
 const REENTRY_METHODS: [&str; 3] = ["dispose", "wake", "wake_by_ref"];
 const SHORTCIRCUIT_MUTS: [&str; 6] = ["take", "clear", "remove", "swap_remove", "pop", "replace"];
+const STRING_MUT_METHODS: [&str; 11] = [
+    "clear",
+    "truncate",
+    "insert",
+    "insert_str",
+    "remove",
+    "pop",
+    "replace_range",
+    "drain",
+    "retain",
+    "push",
+    "push_str",
+];
 const LISTENER_FUNCS: [&str; 4] = ["new", "wrap", "set_event_handler", "add_event_listener"];
 
 pub(super) struct FnRmVisitor<'a> {
     pub(super) rel_path: &'a str,
     pub(super) owner: Option<&'a str>,
     pub(super) str_fields: &'a BTreeMap<(String, String), bool>,
+    pub(super) char_boundary_fns: &'a super::WorkspaceCharBoundaryTable<'a>,
     pub(super) sets: RmSets,
     pub(super) findings: &'a mut Vec<SignalFinding>,
 }
@@ -50,10 +66,61 @@ impl FnRmVisitor<'_> {
         );
     }
 
-    fn check_utf8_index(&mut self, node: &syn::ExprIndex) {
-        if !matches!(&*node.index, Expr::Range(_)) {
-            return;
+    fn is_tracked_str_target(&self, name: &str) -> bool {
+        if self.sets.string_vars.contains(name) {
+            return true;
         }
+        if let Some(field) = name.strip_prefix("self.")
+            && let Some(o) = self.owner
+        {
+            return self
+                .str_fields
+                .get(&(o.to_owned(), field.to_owned()))
+                .copied()
+                .unwrap_or(false);
+        }
+        false
+    }
+
+    fn record_safe_utf8_let_expr(&mut self, pat: &Pat, expr: &Expr, is_option_pat: bool) {
+        let Some(idx_name) = (if is_option_pat {
+            extract_opt_ident(pat)
+        } else {
+            peel_pat_ident(pat)
+        }) else {
+            return;
+        };
+        let target = safe_utf8_index_target(
+            self.rel_path,
+            expr,
+            self.char_boundary_fns,
+            &self.sets.safe_utf8_indices,
+            &|p| self.is_tracked_str_target(p),
+        );
+        if let Some(t) = target {
+            self.sets
+                .safe_utf8_indices
+                .entry(t)
+                .or_default()
+                .insert(idx_name);
+        }
+    }
+
+    fn record_safe_utf8_cond(&mut self, cond: &Expr) {
+        match unwrap_expr(cond) {
+            Expr::Let(el) => self.record_safe_utf8_let_expr(&el.pat, &el.expr, true),
+            Expr::Binary(b) if matches!(b.op, BinOp::And(_)) => {
+                self.record_safe_utf8_cond(&b.left);
+                self.record_safe_utf8_cond(&b.right);
+            }
+            _ => {}
+        }
+    }
+
+    fn check_utf8_index(&mut self, node: &syn::ExprIndex) {
+        let Expr::Range(range) = &*node.index else {
+            return;
+        };
         let target = match unwrap_expr(&node.expr) {
             Expr::Path(ep) => ep.path.get_ident().map(ToString::to_string).filter(|n| {
                 self.sets.string_vars.contains(n) && !self.sets.utf8_guarded_vars.contains(n)
@@ -76,6 +143,28 @@ impl FnRmVisitor<'_> {
             _ => None,
         };
         if let Some(name) = target {
+            if matches!(range.limits, syn::RangeLimits::HalfOpen(_))
+                && range.start.as_deref().is_none_or(|e| {
+                    is_safe_utf8_endpoint(
+                        self.rel_path,
+                        e,
+                        &name,
+                        &self.sets.safe_utf8_indices,
+                        self.char_boundary_fns,
+                    )
+                })
+                && range.end.as_deref().is_none_or(|e| {
+                    is_safe_utf8_endpoint(
+                        self.rel_path,
+                        e,
+                        &name,
+                        &self.sets.safe_utf8_indices,
+                        self.char_boundary_fns,
+                    )
+                })
+            {
+                return;
+            }
             self.emit("SIG-UTF8-SLICE-001", node.span().start().line, format!("{name}[..]"), format!("range slice on string `{name}` without `is_char_boundary`/`char_indices` guard risks UTF-8 panic"));
         }
     }
@@ -191,6 +280,37 @@ impl FnRmVisitor<'_> {
         self.sets.string_vars.extend(tuple_str_ids);
         let is_guard = is_guard_expr(e);
         let is_clone = is_strong_clone_expr(e);
+        let is_opt_diverge = init.diverge.is_some();
+        let safe_target = if is_opt_diverge {
+            extract_opt_ident(&local.pat).and_then(|idx| {
+                safe_utf8_index_target(
+                    self.rel_path,
+                    &init.expr,
+                    self.char_boundary_fns,
+                    &self.sets.safe_utf8_indices,
+                    &|p| self.is_tracked_str_target(p),
+                )
+                .map(|t| (t, idx))
+            })
+        } else {
+            peel_pat_ident(&local.pat).and_then(|idx| {
+                safe_utf8_index_target(
+                    self.rel_path,
+                    &init.expr,
+                    self.char_boundary_fns,
+                    &self.sets.safe_utf8_indices,
+                    &|p| self.is_tracked_str_target(p),
+                )
+                .map(|t| (t, idx))
+            })
+        };
+        if let Some((target, idx_name)) = safe_target {
+            self.sets
+                .safe_utf8_indices
+                .entry(target)
+                .or_default()
+                .insert(idx_name);
+        }
         for (name, is_typed_str) in top_ids {
             if is_typed_str || rhs_is_str {
                 self.sets.string_vars.insert(name.clone());
@@ -287,10 +407,11 @@ impl<'ast> Visit<'ast> for FnRmVisitor<'_> {
         let cond_mut = std::mem::take(&mut self.sets.reassigned_outer);
         let saved = enter_rm_inner(&mut self.sets);
         self.sets.utf8_guarded_vars.extend(pos_guards);
+        shadow_rm_let_ids(&mut self.sets, &node.cond);
+        self.record_safe_utf8_cond(&node.cond);
         for n in &cond_mut {
             invalidate_utf8(&mut self.sets, n);
         }
-        shadow_rm_let_ids(&mut self.sets, &node.cond);
         self.visit_block(&node.then_branch);
         let mut branch_muts = std::mem::take(&mut self.sets.reassigned_outer);
         self.sets = saved;
@@ -336,6 +457,16 @@ impl<'ast> Visit<'ast> for FnRmVisitor<'_> {
         self.visit_expr(&node.expr);
         let saved = enter_rm_inner(&mut self.sets);
         shadow_rm_pat(&mut self.sets, &node.pat, false);
+        if let Some(target) = safe_utf8_iter_target(&node.expr)
+            && self.is_tracked_str_target(&target)
+            && let Some(idx_name) = extract_first_tuple_ident(&node.pat)
+        {
+            self.sets
+                .safe_utf8_indices
+                .entry(target)
+                .or_default()
+                .insert(idx_name);
+        }
         self.visit_block(&node.body);
         let inner_mut = std::mem::take(&mut self.sets.reassigned_outer);
         self.sets = saved;
@@ -392,11 +523,12 @@ impl<'ast> Visit<'ast> for FnRmVisitor<'_> {
             self.sets
                 .utf8_guarded_vars
                 .extend(if is_and { pos } else { neg });
-            for n in &lhs_mut {
-                invalidate_utf8(&mut self.sets, n);
-            }
             if is_and {
                 shadow_rm_let_ids(&mut self.sets, &node.left);
+                self.record_safe_utf8_cond(&node.left);
+            }
+            for n in &lhs_mut {
+                invalidate_utf8(&mut self.sets, n);
             }
             self.visit_expr(&node.right);
             let mut both_mut = std::mem::take(&mut self.sets.reassigned_outer);
@@ -469,14 +601,51 @@ impl<'ast> Visit<'ast> for FnRmVisitor<'_> {
             self.check_rc_closure_args(&node.args, &m);
         }
         visit::visit_expr_method_call(self, node);
+        if STRING_MUT_METHODS.contains(&m.as_str())
+            && let Some(target) = expr_dotted_path(&node.receiver)
+        {
+            record_rm_mut_target(&mut self.sets, &target);
+        }
     }
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         let saved_g = std::mem::take(&mut self.sets.active_guards);
         let saved_u = std::mem::take(&mut self.sets.utf8_guarded_vars);
+        let saved_si = std::mem::take(&mut self.sets.safe_utf8_indices);
         let saved_m = std::mem::take(&mut self.sets.reassigned_outer);
         visit::visit_expr_closure(self, node);
         self.sets.active_guards = saved_g;
         self.sets.utf8_guarded_vars = saved_u;
+        self.sets.safe_utf8_indices = saved_si;
         self.sets.reassigned_outer = saved_m;
     }
+}
+
+fn peel_pat_ident(pat: &Pat) -> Option<String> {
+    match peel_pat_ref_type(pat) {
+        Pat::Ident(pi) => Some(pi.ident.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_opt_ident(pat: &Pat) -> Option<String> {
+    let Pat::TupleStruct(ts) = peel_pat_ref_type(pat) else {
+        return None;
+    };
+    if ts
+        .path
+        .segments
+        .last()
+        .is_some_and(|s| s.ident == "Some" || s.ident == "Ok")
+        && let Some(first) = ts.elems.first()
+    {
+        return peel_pat_ident(first);
+    }
+    None
+}
+
+fn extract_first_tuple_ident(pat: &Pat) -> Option<String> {
+    let Pat::Tuple(pt) = peel_pat_ref_type(pat) else {
+        return None;
+    };
+    pt.elems.first().and_then(peel_pat_ident)
 }

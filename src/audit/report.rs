@@ -6,7 +6,7 @@ use cargo_metadata::Metadata;
 use crate::cohesion::CohesionFinding;
 use crate::git_history::{self, GitHistoryOptions};
 use crate::graph::WorkspaceGraph;
-use crate::policy::{self, BoundariesPolicy, FileRole, PolicyMode, WaiverConfig};
+use crate::policy::{self, BoundariesPolicy, FileRole, PolicyMode, Severity, WaiverConfig};
 use crate::vcs::{GitMode, VcsBackend, WorkspaceContext};
 use crate::workspace::WorkspacePaths;
 
@@ -50,6 +50,7 @@ pub(super) fn finalize_audit_report(
     mut collected: CollectedAuditFindings,
 ) -> Result<AuditResult, AuditError> {
     apply_audit_waivers(ctx.policy, ctx.today, &mut collected);
+    calibrate_finding_severities(&mut collected);
     let ratchet = match ctx.opts.baseline_mode {
         AuditBaselineMode::Write => {
             baseline::write_baseline(
@@ -71,7 +72,10 @@ pub(super) fn finalize_audit_report(
         AuditBaselineMode::None => None,
     };
     let has_blocking_issues = !(collected.cohesion.is_empty()
-        && collected.shotgun.is_empty()
+        && collected
+            .shotgun
+            .iter()
+            .all(|s| s.severity == Severity::Info)
         && collected.hygiene.iter().all(|h| {
             matches!(
                 h.kind.as_str(),
@@ -88,8 +92,10 @@ pub(super) fn finalize_audit_report(
                     | "LINT-GOV-002"
             )
         }));
-    let has_any_findings =
-        has_blocking_issues || !collected.hygiene.is_empty() || !collected.signals.is_empty();
+    let has_any_findings = has_blocking_issues
+        || !collected.shotgun.is_empty()
+        || !collected.hygiene.is_empty()
+        || !collected.signals.is_empty();
     collected.shotgun.truncate(ctx.opts.top);
     let hygiene_total =
         (collected.hygiene.len() > ctx.opts.max_hygiene).then_some(collected.hygiene.len());
@@ -116,6 +122,20 @@ pub(super) fn finalize_audit_report(
         output,
         report,
     })
+}
+
+fn calibrate_finding_severities(collected: &mut CollectedAuditFindings) {
+    if collected.policy_mode == PolicyMode::ZeroConfig {
+        for sig in &mut collected.signals {
+            if sig.rule_id == "ARCH-SANS-IO-002" {
+                sig.severity = Severity::Info;
+            }
+        }
+        for sh in &mut collected.shotgun {
+            sh.severity = Severity::Info;
+        }
+    }
+    super::signals::sort_signals(&mut collected.signals);
 }
 
 fn apply_audit_waivers(
@@ -165,6 +185,7 @@ pub(super) fn collect_unwaived_audit_targets(
         paths,
         &ctx.metadata,
         graph,
+        policy,
         None,
         &mut signals,
     );

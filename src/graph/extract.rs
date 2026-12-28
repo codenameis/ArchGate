@@ -23,6 +23,7 @@ pub fn parse_local_ast_summary(src: &str) -> Result<LocalAstSummary, syn::Error>
     summary.mod_decls = extract_mod_decls(&ast.items, &mut summary);
     UseEdgeVisitor {
         out: &mut summary.use_edges,
+        inline_mod_depth: 0,
     }
     .visit_file(&ast);
     extract_items_info(&ast.items, false, &mut summary, &mut mut_map);
@@ -183,6 +184,7 @@ fn extract_impl_info(
 
 struct UseEdgeVisitor<'a> {
     out: &'a mut Vec<UseEdge>,
+    inline_mod_depth: usize,
 }
 
 impl UseEdgeVisitor<'_> {
@@ -198,11 +200,14 @@ impl UseEdgeVisitor<'_> {
         {
             return;
         }
-        let segments: Vec<String> = path
+        let raw_segments: Vec<String> = path
             .segments
             .iter()
             .map(|seg| seg.ident.to_string())
             .collect();
+        let Some(segments) = normalize_inline_super(raw_segments, self.inline_mod_depth) else {
+            return;
+        };
         push_use_edge(
             segments,
             UseGlobKind::None,
@@ -211,6 +216,30 @@ impl UseEdgeVisitor<'_> {
             self.out,
         );
     }
+}
+
+fn normalize_inline_super(segments: Vec<String>, inline_depth: usize) -> Option<Vec<String>> {
+    if inline_depth == 0 || segments.first().map(String::as_str) != Some("super") {
+        return Some(segments);
+    }
+    let hops = segments
+        .iter()
+        .take_while(|s| s.as_str() == "super")
+        .count();
+    let tail = segments.get(hops..).unwrap_or(&[]);
+    if hops < inline_depth {
+        return None;
+    }
+    if hops == inline_depth {
+        if tail.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(1 + tail.len());
+        out.push("self".to_owned());
+        out.extend(tail.iter().cloned());
+        return Some(out);
+    }
+    Some(segments.get(inline_depth..).unwrap_or(&[]).to_vec())
 }
 
 impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
@@ -225,9 +254,22 @@ impl<'ast> Visit<'ast> for UseEdgeVisitor<'_> {
             return;
         }
         match node {
+            Item::Mod(m) if m.content.is_some() => {
+                self.inline_mod_depth += 1;
+                visit::visit_item_mod(self, m);
+                self.inline_mod_depth = self.inline_mod_depth.saturating_sub(1);
+                return;
+            }
             Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => return,
             Item::Use(u) => {
-                flatten_use_tree(&u.tree, &[], u.use_token.span.start().line, false, self.out);
+                flatten_use_tree(
+                    &u.tree,
+                    &[],
+                    u.use_token.span.start().line,
+                    false,
+                    self.inline_mod_depth,
+                    self.out,
+                );
                 return;
             }
             Item::Impl(imp) => {
@@ -322,36 +364,43 @@ fn flatten_use_tree(
     prefix: &[String],
     line: usize,
     in_test_context: bool,
+    inline_mod_depth: usize,
     out: &mut Vec<UseEdge>,
 ) {
     match tree {
         UseTree::Path(p) => {
             let mut next = prefix.to_vec();
             next.push(p.ident.to_string());
-            flatten_use_tree(&p.tree, &next, line, in_test_context, out);
+            flatten_use_tree(&p.tree, &next, line, in_test_context, inline_mod_depth, out);
         }
         UseTree::Name(n) => {
             let mut segments = prefix.to_vec();
             segments.push(n.ident.to_string());
-            push_use_edge(segments, UseGlobKind::None, in_test_context, line, out);
+            if let Some(norm) = normalize_inline_super(segments, inline_mod_depth) {
+                push_use_edge(norm, UseGlobKind::None, in_test_context, line, out);
+            }
         }
         UseTree::Rename(r) => {
             let mut segments = prefix.to_vec();
             segments.push(r.ident.to_string());
-            push_use_edge(segments, UseGlobKind::None, in_test_context, line, out);
+            if let Some(norm) = normalize_inline_super(segments, inline_mod_depth) {
+                push_use_edge(norm, UseGlobKind::None, in_test_context, line, out);
+            }
         }
         UseTree::Glob(_) => {
-            let is_prelude = prefix.iter().any(|s| s == "prelude");
-            let kind = if is_prelude {
-                UseGlobKind::Prelude
-            } else {
-                UseGlobKind::NonPrelude
-            };
-            push_use_edge(prefix.to_vec(), kind, in_test_context, line, out);
+            if let Some(norm) = normalize_inline_super(prefix.to_vec(), inline_mod_depth) {
+                let is_prelude = norm.iter().any(|s| s == "prelude");
+                let kind = if is_prelude {
+                    UseGlobKind::Prelude
+                } else {
+                    UseGlobKind::NonPrelude
+                };
+                push_use_edge(norm, kind, in_test_context, line, out);
+            }
         }
         UseTree::Group(g) => {
             for item in &g.items {
-                flatten_use_tree(item, prefix, line, in_test_context, out);
+                flatten_use_tree(item, prefix, line, in_test_context, inline_mod_depth, out);
             }
         }
     }

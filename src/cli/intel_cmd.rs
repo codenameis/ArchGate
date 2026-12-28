@@ -60,6 +60,12 @@ pub(super) struct InferArgs {
     git: CliGitMode,
 }
 
+impl InferArgs {
+    pub(super) const fn writes_file(&self) -> bool {
+        self.write
+    }
+}
+
 #[derive(Debug, Args)]
 pub(super) struct VetArgs {
     #[arg(long, value_enum, default_value_t = CliOutputFormat::Text)]

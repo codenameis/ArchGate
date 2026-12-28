@@ -51,8 +51,6 @@ struct ReportBehaviorFlags {
 #[derive(Debug, Args)]
 struct ReportOutputFlags {
     #[arg(long)]
-    no_cache: bool,
-    #[arg(long)]
     fail_on_issues: bool,
 }
 
@@ -76,12 +74,6 @@ pub(super) struct ReportArgs {
     scip: CliScipMode,
     #[arg(long, value_enum, default_value_t = CliGitMode::Auto)]
     git: CliGitMode,
-}
-
-impl ReportArgs {
-    pub(super) const fn no_cache(&self) -> bool {
-        self.output.no_cache
-    }
 }
 
 pub(super) fn run_report(

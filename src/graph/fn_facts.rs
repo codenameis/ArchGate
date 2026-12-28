@@ -14,8 +14,8 @@ use super::fn_mutation::{
 use super::module_facts::{collect_block_idents, item_is_test_boundary, walk_use_tree};
 use super::normalize::{attrs_have_cfg_test, is_test_fn_attr};
 use super::summary::{
-    DIRECT_FS_WRITE_FNS, DirectCallFact, FnEffectsFact, FsWriteCallFact, LocalAstSummary,
-    ProdFnFact, ReturnTypeKind, SelfReceiverKind, UnusedParamFact,
+    CharBoundaryFnFact, DIRECT_FS_WRITE_FNS, DirectCallFact, FnEffectsFact, FsWriteCallFact,
+    LocalAstSummary, ProdFnFact, ReturnTypeKind, SelfReceiverKind, UnusedParamFact,
 };
 
 #[derive(Default)]
@@ -32,7 +32,14 @@ pub(super) fn extract_fn_facts(ast: &syn::File, summary: &mut LocalAstSummary) {
     }
     let mut aliases = FsImportAliases::default();
     collect_fs_imports(&ast.items, &mut aliases);
-    collect_prod_fn_items(&ast.items, false, &aliases, &mut summary.prod_fns);
+    collect_prod_fn_items(
+        &ast.items,
+        false,
+        &[],
+        &aliases,
+        &mut summary.prod_fns,
+        &mut summary.char_boundary_fns,
+    );
     filter_cfg_sibling_unused_params(&mut summary.prod_fns);
 }
 
@@ -79,15 +86,26 @@ fn collect_fs_imports(items: &[Item], aliases: &mut FsImportAliases) {
 fn collect_prod_fn_items(
     items: &[Item],
     in_cfg: bool,
+    inline_mod: &[String],
     aliases: &FsImportAliases,
     out: &mut Vec<ProdFnFact>,
+    char_boundary_fns: &mut Vec<CharBoundaryFnFact>,
 ) {
     for item in items {
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                 if let Some((_, inner)) = &m.content {
                     let mod_cfg = in_cfg || attrs_have_non_test_cfg(&m.attrs);
-                    collect_prod_fn_items(inner, mod_cfg, aliases, out);
+                    let mut child_mod = inline_mod.to_vec();
+                    child_mod.push(m.ident.to_string());
+                    collect_prod_fn_items(
+                        inner,
+                        mod_cfg,
+                        &child_mod,
+                        aliases,
+                        out,
+                        char_boundary_fns,
+                    );
                 }
             }
             Item::Fn(f)
@@ -97,12 +115,14 @@ fn collect_prod_fn_items(
                 out.push(analyze_prod_fn(
                     ProdFnNode {
                         impl_ctx: None,
+                        inline_mod,
                         vis: &f.vis,
                         sig: &f.sig,
                         block: &f.block,
                         has_cfg_attr: fn_cfg,
                     },
                     aliases,
+                    char_boundary_fns,
                 ));
             }
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
@@ -118,12 +138,14 @@ fn collect_prod_fn_items(
                         out.push(analyze_prod_fn(
                             ProdFnNode {
                                 impl_ctx: Some((owner.clone(), is_trait_impl)),
+                                inline_mod,
                                 vis: &f.vis,
                                 sig: &f.sig,
                                 block: &f.block,
                                 has_cfg_attr: fn_cfg,
                             },
                             aliases,
+                            char_boundary_fns,
                         ));
                     }
                 }
@@ -135,15 +157,21 @@ fn collect_prod_fn_items(
 
 struct ProdFnNode<'a> {
     impl_ctx: Option<(String, bool)>,
+    inline_mod: &'a [String],
     vis: &'a Visibility,
     sig: &'a Signature,
     block: &'a Block,
     has_cfg_attr: bool,
 }
 
-fn analyze_prod_fn(node: ProdFnNode<'_>, aliases: &FsImportAliases) -> ProdFnFact {
+fn analyze_prod_fn(
+    node: ProdFnNode<'_>,
+    aliases: &FsImportAliases,
+    char_boundary_fns: &mut Vec<CharBoundaryFnFact>,
+) -> ProdFnFact {
     let ProdFnNode {
         impl_ctx,
+        inline_mod,
         vis,
         sig,
         block,
@@ -178,7 +206,11 @@ fn analyze_prod_fn(node: ProdFnNode<'_>, aliases: &FsImportAliases) -> ProdFnFac
     };
 
     let mut visitor = FnBodyVisitor {
-        has_owner: owner_type.is_some(),
+        owner_scope: if owner_type.is_some() {
+            FnOwnerScope::Method
+        } else {
+            FnOwnerScope::Free
+        },
         aliases,
         cond_depth: 0,
         open_options_vars: BTreeSet::new(),
@@ -187,6 +219,16 @@ fn analyze_prod_fn(node: ProdFnNode<'_>, aliases: &FsImportAliases) -> ProdFnFac
         calls_borrow_mut: false,
     };
     visitor.visit_block(block);
+    if let Some(str_param_idx) =
+        super::char_boundary_flow::extract_char_boundary_param_idx(sig, block)
+    {
+        char_boundary_fns.push(CharBoundaryFnFact {
+            inline_mod: inline_mod.to_vec(),
+            owner_type: owner_type.clone(),
+            name: sig.ident.to_string(),
+            str_param_idx,
+        });
+    }
 
     let (return_kind, returns_result) = match &sig.output {
         ReturnType::Type(_, ty) => (classify_inner_type(ty, 0), is_result_return_type(ty)),
@@ -220,8 +262,14 @@ fn analyze_prod_fn(node: ProdFnNode<'_>, aliases: &FsImportAliases) -> ProdFnFac
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnOwnerScope {
+    Free,
+    Method,
+}
+
 struct FnBodyVisitor<'a> {
-    has_owner: bool,
+    owner_scope: FnOwnerScope,
     aliases: &'a FsImportAliases,
     cond_depth: usize,
     open_options_vars: BTreeSet<String>,
@@ -262,7 +310,7 @@ fn record_method_call(vis: &mut FnBodyVisitor<'_>, node: &syn::ExprMethodCall) {
     if matches!(method.as_str(), "borrow_mut" | "try_borrow_mut") {
         vis.calls_borrow_mut = true;
     }
-    if vis.has_owner
+    if vis.owner_scope == FnOwnerScope::Method
         && matches!(unwrap_expr(&node.receiver), Expr::Path(p) if p.path.is_ident("self"))
     {
         let args = node.args.iter().map(normalize_call_arg).collect();

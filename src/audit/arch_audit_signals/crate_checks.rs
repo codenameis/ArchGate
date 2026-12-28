@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
-use syn::{Expr, Item, Macro, Visibility};
+use syn::{Expr, Item, Macro, UseTree, Visibility};
 
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
 
@@ -10,6 +10,7 @@ use super::super::match_cqs_signals::push_sig;
 use super::super::signals::SignalFinding;
 
 const DEAD_MOD_MIN_PROD_LINES: usize = 100;
+const SYNC_IO_METHODS: [&str; 4] = ["exists", "is_file", "is_dir", "canonicalize"];
 
 struct PendingTlsHit {
     file: String,
@@ -32,16 +33,32 @@ pub(super) struct CrateAuditCollector {
     ident_refs: BTreeMap<String, BTreeSet<String>>,
 }
 
+pub(super) struct CrateFileVisit<'a> {
+    pub(super) rel_path: &'a str,
+    pub(super) prod_lines: usize,
+    pub(super) ast: &'a syn::File,
+    pub(super) in_scope: bool,
+    pub(super) is_pure_lib: bool,
+}
+
 impl CrateAuditCollector {
     pub(super) fn visit_file(
         &mut self,
-        rel_path: &str,
-        prod_lines: usize,
-        ast: &syn::File,
-        in_scope: bool,
+        input: &CrateFileVisit<'_>,
+        findings: &mut Vec<SignalFinding>,
     ) {
+        let CrateFileVisit {
+            rel_path,
+            prod_lines,
+            ast,
+            in_scope,
+            is_pure_lib,
+        } = *input;
         if attrs_have_cfg_test(&ast.attrs) {
             return;
+        }
+        if in_scope && is_pure_lib {
+            check_sans_io_calls(rel_path, ast, findings);
         }
         let crate_key = crate_prefix(rel_path);
         let mut tls_scan = FfiTlsScan {
@@ -68,7 +85,7 @@ impl CrateAuditCollector {
             || rel_path == "build.rs"
             || rel_path.ends_with("/build.rs");
         if !is_entry && prod_lines > DEAD_MOD_MIN_PROD_LINES {
-            let pub_items: Vec<String> = ast.items.iter().filter_map(pub_item_name).collect();
+            let pub_items: Vec<String> = ast.items.iter().filter_map(exported_item_name).collect();
             if !pub_items.is_empty() {
                 let stem = std::path::Path::new(rel_path)
                     .file_stem()
@@ -92,6 +109,7 @@ impl CrateAuditCollector {
     pub(super) fn finish(
         self,
         scope_files: Option<&BTreeSet<String>>,
+        lib_pub_mod_files: &BTreeSet<String>,
         findings: &mut Vec<SignalFinding>,
     ) {
         for (crate_key, hits) in self.pending_tls {
@@ -110,7 +128,9 @@ impl CrateAuditCollector {
             }
         }
         for m in self.large_pub_mods {
-            if scope_files.is_some_and(|s| !s.contains(&m.file)) {
+            if scope_files.is_some_and(|s| !s.contains(&m.file))
+                || lib_pub_mod_files.contains(&m.file)
+            {
                 continue;
             }
             let stem_used = self
@@ -130,12 +150,210 @@ impl CrateAuditCollector {
                     1,
                     format!("dead_pub_module:{}", m.stem),
                     format!(
-                        "large pub module `{}` (>100 prod LOC) has 0 external production references to its pub items",
+                        "large internal module `{}` (>100 prod LOC) has 0 external production references to its exported items",
                         m.file
                     ),
                 );
             }
         }
+    }
+}
+
+fn check_sans_io_calls(rel_path: &str, ast: &syn::File, findings: &mut Vec<SignalFinding>) {
+    IoScan {
+        rel_path,
+        aliases: BTreeMap::new(),
+        findings,
+    }
+    .visit_file(ast);
+}
+
+struct IoScan<'a> {
+    rel_path: &'a str,
+    aliases: BTreeMap<String, Vec<String>>,
+    findings: &'a mut Vec<SignalFinding>,
+}
+
+impl IoScan<'_> {
+    fn resolve_segs(&self, segs: &[String]) -> Vec<String> {
+        let Some((first, rest)) = segs.split_first() else {
+            return Vec::new();
+        };
+        let Some(base) = self.aliases.get(first) else {
+            return segs.to_vec();
+        };
+        if rest.is_empty() && is_module_io_alias(base) {
+            return segs.to_vec();
+        }
+        let mut out = base.clone();
+        out.extend_from_slice(rest);
+        out
+    }
+
+    fn record_use_aliases(&mut self, tree: &UseTree, prefix: &[String]) {
+        match tree {
+            UseTree::Path(p) => {
+                let mut next = prefix.to_vec();
+                next.push(p.ident.to_string());
+                self.record_use_aliases(&p.tree, &next);
+            }
+            UseTree::Name(n) => {
+                let ident = n.ident.to_string();
+                let mut full = prefix.to_vec();
+                if ident != "self" {
+                    full.push(ident.clone());
+                }
+                let key = if ident == "self" {
+                    prefix.last().cloned()
+                } else {
+                    Some(ident)
+                };
+                if let Some(k) = key
+                    && is_tracked_io_alias(&full)
+                {
+                    self.aliases.insert(k, full);
+                }
+            }
+            UseTree::Rename(r) => {
+                let orig = r.ident.to_string();
+                let mut full = prefix.to_vec();
+                if orig != "self" {
+                    full.push(orig);
+                }
+                let alias = r.rename.to_string();
+                if alias != "_" && is_tracked_io_alias(&full) {
+                    self.aliases.insert(alias, full);
+                }
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    self.record_use_aliases(item, prefix);
+                }
+            }
+            UseTree::Glob(_) => {}
+        }
+    }
+}
+
+fn is_module_io_alias(segs: &[String]) -> bool {
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["std", "fs" | "net" | "process"] | ["ureq"]
+    )
+}
+
+fn is_tracked_io_alias(segs: &[String]) -> bool {
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    matches!(
+        refs.as_slice(),
+        ["std", "fs" | "net" | "process", ..] | ["std", "env", "var" | "var_os", ..] | ["ureq", ..]
+    )
+}
+
+impl<'ast> Visit<'ast> for IoScan<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        let is_test = match item {
+            Item::Mod(m) => attrs_have_cfg_test(&m.attrs),
+            Item::Fn(f) => attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr),
+            Item::Impl(i) => attrs_have_cfg_test(&i.attrs),
+            Item::Use(u) => attrs_have_cfg_test(&u.attrs),
+            _ => false,
+        };
+        if is_test {
+            return;
+        }
+        if let Item::Use(u) = item {
+            self.record_use_aliases(&u.tree, &[]);
+            return;
+        }
+        if let Item::Mod(_) = item {
+            let saved = self.aliases.clone();
+            visit::visit_item(self, item);
+            self.aliases = saved;
+            return;
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let saved = self.aliases.clone();
+        visit::visit_block(self, node);
+        self.aliases = saved;
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        let segs: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let resolved = self.resolve_segs(&segs);
+        let refs: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        let matched = matches!(
+            refs.as_slice(),
+            ["std", "fs" | "net" | "process", ..]
+                | ["std", "env", "var" | "var_os", ..]
+                | ["ureq", ..]
+        );
+        if matched {
+            let target = refs.join("::");
+            push_sig(
+                self.findings,
+                "ARCH-SANS-IO-002",
+                self.rel_path,
+                node.path
+                    .segments
+                    .first()
+                    .map_or(1, |s| s.ident.span().start().line),
+                target.clone(),
+                format!("synchronous I/O or host call `{target}` inside library crate"),
+            );
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let m = node.method.to_string();
+        if SYNC_IO_METHODS.contains(&m.as_str()) && node.args.is_empty() {
+            push_sig(
+                self.findings,
+                "ARCH-SANS-IO-002",
+                self.rel_path,
+                node.method.span().start().line,
+                format!(".{m}()"),
+                format!("synchronous filesystem probe `.{m}()` inside library crate"),
+            );
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        if mac
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "println" || s.ident == "eprintln")
+        {
+            let name = mac
+                .path
+                .segments
+                .last()
+                .map_or_else(|| "println".to_owned(), |s| s.ident.to_string());
+            push_sig(
+                self.findings,
+                "ARCH-SANS-IO-002",
+                self.rel_path,
+                mac.path
+                    .segments
+                    .first()
+                    .map_or(1, |s| s.ident.span().start().line),
+                format!("{name}!"),
+                format!("direct `{name}!` stdout/stderr I/O inside library crate"),
+            );
+        }
+        visit::visit_macro(self, mac);
     }
 }
 
@@ -145,29 +363,29 @@ fn crate_prefix(rel_path: &str) -> String {
         .map_or_else(String::new, |(prefix, _)| prefix.to_owned())
 }
 
-fn pub_item_name(item: &Item) -> Option<String> {
+fn exported_item_name(item: &Item) -> Option<String> {
+    let is_exported =
+        |vis: &Visibility| matches!(vis, Visibility::Public(_) | Visibility::Restricted(_));
     match item {
-        Item::Fn(f) if matches!(f.vis, Visibility::Public(_)) && !attrs_have_cfg_test(&f.attrs) => {
+        Item::Fn(f) if is_exported(&f.vis) && !attrs_have_cfg_test(&f.attrs) => {
             Some(f.sig.ident.to_string())
         }
-        Item::Struct(s)
-            if matches!(s.vis, Visibility::Public(_)) && !attrs_have_cfg_test(&s.attrs) =>
-        {
+        Item::Struct(s) if is_exported(&s.vis) && !attrs_have_cfg_test(&s.attrs) => {
             Some(s.ident.to_string())
         }
-        Item::Enum(e)
-            if matches!(e.vis, Visibility::Public(_)) && !attrs_have_cfg_test(&e.attrs) =>
-        {
+        Item::Enum(e) if is_exported(&e.vis) && !attrs_have_cfg_test(&e.attrs) => {
             Some(e.ident.to_string())
         }
-        Item::Const(c)
-            if matches!(c.vis, Visibility::Public(_)) && !attrs_have_cfg_test(&c.attrs) =>
-        {
+        Item::Trait(t) if is_exported(&t.vis) && !attrs_have_cfg_test(&t.attrs) => {
+            Some(t.ident.to_string())
+        }
+        Item::Type(t) if is_exported(&t.vis) && !attrs_have_cfg_test(&t.attrs) => {
+            Some(t.ident.to_string())
+        }
+        Item::Const(c) if is_exported(&c.vis) && !attrs_have_cfg_test(&c.attrs) => {
             Some(c.ident.to_string())
         }
-        Item::Static(s)
-            if matches!(s.vis, Visibility::Public(_)) && !attrs_have_cfg_test(&s.attrs) =>
-        {
+        Item::Static(s) if is_exported(&s.vis) && !attrs_have_cfg_test(&s.attrs) => {
             Some(s.ident.to_string())
         }
         _ => None,
@@ -286,7 +504,12 @@ struct ProdRefScan<'a> {
 impl<'ast> Visit<'ast> for ProdRefScan<'_> {
     fn visit_item(&mut self, node: &'ast Item) {
         match node {
-            Item::Use(_) => return,
+            Item::Use(u) => {
+                if !attrs_have_cfg_test(&u.attrs) && !matches!(u.vis, Visibility::Public(_)) {
+                    record_use_tree_refs(self.rel_path, &u.tree, self.refs);
+                }
+                return;
+            }
             Item::Mod(m) => {
                 if attrs_have_cfg_test(&m.attrs) {
                     return;
@@ -315,6 +538,43 @@ impl<'ast> Visit<'ast> for ProdRefScan<'_> {
                 .insert(self.rel_path.to_owned());
         }
         visit::visit_path(self, node);
+    }
+}
+
+fn record_use_tree_refs(
+    rel_path: &str,
+    tree: &UseTree,
+    refs: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            let name = p.ident.to_string();
+            if !matches!(
+                name.as_str(),
+                "crate" | "self" | "super" | "std" | "core" | "alloc"
+            ) {
+                refs.entry(name).or_default().insert(rel_path.to_owned());
+            }
+            record_use_tree_refs(rel_path, &p.tree, refs);
+        }
+        UseTree::Name(n) => {
+            let name = n.ident.to_string();
+            if !matches!(name.as_str(), "crate" | "self" | "super") {
+                refs.entry(name).or_default().insert(rel_path.to_owned());
+            }
+        }
+        UseTree::Rename(r) => {
+            let name = r.ident.to_string();
+            if !matches!(name.as_str(), "crate" | "self" | "super") {
+                refs.entry(name).or_default().insert(rel_path.to_owned());
+            }
+        }
+        UseTree::Group(g) => {
+            for item in &g.items {
+                record_use_tree_refs(rel_path, item, refs);
+            }
+        }
+        UseTree::Glob(_) => {}
     }
 }
 

@@ -164,16 +164,28 @@ pub fn analyze_cohesion(
     stream.finish()
 }
 
+const MIN_COH001_TOTAL_FIELDS: usize = 5;
+const MIN_COH001_PARTITION_SIZE: usize = 2;
+
 fn evaluate_struct_partitions(facts: StructWriteFacts) -> Option<Coh001Finding> {
-    let components = build_write_components(&facts.methods, &facts.private_fields);
-    if components.len() < 2 {
+    if facts.all_fields.len() < MIN_COH001_TOTAL_FIELDS {
+        return None;
+    }
+    let components = build_write_components(&facts.methods, &facts.all_fields);
+    let substantial: Vec<(BTreeSet<String>, BTreeSet<String>)> = components
+        .into_iter()
+        .filter(|(fns, fields)| {
+            fns.len() >= MIN_COH001_PARTITION_SIZE || fields.len() >= MIN_COH001_PARTITION_SIZE
+        })
+        .collect();
+    if substantial.len() < 2 {
         return None;
     }
 
     let mut read_partition_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut partitions = Vec::with_capacity(components.len());
+    let mut partitions = Vec::with_capacity(substantial.len());
 
-    for (fns, written_fields) in components {
+    for (fns, written_fields) in substantial {
         let mut part_reads = BTreeSet::new();
         for fn_name in &fns {
             if let Some(eff) = facts.methods.get(fn_name) {
@@ -214,14 +226,31 @@ fn evaluate_struct_partitions(facts: StructWriteFacts) -> Option<Coh001Finding> 
 
 fn build_write_components(
     methods: &BTreeMap<String, MutMethodEffects>,
-    private_fields: &BTreeSet<String>,
+    owned_fields: &BTreeSet<String>,
 ) -> Vec<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut all_written_fields = BTreeSet::new();
+    for eff in methods.values() {
+        for field in &eff.writes {
+            if owned_fields.contains(field) {
+                all_written_fields.insert(field.clone());
+            }
+        }
+    }
     let mut adj: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (fn_name, eff) in methods {
         let fn_node = format!("fn:{fn_name}");
         adj.entry(fn_node.clone()).or_default();
         for field in &eff.writes {
-            if private_fields.contains(field) {
+            if owned_fields.contains(field) {
+                let field_node = format!("field:{field}");
+                adj.entry(fn_node.clone())
+                    .or_default()
+                    .insert(field_node.clone());
+                adj.entry(field_node).or_default().insert(fn_node.clone());
+            }
+        }
+        for field in &eff.reads {
+            if all_written_fields.contains(field) {
                 let field_node = format!("field:{field}");
                 adj.entry(fn_node.clone())
                     .or_default()
@@ -287,21 +316,33 @@ pub struct Coh004Finding {
 const MIN_SCATTERED_CFG_ITEMS: usize = 4;
 
 fn collect_file_cfg_scatter(rel_path: &str, ast: &File, out: &mut Vec<Coh004Finding>) {
-    let mut groups: BTreeMap<String, Vec<ScatteredCfgItem>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (Vec<ScatteredCfgItem>, usize)> = BTreeMap::new();
+    let mut prev_features = BTreeSet::new();
     for item in &ast.items {
         let Some((name, line, attrs)) = top_level_item_info(item) else {
             continue;
         };
-        for feat in extract_cfg_features(attrs) {
-            groups.entry(feat).or_default().push(ScatteredCfgItem {
+        if crate::graph::rules::attrs_have_cfg_test(attrs) {
+            continue;
+        }
+        let cur_features = extract_cfg_features(attrs);
+        for feat in &cur_features {
+            let entry = groups
+                .entry(feat.clone())
+                .or_insert_with(|| (Vec::new(), 0));
+            if !prev_features.contains(feat) {
+                entry.1 += 1;
+            }
+            entry.0.push(ScatteredCfgItem {
                 name: name.clone(),
                 line,
             });
         }
+        prev_features = cur_features;
     }
 
-    for (condition, items) in groups {
-        if items.len() >= MIN_SCATTERED_CFG_ITEMS {
+    for (condition, (items, runs)) in groups {
+        if items.len() >= MIN_SCATTERED_CFG_ITEMS && runs >= 2 {
             out.push(Coh004Finding {
                 file: rel_path.to_owned(),
                 condition,

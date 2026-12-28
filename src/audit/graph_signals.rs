@@ -178,6 +178,7 @@ fn append_call_triangles(
                     {
                         findings.push(SignalFinding {
                             rule_id: "SIG-CALL-TRIANGLE-001".to_owned(),
+                            severity: crate::policy::Severity::Warning,
                             file: a_entry.file.clone(),
                             line: c_ah.line,
                             detail: format!(
@@ -286,6 +287,7 @@ fn append_cqs_effects(
         for fw in &entry.fact.direct_fs_writes {
             findings.push(SignalFinding {
                 rule_id: "SIG-CQS-EFFECT-001".to_owned(),
+                severity: crate::policy::Severity::Warning,
                 file: entry.file.clone(),
                 line: fw.line,
                 detail: format!("{} -> {}", entry.label, fw.target),
@@ -305,6 +307,7 @@ fn append_cqs_effects(
             {
                 findings.push(SignalFinding {
                     rule_id: "SIG-CQS-EFFECT-001".to_owned(),
+                    severity: crate::policy::Severity::Warning,
                     file: entry.file.clone(),
                     line: call.line,
                     detail: format!("{} -> {}", entry.label, callee.label),
@@ -368,6 +371,7 @@ fn append_lexer_matrix_signals(
         if !linked_test_covers {
             findings.push(SignalFinding {
                 rule_id: "SIG-SECURITY-LEXER-MATRIX-001".to_owned(),
+                severity: crate::policy::Severity::Warning,
                 file: rel_path.clone(),
                 line,
                 detail: "missing_metamorphic_matrix_test".to_owned(),

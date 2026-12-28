@@ -375,6 +375,16 @@ pub(super) fn inspect_fn_tuples(
 
 pub(super) fn tuple_reason(ty: &Type) -> Option<String> {
     let inner = unwrap_type_refs(ty);
+    if let Type::Array(arr) = inner {
+        let len = match &arr.len {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) => i.base10_parse::<usize>().unwrap_or(1),
+                _ => 1,
+            },
+            _ => 1,
+        };
+        return (len == 1).then(|| tuple_reason(&arr.elem)).flatten();
+    }
     let Type::Tuple(tup) = inner else { return None };
     let m = flatten_type(inner, 0);
     if tup.elems.len() > MAX_TUPLE_ELEMS {
@@ -423,12 +433,13 @@ fn flatten_type(ty: &Type, depth: usize) -> TypeMetrics {
                 },
                 _ => 1,
             };
+            let is_bool_arr = inner.bools > 0 && len >= 2;
             TypeMetrics {
                 depth: inner.depth,
-                leaves: inner.leaves.saturating_mul(len),
+                leaves: if len == 1 { inner.leaves } else { 1 },
                 bools: inner.bools.saturating_mul(len),
                 has_tuple: inner.has_tuple,
-                has_bool_array: inner.bools > 0 && len >= 2,
+                has_bool_array: is_bool_arr,
             }
         }
         Type::Path(tp) if tp.path.is_ident("bool") => TypeMetrics {
