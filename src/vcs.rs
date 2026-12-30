@@ -66,7 +66,6 @@ pub enum GitMode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitEnv {
-    pub is_shallow: bool,
     pub is_unborn: bool,
     pub index_path: PathBuf,
 }
@@ -115,10 +114,6 @@ pub fn probe_vcs(paths: &WorkspacePaths, mode: GitMode) -> Result<VcsBackend, Vc
         };
     }
 
-    let shallow_out =
-        run_git_checked(&paths.root, &["rev-parse", "--is-shallow-repository"], None)?;
-    let is_shallow = shallow_out.trim() == "true";
-
     let index_raw = run_git_checked(&paths.root, &["rev-parse", "--git-path", "index"], None)?;
     let index_rel = Path::new(index_raw.trim());
     let index_path = if index_rel.is_absolute() {
@@ -131,7 +126,6 @@ pub fn probe_vcs(paths: &WorkspacePaths, mode: GitMode) -> Result<VcsBackend, Vc
     let is_unborn = !head_out.status.success();
 
     Ok(VcsBackend::Git(GitEnv {
-        is_shallow,
         is_unborn,
         index_path,
     }))

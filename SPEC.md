@@ -691,12 +691,13 @@ stateDiagram-v2
 2. **컴파일러 사실 헤더(`[STATIC_FACTS]`) 강제 결합:** 모든 요청은 `ra_ap_hir` 및 `IntraCfg`가 산출한 상태 변이 위치, 조기 반환 줄 번호, 파라미터→반환 연결 여부, 직전 런타임 가드 조건식, 피호출 외부 함수 시그니처를 함께 전달한다.
 3. **4대 한정 분류 과업(`task_kind`):**
 
-| 규칙 ID | `task_kind` | 판정 과업 | 추론 모드 (`Nanbeige4.3-3B`) | 출력 토큰 상한 | 에스컬레이션 조건 (Tier 4 편입) |
+| 규칙 ID | `task_kind` | 판정 과업 | 추론 모드 (`Qwen4-35B-A3B` 기본 / `Nanbeige4.3-3B` 폴백) | 출력 토큰 상한 | 에스컬레이션 조건 (Tier 4 편입) |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | 의미론적 에러 삼킴 vs 정당한 기본값 폴백 | `enable_thinking: false` | `256` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | 보로우 회피용 `.clone()` / `Parse, don't validate` 위반 vs 정당한 복제 | `enable_thinking: false` | `256` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | 형식적 파라미터 참조로 정적 Def-Use를 우회한 껍데기 스텁 여부 | `enable_thinking: false` | `256` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `[tcb]` `// SAFETY:` 주석 사전조건과 직전 가드 조건문의 논리 부합 여부 | `tcb_enable_thinking` (기본 `true`, `--reasoning-budget 384`) | `768` | **Fail-Closed:** `verdict != "BENIGN"` \|\| `confidence < 0.85` |
+| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | 의미론적 에러 삼킴 vs 정당한 기본값 폴백 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | 보로우 회피용 `.clone()` / `*_cloned()` 래퍼 호출 / `Parse, don't validate` 위반 vs 정당한 복제 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | 형식적 파라미터 참조로 정적 Def-Use를 우회한 껍데기 스텁 여부 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `[tcb]` `// SAFETY:` 주석 사전조건과 직전 가드 조건문의 논리 부합 여부 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | **Fail-Closed:** `verdict != "BENIGN"` \|\| `confidence < 0.85` |
+| `RG-SLM-005` | `DIFF_LOGIC_AND_INVARIANT_SCOUT` | `git diff` 변경 함수(`+` 마커 + 호출 시그니처 + `[PAIRED_TESTS]`, 기본 최대 `120`줄) 대상 TOCTOU/락·상태 전이·`*_cloned`/CQS·오라클 테스트 의심 지목 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `(VIOLATION && confidence >= 0.70)` \|\| `(UNCERTAIN && confidence >= 0.75)` |
 
 4. **비용 역전(오탐 폭주) 및 6GB VRAM 보호 규칙:**
    - 샘플링 파라미터 고정: `temperature = 0.0`, `top_p = 1.0`, `seed = 42`, `repeat_penalty = 1.05`.
@@ -733,7 +734,8 @@ JSON 정식 출력(`.rattle-gate/frontier_packet.json`)과 1:1 동형 Markdown �
 | :--- | :--- | :--- |
 | 비즈니스 도메인 수식 및 기획 의도 정답성 | 할인율 부호·세율·물리 계수 오기입과 동일 오해를 반영한 테스트는 구문·변이 테스트를 모두 통과함 | 프런티어 LLM 1회 리뷰 + 인간 도메인 승인 |
 | 일반 루프·재귀 정지 문제(Halting) 및 분산 Liveness | `specs/*.mmd` 유한 상태 기계 외부의 동적 입력 의존 종료성·네트워크 파티션 합의 진행성은 결정 불가능 | 프런티어 리뷰 / 필요 시 Kani·TLA+ 외부 확장 |
-| `[tcb]` 외부 C/C++/GPU 바이너리 및 외부 DB 런타임 드리프트 | Rust 소스 바깥의 링크된 바이너리 메모리 오염 및 외부 인프라 실제 스키마 상태는 정적 관측 불가 | 런타임 통합 검증·새니타이저(ASan/MSan) |
+| `[tcb]` 외부 C/C++/GPU 바이너리, 비-Rust 셰이더(`.wgsl`) 및 외부 DB 런타임 드리프트 | ArchGate는 Rust 소스 전용 게이트이며 `.wgsl` 색공간 파이프라인·링크된 바이너리 메모리 오염·외부 인프라 실제 스키마 상태는 정적 관측 불가 | 런타임 통합 검증·새니타이저(ASan/MSan)·시각 E2E 테스트 |
+| 타 크레이트 피호출 함수 본문 구현 증명 | `FrontierReviewPacket`의 단일 샷 토큰 방화벽 유지를 위해 피호출 *시그니처*만 포함하며 외부 구현 본문은 미포함(의심 지목 후 프런티어 확인 이관) | `RG-SLM-005` 에스컬레이션 기반 프런티어 LLM 검증·수정 |
 | 초기 신뢰 기판 오염 및 인간 승인권자 공모 | `trust-lock` 이전 이미 약화된 레거시 테스트 또는 잘못 승인된 `[[mutant_exceptions]]` | 인간 코드오너(CODEOWNERS) 감사 |
 
 ---
@@ -1211,15 +1213,11 @@ output_formats = ["json", "markdown"]
 | GPU | `NVIDIA GeForce RTX 3060 Laptop GPU` (`6,144 MiB` GDDR6, 드라이버 `610.91`, CC `8.6`) | 전 레이어 GPU 상주(`-ngl 99`) 강제 |
 | 실가용 여유 VRAM | `4,640 MiB` (`4.53 GiB`, Windows WDDM + IDE 구동 중 실측) | WDDM PCIe 공유 메모리 스필오버 방지 안전 상한 `<= 3,200 MiB` (`~3.12 GiB`) |
 
-### 11.2 단독 주력 모델 선정: `Nanbeige4.3-3B` (`Q4_K_M` 기본 / `Q5_K_M` 고정밀 옵션)
+### 11.2 현행 주력 모델(`Qwen4-35B-A3B`) 및 저메모리 폴백(`Nanbeige4.3-3B`)
 
-- **아키텍처 적합성 (Full Attention + Looped Transformer):**
-  1. **1:1 토큰 교차 참조 정밀도:** 모든 레이어가 Full Self-Attention으로 구성되어 `[STATIC_FACTS]` 헤더의 시그니처·수명(`'a`) 토큰과 40~80줄 Rust 슬라이스 내부 가드 조건(`if idx + 2 <= buf.len()`) 및 `// SAFETY:` 주석 간 손실 없는 직접 대조가 가능하다.
-  2. **다단계 데이터 흐름 회로 깊이:** `Nanbeige4.3-33B`에서 On-Policy 증류(OPD)된 **Looped Transformer** 구조로 3B 고유 가중치를 반복 순환시켜 9B~15B급 다단계 변수·에러 전파 추적 깊이(LiveCodeBench v6 `~80.15%`, SWE-bench Pro `~67.85%`)를 확보한다.
-  3. **Looped KV 캐시 팽창 원천 억제:** 장문(128K~512K)에서 발생하는 Looped KV 캐시 증가 단점은 본 명세의 기본 `n_ctx = 8192`(`512..=524288` 설정 가능) 및 40~80줄 슬라이싱 제약으로 억제한다(`q8_0` KV 캐시 기준 총 VRAM `~3.25 GiB`, RTX 3060 실가용 대비 `1.2+ GiB` 여유 마진).
-- **단일 모델 이원화 운용:**
-  - 일반 과업(`RG-SLM-001`..`003`): `chat_template_kwargs.enable_thinking = false`, `max_completion_tokens = 256` → GBNF `{` JSON 즉시 출력(`~1.5s` 응답).
-  - TCB `unsafe` 과업(`RG-SLM-004`): `tcb_enable_thinking = true`, `reasoning_budget = 384` (`--reasoning-budget 384`), `tcb_max_completion_tokens = 768`, `tcb_timeout_ms = 30000` → 짧은 논리 검증 후 JSON 판정(단, `llama-server.exe`와 GBNF `json_schema` 동시 사용 시 `<think>` 태그와 `{` 제약이 충돌하면 `tcb_enable_thinking = false`로 즉시 폴백하고 Fail-Closed 에스컬레이션 유지).
+- **현행 자동 선택 주력 (`models/start-qwen4-opencode.ps1`):** `qwen4-opencode/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf` (+ shard 2 + 선택적 `opencode` F16 LoRA). `--load-mode mmap --lazy-mode on --fit on --fit-target 1024 --fit-ctx 8192`, `reasoning_effort = "xhigh"`, `context_size = 16384`, `reasoning_budget = 3072`, `max_completion_tokens = 4096`. `RG-SLM-001..004` 고정 과업뿐 아니라 `RG-SLM-005`(`max_diff_scout_slices = 6`, `diff_scout_max_lines = 120`, `diff_scout_confidence_threshold = 0.70`) diff 의심 스카우트를 수행하며, `report --with-local-slm`도 `HEAD` 대비 실제 git diff를 우선 투입한다.
+- **6GB VRAM / 저RAM 폴백 (`models/start-sidecar.ps1`):** `Nanbeige4.3-3B-Q4_K_M.gguf` (`-ngl 99`, 전 레이어 6GB VRAM 상주). `qwen4-opencode` 자산이 없을 때 자동 선택된다.
+- **명시적 범위 한계:** 비-Rust 자산(`.wgsl` 셰이더 등)은 분석 대상이 아니며, 타 크레이트 피호출 본문은 토큰 방화벽 유지를 위해 패킷에 싣지 않는다(시그니처 수준 의심 지목까지만 수행하고 본문 검증·수정은 프런티어 LLM으로 이관).
 
 ### 11.3 타 후보군 정량 비교 및 배제 근거
 

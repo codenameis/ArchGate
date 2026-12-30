@@ -52,7 +52,7 @@ pub(super) fn collect_item_transitions(
                 }
             }
             Item::Fn(f) => {
-                let tr = analyze_fn_transitions(pkg_name, &full_mod, &f.sig, &f.block, enum_info);
+                let tr = analyze_fn_transitions(pkg_name, &full_mod, &f.block, enum_info);
                 let name = f.sig.ident.to_string();
                 let qual = format!("{full_mod}::{name}");
                 record_short_index(&mut facts.fn_short_index, name, qual.clone());
@@ -65,9 +65,7 @@ pub(super) fn collect_item_transitions(
                 };
                 for ii in &imp.items {
                     if let syn::ImplItem::Fn(f) = ii {
-                        let tr = analyze_fn_transitions(
-                            pkg_name, &full_mod, &f.sig, &f.block, enum_info,
-                        );
+                        let tr = analyze_fn_transitions(pkg_name, &full_mod, &f.block, enum_info);
                         let name = f.sig.ident.to_string();
                         let qual = if let Some(ty) = &owner {
                             format!("{full_mod}::{ty}::{name}")
@@ -87,16 +85,9 @@ pub(super) fn collect_item_transitions(
 fn analyze_fn_transitions(
     pkg_name: &str,
     full_mod: &str,
-    sig: &syn::Signature,
     block: &syn::Block,
     enum_info: EnumIndex<'_>,
 ) -> FnStateTransitions {
-    let takes_state_param = sig.inputs.iter().any(|arg| {
-        matches!(arg, syn::FnArg::Typed(pt) if enum_info.variants.keys().any(|k| {
-            let short = k.rsplit("::").next().unwrap_or(k);
-            type_mentions_ident(&pt.ty, short)
-        }))
-    });
     let mut visitor = TransitionVisitor {
         pkg_name,
         full_mod,
@@ -108,16 +99,7 @@ fn analyze_fn_transitions(
     FnStateTransitions {
         matched_source_variants: visitor.matched,
         constructed_variants: visitor.constructed,
-        takes_state_param,
         has_source_guard_facts: true,
-    }
-}
-
-fn type_mentions_ident(ty: &syn::Type, target: &str) -> bool {
-    match ty {
-        syn::Type::Reference(r) => type_mentions_ident(&r.elem, target),
-        syn::Type::Path(p) => p.path.segments.last().is_some_and(|s| s.ident == target),
-        _ => false,
     }
 }
 

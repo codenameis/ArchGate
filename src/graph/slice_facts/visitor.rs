@@ -160,7 +160,7 @@ impl<'ast> Visit<'ast> for FnFactVisitor<'_> {
         if is_mutating_method(&m) {
             self.mutated_places.push(self.line_text(line));
         }
-        if m == "clone" {
+        if m == "clone" || m.ends_with("_cloned") {
             self.clone_lines.push(line);
         }
         if m == "cast"

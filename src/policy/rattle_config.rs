@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize};
 use super::{PolicyMode, ZoneProfile};
 use defaults::{
     default_banned_mods, default_base_ref, default_cap_hint, default_clump, default_cog_max,
-    default_comp_fan_out, default_comp_prod_loc, default_context_size, default_edition,
-    default_esc_conf, default_fail_log, default_fan_out, default_fit_target_mib, default_fn_args,
-    default_fn_bools, default_fn_lines, default_generic_loc, default_generic_stmts,
-    default_lock_file, default_max_comp_tok, default_max_deg_delta, default_max_inline,
+    default_comp_fan_out, default_comp_prod_loc, default_context_size, default_diff_scout_conf,
+    default_diff_scout_max_lines, default_edition, default_esc_conf, default_fail_log,
+    default_fan_out, default_fit_target_mib, default_fn_args, default_fn_bools, default_fn_lines,
+    default_generic_loc, default_generic_stmts, default_lock_file, default_max_comp_tok,
+    default_max_deg_delta, default_max_diff_scout_slices, default_max_inline,
     default_max_input_tok, default_max_new_edges, default_max_slice_lines, default_max_slices,
     default_min_chars, default_min_slice_lines, default_min_str, default_mutex_fields,
     default_nesting, default_output_formats, default_packet_tokens, default_prod_loc,
@@ -421,6 +422,12 @@ pub struct SlmSidecarCfg {
     pub min_slice_lines: usize,
     #[serde(default = "default_max_slice_lines")]
     pub max_slice_lines: usize,
+    #[serde(default = "default_max_diff_scout_slices")]
+    pub max_diff_scout_slices: usize,
+    #[serde(default = "default_diff_scout_max_lines")]
+    pub diff_scout_max_lines: usize,
+    #[serde(default = "default_diff_scout_conf")]
+    pub diff_scout_confidence_threshold: f64,
     #[serde(default = "default_context_size")]
     pub context_size: usize,
     #[serde(default = "default_max_input_tok")]
@@ -612,6 +619,44 @@ max_slice_lines = 80
                 parse_rattle_gate_toml(bad).unwrap_err(),
                 PolicyError::InvalidPolicy(_)
             ));
+        }
+    }
+
+    #[test]
+    fn diff_scout_defaults_and_validation_bounds() {
+        use super::{SlmSidecarCfg, parse_rattle_gate_toml};
+        use crate::policy::PolicyError;
+
+        let defaults = SlmSidecarCfg::default();
+        assert_eq!(defaults.max_diff_scout_slices, 6);
+        assert_eq!(defaults.diff_scout_max_lines, 120);
+        assert!((defaults.diff_scout_confidence_threshold - 0.70).abs() < f64::EPSILON);
+
+        let disabled =
+            parse_rattle_gate_toml("[slm_sidecar]\nmax_diff_scout_slices = 0\n").unwrap();
+        assert_eq!(disabled.slm_sidecar().max_diff_scout_slices, 0);
+
+        let max_valid = parse_rattle_gate_toml(
+            "[slm_sidecar]\nmax_diff_scout_slices = 64\ndiff_scout_max_lines = 240\ndiff_scout_confidence_threshold = 1.0\n",
+        )
+        .unwrap();
+        assert_eq!(max_valid.slm_sidecar().max_diff_scout_slices, 64);
+        assert_eq!(max_valid.slm_sidecar().diff_scout_max_lines, 240);
+
+        for bad in [
+            "[slm_sidecar]\nmax_diff_scout_slices = 65\n",
+            "[slm_sidecar]\ndiff_scout_max_lines = 19\n",
+            "[slm_sidecar]\ndiff_scout_max_lines = 241\n",
+            "[slm_sidecar]\ndiff_scout_confidence_threshold = 0.0\n",
+            "[slm_sidecar]\ndiff_scout_confidence_threshold = 1.1\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_rattle_gate_toml(bad).unwrap_err(),
+                    PolicyError::InvalidPolicy(_)
+                ),
+                "case={bad}"
+            );
         }
     }
 }

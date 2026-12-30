@@ -1275,3 +1275,912 @@ fn v64_zero_config_shotgun_is_info_and_non_blocking() {
         archgate::policy::Severity::Warning
     );
 }
+
+#[test]
+fn v65_p1_struct_smell_order_independent_and_pub_crate_sprawl() {
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut mods = (0..10)
+        .map(|i| format!("pub mod m{i:02};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for i in 0..10 {
+        files.push((
+            format!("src/m{i:02}.rs"),
+            format!("pub fn f{i}() -> i32 {{ {i} }}\n"),
+        ));
+    }
+    mods.push_str("\npub mod a_methods;\npub mod b_methods;\npub mod z_host;\n");
+    files.push(("src/lib.rs".to_owned(), mods));
+    let a_body = (0..16)
+        .map(|i| format!("    pub(crate) fn set_a_{i}(&mut self, v: i32) {{ self.f{i} = v; }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let a_impl = format!("use crate::z_host::Host;\nimpl Host {{\n{a_body}\n}}\n");
+    let b_body = (0..16)
+        .map(|i| format!("    pub(crate) fn set_b_{i}(&mut self, v: i32) {{ self.g{i} = v; }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let b_impl = format!("use crate::z_host::Host;\nimpl Host {{\n{b_body}\n}}\n");
+    let host_fields = (0..16)
+        .map(|i| format!("    pub(crate) f{i}: i32,\n    pub(crate) g{i}: i32,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let bag_fields = (0..12)
+        .map(|i| format!("    pub(crate) p{i}: i32,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let z_host = format!(
+        "pub(crate) struct Host {{\n{host_fields}\n}}\npub(crate) struct PlainBag {{\n{bag_fields}\n}}\n"
+    );
+    files.push(("src/a_methods.rs".to_owned(), a_impl));
+    files.push(("src/b_methods.rs".to_owned(), b_impl));
+    files.push(("src/z_host.rs".to_owned(), z_host));
+    let file_slices: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let repo = make_temp_crate("v65_p1_struct_smell", &file_slices);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.as_deref().unwrap_or(&[]);
+    assert!(
+        signals.iter().any(|s| s.rule_id == "SIG-GOD-STRUCT-001"
+            && s.file == "src/z_host.rs"
+            && s.detail.starts_with("Host:")),
+        "expected SIG-GOD-STRUCT-001 on Host: {signals:?}"
+    );
+    assert!(
+        signals.iter().any(|s| s.rule_id == "SIG-ENCAP-LEAK-001"
+            && s.file == "src/z_host.rs"
+            && s.detail.starts_with("Host:")),
+        "expected SIG-ENCAP-LEAK-001 sprawl on Host: {signals:?}"
+    );
+    assert!(
+        !signals
+            .iter()
+            .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.detail.starts_with("PlainBag:")),
+        "PlainBag with 0 mut methods must not trigger sprawl: {signals:?}"
+    );
+}
+
+#[test]
+fn v65_p2_dead_public_config_field_and_anti_fp() {
+    let repo = make_temp_crate(
+        "v65_p2_dead_config",
+        &[(
+            "src/lib.rs",
+            r#"
+#[derive(Clone, Copy, Debug)]
+pub struct HostConfig {
+    pub width: u32,
+    pub height: u32,
+    pub logged_field: u32,
+    pub unused_cap: usize,
+}
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self { width: 800, height: 600, logged_field: 1, unused_cap: 256 }
+    }
+}
+pub struct FrameReport {
+    pub drawn: u32,
+    pub skipped: u32,
+    pub never_read_report: u32,
+}
+pub struct WirePayload {
+    pub id: u32,
+    pub kind: u32,
+    pub wire_unused: u32,
+}
+#[derive(Serialize)]
+pub struct SerializedCfg {
+    pub alpha: u32,
+    pub beta: u32,
+    pub gamma_unused: u32,
+}
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ProtoDoc {
+    #[prost(string, tag = "1")]
+    pub p_a: String,
+    #[prost(string, tag = "2")]
+    pub p_b: String,
+    #[prost(int32, tag = "3")]
+    pub p_encoding_unused: i32,
+}
+pub struct ExternalEvent {
+    pub ev_x: u32,
+    pub ev_y: u32,
+    pub ev_u1: u32,
+    pub ev_u2: u32,
+    pub ev_u3: u32,
+}
+pub struct Host {
+    cfg: HostConfig,
+}
+impl Host {
+    pub fn new(mut cfg: HostConfig) -> Self {
+        cfg.unused_cap = 10;
+        let _s = format!("{}", cfg.logged_field);
+        Self { cfg }
+    }
+    pub fn area(&self) -> u32 {
+        self.cfg.width * self.cfg.height
+    }
+    pub fn stats(&self) -> FrameReport {
+        FrameReport { drawn: self.cfg.width, skipped: self.cfg.height, never_read_report: 0 }
+    }
+    pub fn encode(&self) -> WirePayload {
+        WirePayload { id: self.cfg.width, kind: self.cfg.height, wire_unused: 0 }
+    }
+    pub fn use_wire(&self, s: SerializedCfg) -> u32 {
+        s.alpha + s.beta
+    }
+    pub fn use_proto(&self, p: ProtoDoc) -> usize {
+        p.p_a.len() + p.p_b.len()
+    }
+    pub fn dispatch_event(&self, ev: ExternalEvent) -> u32 {
+        ev.ev_x + ev.ev_y
+    }
+}
+"#,
+        )],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let dead: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "SIG-DEAD-CONFIG-FIELD-001")
+        .collect();
+    assert_eq!(
+        dead.len(),
+        1,
+        "expected only HostConfig.unused_cap: {dead:?}"
+    );
+    assert_eq!(dead[0].detail, "HostConfig.unused_cap");
+}
+
+#[test]
+fn v65_p3_cross_site_enum_partial_destructure_and_anti_fp() {
+    let repo = make_temp_crate(
+        "v65_p3_enum_partial",
+        &[
+            (
+                "src/lib.rs",
+                r"
+pub mod native;
+pub mod web;
+pub mod bounds;
+pub enum Command {
+    FillRect { rect: u32, color: u32 },
+    DrawImage { source: u32, src_rect: u32, dst_rect: u32, alpha: u32 },
+    PopClip,
+}
+",
+            ),
+            (
+                "src/native.rs",
+                r"
+use crate::Command;
+pub fn render_native(cmd: &Command) -> u32 {
+    match cmd {
+        Command::FillRect { rect, color } => rect + color,
+        Command::DrawImage { source, src_rect, dst_rect, alpha } => source + src_rect + dst_rect + alpha,
+        Command::PopClip => 0,
+    }
+}
+",
+            ),
+            (
+                "src/web.rs",
+                r"
+use crate::Command as C;
+pub fn render_web(cmd: &C) -> u32 {
+    match cmd {
+        C::FillRect { .. } => 1,
+        C::DrawImage { source, dst_rect, alpha, .. } => source + dst_rect + alpha,
+        C::PopClip => 0,
+    }
+}
+",
+            ),
+            (
+                "src/bounds.rs",
+                r"
+use crate::Command;
+pub fn cmd_bounds(cmd: &Command) -> u32 {
+    match cmd {
+        Command::DrawImage { dst_rect, .. } => *dst_rect,
+        Command::FillRect { rect, .. } => *rect,
+        Command::PopClip => 0,
+    }
+}
+pub fn cmd_explicit_ignore(cmd: &Command) -> u32 {
+    match cmd {
+        Command::DrawImage { source, src_rect: _, dst_rect, alpha } => source + dst_rect + alpha,
+        Command::FillRect { rect, color } => rect + color,
+        Command::PopClip => 0,
+    }
+}
+pub fn cmd_accessor_method(cmd: &Command) -> u32 {
+    let base = match cmd {
+        Command::DrawImage { source, dst_rect, alpha, .. } => source + dst_rect + alpha,
+        Command::FillRect { rect, color } => rect + color,
+        Command::PopClip => 0,
+    };
+    base + cmd.src_rect()
+}
+pub fn cmd_self_rename_alias(cmd: &Command) -> u32 {
+    use crate::Command::{self as C2};
+    match cmd {
+        C2::FillRect { .. } => 1,
+        C2::DrawImage { source, dst_rect, alpha, .. } => source + dst_rect + alpha,
+        C2::PopClip => 0,
+    }
+}
+",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let mut hits: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "SIG-PARTIAL-DESTRUCTURE-001")
+        .collect();
+    hits.sort_by_key(|s| (s.file.as_str(), s.line));
+    assert_eq!(
+        hits.len(),
+        2,
+        "expected web.rs + self-rename alias DrawImage only: {hits:?}"
+    );
+    assert_eq!(hits[0].file, "src/bounds.rs");
+    assert!(
+        hits[0].detail.contains("src_rect"),
+        "detail={}",
+        hits[0].detail
+    );
+    assert_eq!(hits[1].file, "src/web.rs");
+    assert!(
+        hits[1].detail.contains("src_rect"),
+        "detail={}",
+        hits[1].detail
+    );
+}
+
+#[test]
+fn v65_p4_hollow_inherent_method_and_anti_fp() {
+    let repo = make_temp_crate(
+        "v65_p4_hollow_method",
+        &[(
+            "src/lib.rs",
+            r#"
+pub struct Router {
+    pub scale: f32,
+}
+pub trait SomeTrait {
+    fn trait_zero(&self) -> f32;
+}
+impl SomeTrait for Router {
+    fn trait_zero(&self) -> f32 { 0.0 }
+}
+impl Router {
+    fn origin(&self) -> (f32, f32) { (0.0, 0.0) }
+    pub(crate) fn map_pt(&self, x: f32, y: f32) -> Option<(f32, f32)> { Some((x, y)) }
+    pub fn api_default(&self) -> (f32, f32) { (0.0, 0.0) }
+    #[cfg(not(target_os = "macos"))]
+    fn platform_zero(&self) -> f32 { 0.0 }
+    fn compute(&self, x: f32) -> f32 { x + 1.0 }
+    fn uses_self(&self) -> f32 { self.scale }
+}
+"#,
+        )],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let mut hits: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "SIG-HOLLOW-METHOD-001")
+        .map(|s| s.detail.as_str())
+        .collect();
+    hits.sort_unstable();
+    assert_eq!(hits, vec!["Router::map_pt", "Router::origin"]);
+}
+
+#[test]
+fn v65_r2_dead_config_typed_reads_cross_crate_and_exact_attrs() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/cfg\", \"crates/engine\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/cfg/Cargo.toml",
+        "[package]\nname = \"cfg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/engine/Cargo.toml",
+        "[package]\nname = \"engine\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ncfg = { path = \"../cfg\" }\n",
+    );
+    write_file(
+        dir.path(),
+        "crates/cfg/src/lib.rs",
+        r#"
+pub mod a {
+    pub struct DupCfg { pub a1: u32, pub a2: u32, pub a_dead: u32 }
+    pub fn use_a(c: DupCfg) -> u32 { c.a1 + c.a2 }
+}
+pub mod b {
+    pub struct DupCfg { pub b1: u32, pub b2: u32, pub b_dead: u32 }
+    pub fn make_b() -> DupCfg { DupCfg { b1: 1, b2: 2, b_dead: 3 } }
+}
+pub struct EngineConfig { pub width: u32, pub height: u32, pub timeout_ms: u32 }
+pub struct UnusedCfg { pub id: u32, pub name: u32, pub dead_unused: u32 }
+pub struct User { pub id: u32, pub name: u32 }
+#[derive(MyCustomParser)]
+pub struct CustomParserCfg { pub c1: u32, pub c2: u32, pub c_dead: u32 }
+#[doc(alias = "hidden")]
+pub struct AliasDocCfg { pub d1: u32, pub d2: u32, pub d_dead: u32 }
+#[cfg_attr(feature = "serde", derive(Serialize))]
+pub struct FeatureWireCfg { pub w1: u32, pub w2: u32, pub w_unused: u32 }
+pub fn consume_same(
+    _u: UnusedCfg,
+    user: User,
+    p: CustomParserCfg,
+    a: AliasDocCfg,
+    w: FeatureWireCfg,
+) -> u32 {
+    user.id + user.name + p.c1 + p.c2 + a.d1 + a.d2 + w.w1 + w.w2
+}
+"#,
+    );
+    write_file(
+        dir.path(),
+        "crates/engine/src/lib.rs",
+        r"
+use cfg::EngineConfig;
+pub struct HttpClient { pub timeout_ms: u32 }
+pub fn run(c: EngineConfig, client: HttpClient) -> u32 {
+    c.width + c.height + client.timeout_ms
+}
+",
+    );
+    let paths = WorkspacePaths::new(dir.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let mut dead: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "SIG-DEAD-CONFIG-FIELD-001")
+        .map(|s| s.detail.as_str())
+        .collect();
+    dead.sort_unstable();
+    assert_eq!(
+        dead,
+        vec![
+            "AliasDocCfg.d_dead",
+            "CustomParserCfg.c_dead",
+            "DupCfg.a_dead",
+            "EngineConfig.timeout_ms",
+        ],
+        "unexpected dead config fields: {dead:?}"
+    );
+}
+
+#[test]
+fn v65_r2_enum_partial_scoping_shadowing_and_same_file_peers() {
+    let repo = make_temp_crate(
+        "v65_r2_enum_scope",
+        &[
+            (
+                "src/lib.rs",
+                r"
+pub mod same_file;
+pub mod scoped_alias;
+pub enum Cmd {
+    Draw { a: u32, b: u32, c: u32 },
+    Noop,
+}
+pub enum Other {
+    Draw { a: u32, b: u32, c: u32 },
+    Idle,
+}
+",
+            ),
+            (
+                "src/same_file.rs",
+                r"
+use crate::Cmd;
+pub fn render_full(cmd: &Cmd) -> u32 {
+    match cmd {
+        Cmd::Draw { a, b, c } => a + b + c,
+        Cmd::Noop => 0,
+    }
+}
+pub fn render_cross_arm_masked(cmd: &Cmd) -> u32 {
+    match cmd {
+        Cmd::Draw { a, b, .. } => a + b,
+        Cmd::Noop => cmd.c(),
+    }
+}
+pub fn render_shadowed_post(cmd: &Cmd, other: &Cmd) -> u32 {
+    let v = match cmd {
+        Cmd::Draw { a, b, .. } => a + b,
+        Cmd::Noop => 0,
+    };
+    let cmd = other;
+    v + cmd.c()
+}
+",
+            ),
+            (
+                "src/scoped_alias.rs",
+                r"
+pub mod mod_a {
+    use crate::Cmd as C;
+    pub fn full_a(c: &C) -> u32 {
+        match c { C::Draw { a, b, c } => a + b + c, C::Noop => 0 }
+    }
+}
+pub mod mod_b {
+    use crate::Other as C;
+    pub fn partial_b(c: &C) -> u32 {
+        match c { C::Draw { a, b, .. } => a + b, C::Idle => 0 }
+    }
+}
+pub mod lower_prefix {
+    pub struct Draw { pub a: u32, pub b: u32, pub c: u32 }
+    pub mod sub {
+        pub fn f(d: &super::Draw) -> u32 {
+            match d { super::Draw { a, b, .. } => a + b }
+        }
+    }
+}
+",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let mut hits: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "SIG-PARTIAL-DESTRUCTURE-001")
+        .map(|s| (s.file.as_str(), s.detail.as_str()))
+        .collect();
+    hits.sort_unstable();
+    assert_eq!(
+        hits,
+        vec![
+            ("src/same_file.rs", "Cmd::Draw missing c"),
+            ("src/same_file.rs", "Cmd::Draw missing c"),
+        ],
+        "expected exactly the 2 same_file.rs Cmd::Draw omissions: {hits:?}"
+    );
+}
+
+#[test]
+fn v65_r2_struct_smell_and_hollow_method_mod_isolation() {
+    let repo = make_temp_crate(
+        "v65_r2_mod_iso",
+        &[
+            (
+                "src/lib.rs",
+                r"
+pub mod a;
+pub mod b;
+#[cfg(unix)]
+pub mod platform_stub;
+",
+            ),
+            (
+                "src/a.rs",
+                r"
+pub struct State { pub x: i32 }
+impl State {
+    fn origin(&self) -> (f32, f32) { (0.0, 0.0) }
+    fn mixed(&mut self, v: f32) -> Option<(f32, f32)> { Some((v, 0.0)) }
+}
+pub struct Host {
+    pub f0: i32, pub f1: i32, pub f2: i32, pub f3: i32, pub f4: i32,
+    pub f5: i32, pub f6: i32, pub f7: i32, pub f8: i32, pub f9: i32,
+}
+impl Host {
+    fn m0(&mut self) { self.f0 = 1; }
+    fn m1(&mut self) { self.f0 = 2; }
+}
+",
+            ),
+            (
+                "src/b.rs",
+                r"
+pub struct State { pub y: i32 }
+impl State {
+    fn origin(&self) -> (f32, f32) { (0.0, 0.0) }
+}
+pub struct Host { pub f1: i32 }
+impl Host {
+    fn n0(&mut self) { self.f1 = 1; }
+}
+",
+            ),
+            (
+                "src/platform_stub.rs",
+                r"
+pub struct Stub;
+impl Stub {
+    fn zero(&self) -> f32 { 0.0 }
+}
+",
+            ),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.as_deref().unwrap_or(&[]);
+    let mut hollow: Vec<_> = signals
+        .iter()
+        .filter(|s| s.rule_id == "SIG-HOLLOW-METHOD-001")
+        .map(|s| {
+            (
+                s.file.as_str(),
+                s.detail.as_str(),
+                s.message.contains("&mut self"),
+            )
+        })
+        .collect();
+    hollow.sort_unstable();
+    assert_eq!(
+        hollow,
+        vec![
+            ("src/a.rs", "State::mixed", true),
+            ("src/a.rs", "State::origin", false),
+            ("src/b.rs", "State::origin", false),
+        ],
+        "expected isolated hollow hits and no cfg-mod FP: {hollow:?}"
+    );
+    assert!(
+        !signals.iter().any(|s| s.rule_id == "SIG-GOD-STRUCT-001"),
+        "mod a::Host and mod b::Host must not merge into a god struct: {signals:?}"
+    );
+}
+
+#[test]
+fn v65_r3_child_reexport_transitive_output_and_repr_c() {
+    use std::fmt::Write as _;
+
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            r"
+pub mod window_loop;
+pub mod output;
+pub mod gpu;
+pub mod m0; pub mod m1; pub mod m2; pub mod m3; pub mod m4;
+pub mod m5; pub mod m6; pub mod m7; pub mod m8;
+"
+            .to_owned(),
+        ),
+        (
+            "src/window_loop.rs".to_owned(),
+            r"
+pub mod host;
+pub(crate) use host::Host;
+impl Host {
+    pub fn touch_b(&mut self) { self.f1 = 2; }
+}
+"
+            .to_owned(),
+        ),
+        (
+            "src/window_loop/host.rs".to_owned(),
+            r"
+pub struct Host {
+    pub f0: i32, pub f1: i32, pub f2: i32, pub f3: i32, pub f4: i32,
+    pub f5: i32, pub f6: i32, pub f7: i32, pub f8: i32, pub f9: i32,
+}
+impl Host {
+    pub fn touch_a(&mut self) { self.f0 = 1; }
+}
+"
+            .to_owned(),
+        ),
+        (
+            "src/output.rs".to_owned(),
+            r"
+pub enum OutStatus { Loaded(OuterOut), Empty }
+pub struct OuterOut { pub docs: Vec<InnerOut> }
+pub struct InnerOut { pub a: i32, pub b: i32, pub unused_meta: i32 }
+pub fn load() -> Result<OutStatus, ()> { Err(()) }
+pub fn inspect_inner(d: &InnerOut) -> i32 { d.a + d.b }
+
+pub struct CbEvent { pub x: f32, pub y: f32, pub extra_dx: f32 }
+pub struct CbEvent2 { pub p: f32, pub q: f32, pub extra_dy: f32 }
+pub struct CbWrap(pub std::rc::Rc<dyn Fn(CbEvent2)>);
+pub fn on_ev(cb: impl Fn(CbEvent)) { let _ = cb; }
+pub fn read_cb1(e: &CbEvent) -> f32 { e.x + e.y }
+pub fn read_cb2(e: &CbEvent2) -> f32 { e.p + e.q }
+
+pub struct InputCfg { pub w: usize, pub h: usize, pub dead_cap: usize }
+pub fn apply(c: InputCfg) -> usize { c.w + c.h }
+"
+            .to_owned(),
+        ),
+        (
+            "src/gpu.rs".to_owned(),
+            r"
+#[repr(C)]
+pub struct GpuQuad {
+    pub a0: f32, pub a1: f32, pub a2: f32, pub a3: f32, pub a4: f32,
+    pub a5: f32, pub a6: f32, pub a7: f32, pub a8: f32, pub a9: f32,
+    pub a10: f32, pub a11: f32, pub a12: f32, pub a13: f32,
+}
+impl GpuQuad {
+    pub fn m1(&mut self) { self.a0 = 1.0; }
+    pub fn m2(&mut self) { self.a0 = 2.0; }
+    pub fn m3(&mut self) { self.a0 = 3.0; }
+}
+"
+            .to_owned(),
+        ),
+    ];
+    for i in 0..9 {
+        let mut src = String::new();
+        writeln!(src, "pub fn f_{i}() -> usize {{ {i} }}").unwrap();
+        files.push((format!("src/m{i}.rs"), src));
+    }
+    let file_refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let repo = make_temp_crate("v65_r3_fixes", &file_refs);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.as_deref().unwrap_or(&[]);
+    let host_god = signals
+        .iter()
+        .find(|s| s.rule_id == "SIG-GOD-STRUCT-001" && s.file == "src/window_loop/host.rs");
+    assert!(
+        host_god.is_some_and(|s| s.detail == "Host:10f/2m" && s.message.contains("2 disjoint")),
+        "expected child-reexport impl merge on Host: {signals:?}"
+    );
+    let dead_cfg: Vec<_> = signals
+        .iter()
+        .filter(|s| s.rule_id == "SIG-DEAD-CONFIG-FIELD-001")
+        .map(|s| s.detail.as_str())
+        .collect();
+    assert_eq!(
+        dead_cfg,
+        vec!["InputCfg.dead_cap"],
+        "expected only InputCfg.dead_cap (transitive output & callbacks exempt): {dead_cfg:?}"
+    );
+    assert!(
+        !signals
+            .iter()
+            .any(|s| { s.rule_id == "SIG-ENCAP-LEAK-001" && s.detail.starts_with("GpuQuad:") }),
+        "expected #[repr(C)] GpuQuad to be exempt from SIG-ENCAP-LEAK-001: {signals:?}"
+    );
+}
+
+#[test]
+fn v65_r4_adversarial_round2_counterexamples() {
+    use std::fmt::Write as _;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_src = tmp.path().join("crates/cfg/src");
+    let app_src = tmp.path().join("crates/app/src");
+    std::fs::create_dir_all(&cfg_src).unwrap();
+    std::fs::create_dir_all(&app_src).unwrap();
+    let files: [(&str, &str); 11] = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/cfg\", \"crates/app\"]\nresolver = \"2\"\n",
+        ),
+        (
+            "crates/cfg/Cargo.toml",
+            "[package]\nname = \"cfg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crates/cfg/src/lib.rs",
+            "pub struct Config { pub a: u32, pub b: u32, pub dead: u32 }\npub fn use_cfg(c: Config) -> u32 { c.a + c.b }\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "pub mod cfg;\npub mod inline_iso;\npub mod callbacks;\npub mod attrs;\npub mod self_ty;\npub mod shadowing;\npub mod gated;\npub mod m0; pub mod m1; pub mod m2; pub mod m3; pub mod m4; pub mod m5;\npub fn run(c: cfg::Config) -> u32 { c.a + c.b + c.dead }\n",
+        ),
+        (
+            "crates/app/src/cfg.rs",
+            "pub struct Config { pub a: u32, pub b: u32, pub dead: u32 }\n",
+        ),
+        (
+            "crates/app/src/inline_iso.rs",
+            "pub mod a { pub struct IsoCfg { pub x: u32, pub y: u32, pub z: u32 } }\nuse crate::inline_iso::a::IsoCfg;\npub mod b {\n    pub struct IsoCfg { pub x: u32, pub y: u32, pub z: u32 }\n    pub fn use_b(c: IsoCfg) -> u32 { c.x + c.y }\n}\npub fn touch_a(c: IsoCfg) -> u32 { c.x + c.y + c.z }\n",
+        ),
+        (
+            "crates/app/src/callbacks.rs",
+            "pub struct CbRef { pub x: u32, pub y: u32, pub extra: u32 }\npub struct CbMut { pub x: u32, pub y: u32, pub extra: u32 }\npub struct CbFnPtr { pub x: u32, pub y: u32, pub extra: u32 }\npub struct CbGen { pub x: u32, pub y: u32, pub extra: u32 }\npub struct CbWhere { pub x: u32, pub y: u32, pub extra: u32 }\npub fn on_ref(f: impl Fn(&CbRef)) { let _ = f; }\npub fn on_mut(f: Box<dyn FnMut(&mut CbMut)>) { let _ = f; }\npub fn on_ptr(f: extern \"C\" fn(&CbFnPtr)) { let _ = f; }\npub fn on_gen<F: Fn(&CbGen)>(f: F) { let _ = f; }\npub fn on_where<F>(f: F) where F: Fn(&CbWhere) { let _ = f; }\npub fn r1(e: &CbRef) -> u32 { e.x + e.y }\npub fn r2(e: &CbMut) -> u32 { e.x + e.y }\npub fn r3(e: &CbFnPtr) -> u32 { e.x + e.y }\npub fn r4(e: &CbGen) -> u32 { e.x + e.y }\npub fn r5(e: &CbWhere) -> u32 { e.x + e.y }\n",
+        ),
+        (
+            "crates/app/src/attrs.rs",
+            "#[repr(align(16), C)]\npub struct AlignedGpu { pub a0: f32, pub a1: f32, pub a2: f32, pub a3: f32, pub a4: f32, pub a5: f32, pub a6: f32, pub a7: f32, pub a8: f32, pub a9: f32, pub a10: f32, pub a11: f32, pub a12: f32, pub a13: f32 }\nimpl AlignedGpu { pub fn m1(&mut self) { self.a0 = 1.0; } pub fn m2(&mut self) { self.a0 = 2.0; } pub fn m3(&mut self) { self.a0 = 3.0; } }\n#[doc(alias(\"old\"), hidden)]\npub struct HiddenCfg { pub x: u32, pub y: u32, pub dead: u32 }\npub fn use_hidden(h: HiddenCfg) -> u32 { h.x + h.y }\n",
+        ),
+        (
+            "crates/app/src/self_ty.rs",
+            "pub struct HostCfg { pub a: u32, pub b: u32, pub c: u32 }\nimpl HostCfg { pub fn apply(&self, other: &Self) -> u32 { self.a + self.b + other.c } }\npub fn use_host(h: HostCfg) -> u32 { h.a + h.b }\npub enum Cmd { Draw { a: u32, b: u32, c: u32 }, Noop }\nimpl Cmd { pub fn c(&self) -> u32 { 0 } pub fn run_self(&self) -> u32 { match self { Self::Draw { a, b, .. } => a + b, Self::Noop => 0 } } }\npub fn peer_draw(cmd: Cmd) -> u32 { match cmd { Cmd::Draw { a, b, c } => a + b + c, Cmd::Noop => 0 } }\n",
+        ),
+        (
+            "crates/app/src/shadowing.rs",
+            "use crate::self_ty::Cmd;\npub struct EngineCfg { pub w: u32, pub h: u32, pub dead_ms: u32 }\npub struct Client { pub dead_ms: u32 }\npub fn use_eng(e: EngineCfg, clients: Vec<Client>, opt: Option<Client>) -> u32 { let mut s = e.w + e.h; for e in clients { s += e.dead_ms; } if let Some(e) = opt { s += e.dead_ms; } s }\npub fn rebound_match(cmd: Cmd, other: Cmd) -> u32 { let cmd = match cmd { Cmd::Draw { a, b, .. } => { let _ = (a, b); other } Cmd::Noop => other }; cmd.c() }\n",
+        ),
+    ];
+    for (rel, body) in files {
+        std::fs::write(tmp.path().join(rel), body).unwrap();
+    }
+    std::fs::write(
+        app_src.join("gated.rs"),
+        "#![cfg(unix)]\npub struct UnixCfg { pub a: u32, pub b: u32, pub dead: u32 }\npub fn use_unix(c: UnixCfg) -> u32 { c.a + c.b }\nimpl UnixCfg { fn zero(&self) -> u32 { 0 } }\n",
+    )
+    .unwrap();
+    for i in 0..6 {
+        let mut src = String::new();
+        writeln!(src, "pub fn f_{i}() -> usize {{ {i} }}").unwrap();
+        std::fs::write(app_src.join(format!("m{i}.rs")), src).unwrap();
+    }
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let signals = res.report.signals.as_deref().unwrap_or(&[]);
+    let mut dead_cfg: Vec<_> = signals
+        .iter()
+        .filter(|s| s.rule_id == "SIG-DEAD-CONFIG-FIELD-001")
+        .map(|s| (s.file.as_str(), s.line, s.detail.as_str()))
+        .collect();
+    dead_cfg.sort_unstable();
+    assert_eq!(
+        dead_cfg,
+        vec![
+            ("crates/app/src/inline_iso.rs", 4, "IsoCfg.z"),
+            ("crates/app/src/shadowing.rs", 2, "EngineCfg.dead_ms"),
+            ("crates/cfg/src/lib.rs", 1, "Config.dead"),
+        ],
+        "unexpected SIG-DEAD-CONFIG-FIELD-001 hits: {dead_cfg:?}"
+    );
+    assert!(
+        !signals
+            .iter()
+            .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.detail.starts_with("AlignedGpu:")),
+        "expected #[repr(align(16), C)] AlignedGpu exempt: {signals:?}"
+    );
+    assert!(
+        !signals
+            .iter()
+            .any(|s| s.rule_id == "SIG-HOLLOW-METHOD-001" && s.file.ends_with("gated.rs")),
+        "expected #![cfg(unix)] file exempt from hollow method: {signals:?}"
+    );
+    let mut part: Vec<_> = signals
+        .iter()
+        .filter(|s| s.rule_id == "SIG-PARTIAL-DESTRUCTURE-001")
+        .map(|s| (s.file.as_str(), s.detail.as_str()))
+        .collect();
+    part.sort_unstable();
+    assert_eq!(
+        part,
+        vec![
+            ("crates/app/src/self_ty.rs", "Cmd::Draw missing c"),
+            ("crates/app/src/shadowing.rs", "Cmd::Draw missing c"),
+        ],
+        "expected Self::Draw and rebound match Cmd::Draw omissions: {part:?}"
+    );
+}

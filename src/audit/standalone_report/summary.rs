@@ -241,22 +241,40 @@ pub(super) fn run_optional_slm_pass(
         };
     }
     let prod_files = collect_prod_rs_files(input.graph);
-    let empty_diffs = BTreeMap::new();
+    let diff_lines = input
+        .ctx
+        .vcs
+        .changed_lines_by_file_since(input.paths, "HEAD", &prod_files)
+        .unwrap_or_default();
     let bundle = collect_slm_candidates_and_context(&PacketCollectInput {
         paths: input.paths,
         cfg: input.cfg,
         graph: input.graph,
         pkg_map: input.pkg_map,
         target_files: &prod_files,
-        diff_lines_by_file: &empty_diffs,
+        diff_lines_by_file: &diff_lines,
         scip_lookup: input.scip_lookup,
     });
-    let cap = input
-        .opts
-        .max_slm_slices
-        .max(1)
+    let max_total = input.opts.max_slm_slices.max(1);
+    let scout_take = input
+        .cfg
+        .slm_sidecar()
+        .max_diff_scout_slices
+        .min(max_total)
+        .min(bundle.diff_scout_candidates.len());
+    let rest_take = max_total
+        .saturating_sub(scout_take)
         .min(bundle.candidates.len());
-    let batch = bundle.candidates.get(..cap).unwrap_or(&[]);
+    let mut batch_vec = Vec::with_capacity(scout_take + rest_take);
+    batch_vec.extend(
+        bundle
+            .diff_scout_candidates
+            .iter()
+            .take(scout_take)
+            .cloned(),
+    );
+    batch_vec.extend(bundle.candidates.iter().take(rest_take).cloned());
+    let batch = batch_vec.as_slice();
     if batch.is_empty() {
         return SlmReviewOutcome {
             status: "PASSED (xhigh, 0 candidates)".to_owned(),
@@ -265,7 +283,7 @@ pub(super) fn run_optional_slm_pass(
         };
     }
     let mut slm_cfg = input.cfg.slm_sidecar().clone();
-    slm_cfg.max_slices_per_audit = input.opts.max_slm_slices.max(1);
+    slm_cfg.max_slices_per_audit = max_total;
     triage_batch_outcome(
         &input.paths.root,
         &slm_cfg,

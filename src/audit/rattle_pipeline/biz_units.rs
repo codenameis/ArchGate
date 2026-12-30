@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use proc_macro2::{TokenStream, TokenTree};
@@ -6,7 +7,9 @@ use syn::visit::{self, Visit};
 use syn::{BinOp, Block, ExprBinary, ExprMethodCall, ExprPath, ExprUnary, Item, Lit, UnOp};
 
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
-use crate::graph::slice_facts::{StaticFacts, extract_fn_static_facts};
+use crate::graph::slice_facts::{
+    NumberedCodeSlice, StaticFacts, extract_fn_static_facts_with_callees,
+};
 
 use super::super::frontier_packet::BusinessLogicUnit;
 
@@ -20,6 +23,80 @@ const MAX_MATH_METHODS_LISTED: usize = 3;
 const SIG_ARITH: &str = "formula:arithmetic_or_sign";
 const SIG_CMP: &str = "formula:boundary_comparison";
 const SIG_CONST: &str = "formula:numeric_const_change";
+const SIG_CONCURRENCY: &str = "concurrency:lock_or_epoch";
+const SIG_SHORTCIRCUIT_TAKE: &str = "state:shortcircuit_or_take";
+const SIG_CLONED_WRAPPER: &str = "ownership:cloned_wrapper";
+const SIG_MUT_UPDATE: &str = "state:mut_update";
+const DEFAULT_SCOUT_MAX_LINES: usize = 120;
+
+const CONCURRENCY_KEYWORDS: [&str; 7] = [
+    "lock",
+    "mutex",
+    "rwlock",
+    "borrow_mut",
+    "epoch",
+    "atomic",
+    "fence",
+];
+
+pub(super) struct CollectedBizUnit {
+    unit: BusinessLogicUnit,
+    facts: StaticFacts,
+    focus_reasons: Vec<String>,
+    referenced_callees: Vec<String>,
+    scout_slice: NumberedCodeSlice,
+    target_line: usize,
+    risk_score: u8,
+}
+
+impl CollectedBizUnit {
+    pub(super) fn enclosing_fn(&self) -> &str {
+        &self.facts.enclosing_fn
+    }
+
+    pub(super) fn referenced_callees(&self) -> &[String] {
+        &self.referenced_callees
+    }
+
+    pub(super) const fn scout_span(&self) -> (usize, usize) {
+        (self.scout_slice.start_line, self.scout_slice.end_line)
+    }
+
+    pub(super) const fn risk_score(&self) -> u8 {
+        self.risk_score
+    }
+
+    pub(super) const fn target_line(&self) -> usize {
+        self.target_line
+    }
+
+    pub(super) fn set_callee_signatures(&mut self, sigs: Vec<String>) {
+        if !sigs.is_empty() {
+            self.facts.callee_signatures = sigs;
+        }
+    }
+
+    pub(super) fn to_scout_candidate(
+        &self,
+        request_id: String,
+    ) -> crate::graph::slice_facts::SlmSliceCandidate {
+        let kind = crate::graph::slice_facts::SlmTaskKind::DiffLogicAndInvariantScout;
+        crate::graph::slice_facts::SlmSliceCandidate {
+            request_id,
+            task_kind: kind,
+            candidate_rule_id: kind.candidate_rule_id().to_owned(),
+            target_line: self.target_line,
+            static_facts: self.facts.clone(),
+            code_slice: self.scout_slice.clone(),
+            referenced_callees: self.referenced_callees.clone(),
+            in_diff: true,
+        }
+    }
+
+    pub(super) fn into_unit_and_meta(self) -> (BusinessLogicUnit, (StaticFacts, Vec<String>)) {
+        (self.unit, (self.facts, self.focus_reasons))
+    }
+}
 
 fn is_math_method(name: &str) -> bool {
     const LIST: &str = concat!(
@@ -58,6 +135,60 @@ struct ProdFnSpan<'a> {
     name: String,
     span: (usize, usize),
     block: &'a Block,
+    is_drop_impl: bool,
+}
+
+#[derive(Default)]
+struct RiskVisitor {
+    signals: BTreeSet<&'static str>,
+    take_or_swap_count: usize,
+    shortcircuit_depth: usize,
+}
+
+impl RiskVisitor {
+    fn check_ident(&mut self, ident: &str) {
+        let lower = ident.to_ascii_lowercase();
+        if CONCURRENCY_KEYWORDS.iter().any(|k| lower.contains(k)) {
+            self.signals.insert(SIG_CONCURRENCY);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for RiskVisitor {
+    fn visit_item(&mut self, _: &'ast Item) {}
+
+    fn visit_expr_path(&mut self, n: &'ast ExprPath) {
+        for seg in &n.path.segments {
+            self.check_ident(&seg.ident.to_string());
+        }
+        visit::visit_expr_path(self, n);
+    }
+
+    fn visit_expr_binary(&mut self, n: &'ast ExprBinary) {
+        let short_circuit = matches!(n.op, BinOp::Or(_) | BinOp::And(_));
+        if short_circuit {
+            self.shortcircuit_depth += 1;
+        }
+        visit::visit_expr_binary(self, n);
+        if short_circuit {
+            self.shortcircuit_depth -= 1;
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, n: &'ast ExprMethodCall) {
+        let m = n.method.to_string();
+        self.check_ident(&m);
+        if matches!(m.as_str(), "take" | "replace" | "swap") {
+            self.take_or_swap_count += 1;
+            if m == "take" && self.shortcircuit_depth > 0 {
+                self.signals.insert(SIG_SHORTCIRCUIT_TAKE);
+            }
+        }
+        if m == "clone" || m.ends_with("_cloned") {
+            self.signals.insert(SIG_CLONED_WRAPPER);
+        }
+        visit::visit_expr_method_call(self, n);
+    }
 }
 
 #[derive(Default)]
@@ -126,38 +257,57 @@ pub(super) fn collect_file_biz_units(
     biz_units: &mut Vec<BusinessLogicUnit>,
     biz_meta: &mut Vec<(StaticFacts, Vec<String>)>,
 ) {
+    for item in collect_file_biz_units_rich(req, DEFAULT_SCOUT_MAX_LINES) {
+        biz_units.push(item.unit);
+        biz_meta.push((item.facts, item.focus_reasons));
+    }
+}
+
+pub(super) fn collect_file_biz_units_rich(
+    req: &FileBizUnitsReq<'_>,
+    scout_max_lines: usize,
+) -> Vec<CollectedBizUnit> {
     let lines: Vec<&str> = req.src.lines().collect();
     if lines.is_empty() || req.diff_lines.is_empty() {
-        return;
+        return Vec::new();
     }
-    let fallback = |reasons: Vec<String>,
-                    units: &mut Vec<BusinessLogicUnit>,
-                    meta: &mut Vec<(StaticFacts, Vec<String>)>| {
-        if let (Some(&first), Some(&last)) = (req.diff_lines.first(), req.diff_lines.last()) {
-            let start = first.saturating_sub(3).max(1);
-            let end = (last + 3)
-                .min(lines.len())
-                .min(start + MAX_FALLBACK_LINES - 1);
-            if let Some((u, f)) = make_unit(
-                req,
-                &lines,
-                UnitSpan {
-                    slice_start: start,
-                    slice_end: end,
-                    fact_start: first,
-                    fact_end: last,
-                },
-                req.rel.to_owned(),
-                Vec::new(),
-            ) {
-                units.push(u);
-                meta.push((f, reasons));
-            }
-        }
+    let scout_cap = scout_max_lines.max(20);
+    let fallback = |reasons: Vec<String>| -> Vec<CollectedBizUnit> {
+        let Some((&first, &last)) = req.diff_lines.first().zip(req.diff_lines.last()) else {
+            return Vec::new();
+        };
+        let start = first.saturating_sub(3).max(1);
+        let end = (last + 3)
+            .min(lines.len())
+            .min(start + MAX_FALLBACK_LINES - 1);
+        let Some((unit, facts, callees)) = make_unit(
+            req,
+            &lines,
+            UnitSpan {
+                slice_start: start,
+                slice_end: end,
+                fact_start: first,
+                fact_end: last,
+            },
+            req.rel.to_owned(),
+            Vec::new(),
+        ) else {
+            return Vec::new();
+        };
+        let scout_slice = build_marked_slice(req.rel, &lines, (start, end), req.diff_lines);
+        let risk_score = u8::from(!reasons.is_empty());
+        vec![CollectedBizUnit {
+            unit,
+            facts,
+            focus_reasons: reasons,
+            referenced_callees: callees,
+            scout_slice,
+            target_line: first,
+            risk_score,
+        }]
     };
     let Ok(ast) = syn::parse_file(req.src) else {
-        fallback(Vec::new(), biz_units, biz_meta);
-        return;
+        return fallback(Vec::new());
     };
     let mut inline_tests = Vec::new();
     collect_test_entries(&ast.items, &lines, &mut inline_tests);
@@ -169,19 +319,26 @@ pub(super) fn collect_file_biz_units(
         } else {
             Vec::new()
         };
-        fallback(reasons, biz_units, biz_meta);
-        return;
+        return fallback(reasons);
     }
-    let mut collected: Vec<_> = fns
+    let mut collected: Vec<(usize, CollectedBizUnit)> = fns
         .into_iter()
         .filter_map(|f| {
-            let slice = slice_window(f.span.0, f.span.1, req.diff_lines, lines.len());
+            let slice = slice_window_cap(
+                f.span.0,
+                f.span.1,
+                req.diff_lines,
+                lines.len(),
+                MAX_BIZ_UNIT_LINES,
+            );
+            let scout_span =
+                slice_window_cap(f.span.0, f.span.1, req.diff_lines, lines.len(), scout_cap);
             let sym = f.owner.map_or_else(
                 || format!("{}::{}", req.rel, f.name),
                 |ty| format!("{}::{ty}::{}", req.rel, f.name),
             );
             let asserts = pair_assertions(&f.name, &inline_tests, req.workspace_test_entries);
-            let (unit, facts) = make_unit(
+            let (unit, facts, referenced_callees) = make_unit(
                 req,
                 &lines,
                 UnitSpan {
@@ -193,13 +350,63 @@ pub(super) fn collect_file_biz_units(
                 sym,
                 asserts,
             )?;
-            Some((slice.0, unit, facts, detect_formula_focus_reasons(f.block)))
+            let (focus_reasons, risk_score) =
+                detect_focus_and_risk(f.block, &facts, f.is_drop_impl);
+            let target_line = req
+                .diff_lines
+                .range(f.span.0..=f.span.1)
+                .next()
+                .copied()
+                .unwrap_or(f.span.0);
+            let scout_slice = build_marked_slice(req.rel, &lines, scout_span, req.diff_lines);
+            Some((
+                slice.0,
+                CollectedBizUnit {
+                    unit,
+                    facts,
+                    focus_reasons,
+                    referenced_callees,
+                    scout_slice,
+                    target_line,
+                    risk_score,
+                },
+            ))
         })
         .collect();
-    collected.sort_by_key(|(start, _, _, focus)| (focus.is_empty(), *start));
-    for (_, unit, facts, focus) in collected.into_iter().take(MAX_BIZ_UNITS_PER_FILE) {
-        biz_units.push(unit);
-        biz_meta.push((facts, focus));
+    collected.sort_by_key(|(start, item)| (Reverse(item.risk_score), *start));
+    collected
+        .into_iter()
+        .take(MAX_BIZ_UNITS_PER_FILE)
+        .map(|(_, item)| item)
+        .collect()
+}
+
+fn build_marked_slice(
+    rel: &str,
+    lines: &[&str],
+    span: (usize, usize),
+    diff_lines: &BTreeSet<usize>,
+) -> NumberedCodeSlice {
+    let start_line = span.0.max(1);
+    let end_line = span.1.min(lines.len()).max(start_line);
+    let numbered: Vec<String> = lines
+        .get(start_line.saturating_sub(1)..end_line)
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .map(|(idx, text)| {
+            let ln = start_line + idx;
+            let marker = if diff_lines.contains(&ln) { '+' } else { ' ' };
+            format!("{ln:>4}{marker} | {text}")
+        })
+        .collect();
+    let line_count = numbered.len();
+    NumberedCodeSlice {
+        file: rel.to_owned(),
+        start_line,
+        end_line,
+        line_count,
+        numbered_code: numbered.join("\n"),
     }
 }
 
@@ -209,7 +416,7 @@ fn make_unit(
     span: UnitSpan,
     fallback_sym: String,
     paired_test_assertions: Vec<String>,
-) -> Option<(BusinessLogicUnit, StaticFacts)> {
+) -> Option<(BusinessLogicUnit, StaticFacts, Vec<String>)> {
     let snippet = lines
         .get(span.slice_start.saturating_sub(1)..span.slice_end)
         .unwrap_or(&[])
@@ -217,11 +424,19 @@ fn make_unit(
     if snippet.trim().is_empty() {
         return None;
     }
-    let (symbol_path, facts) =
-        extract_fn_static_facts(req.src, req.layer_role, span.fact_start, span.fact_end)
-            .map_or((fallback_sym, StaticFacts::default()), |(enc, sf)| {
-                (format!("{}::{enc}", req.rel), sf)
-            });
+    let (symbol_path, mut facts, callees) = extract_fn_static_facts_with_callees(
+        req.src,
+        req.layer_role,
+        span.fact_start,
+        span.fact_end,
+    )
+    .map_or(
+        (fallback_sym, StaticFacts::default(), Vec::new()),
+        |(enc, sf, cs)| (format!("{}::{enc}", req.rel), sf, cs),
+    );
+    facts
+        .paired_test_assertions
+        .clone_from(&paired_test_assertions);
     let file_range = format!("{}:{}-{}", req.rel, span.slice_start, span.slice_end);
     Some((
         BusinessLogicUnit {
@@ -231,6 +446,7 @@ fn make_unit(
             paired_test_assertions,
         },
         facts,
+        callees,
     ))
 }
 
@@ -238,6 +454,7 @@ fn push_fn_hit<'a>(
     owner: Option<String>,
     f: (&syn::Signature, &'a Block, &[syn::Attribute]),
     diff_lines: &BTreeSet<usize>,
+    is_drop_impl: bool,
     out: &mut Vec<ProdFnSpan<'a>>,
 ) {
     let (sig, block, attrs) = f;
@@ -252,6 +469,7 @@ fn push_fn_hit<'a>(
             name: sig.ident.to_string(),
             span,
             block,
+            is_drop_impl,
         });
     }
 }
@@ -268,15 +486,24 @@ fn collect_overlapping_prod_fns<'a>(
                     collect_overlapping_prod_fns(inner, diff_lines, out);
                 }
             }
-            Item::Fn(f) => push_fn_hit(None, (&f.sig, &f.block, &f.attrs), diff_lines, out),
+            Item::Fn(f) => push_fn_hit(None, (&f.sig, &f.block, &f.attrs), diff_lines, false, out),
             Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
                 let owner = match imp.self_ty.as_ref() {
                     syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
                     _ => None,
                 };
+                let is_drop = imp.trait_.as_ref().is_some_and(|(_, path, _)| {
+                    path.segments.last().is_some_and(|s| s.ident == "Drop")
+                });
                 for ii in &imp.items {
                     if let syn::ImplItem::Fn(f) = ii {
-                        push_fn_hit(owner.clone(), (&f.sig, &f.block, &f.attrs), diff_lines, out);
+                        push_fn_hit(
+                            owner.clone(),
+                            (&f.sig, &f.block, &f.attrs),
+                            diff_lines,
+                            is_drop,
+                            out,
+                        );
                     }
                 }
             }
@@ -285,15 +512,20 @@ fn collect_overlapping_prod_fns<'a>(
     }
 }
 
-fn slice_window(s: usize, e: usize, diff_lines: &BTreeSet<usize>, total: usize) -> (usize, usize) {
+fn slice_window_cap(
+    s: usize,
+    e: usize,
+    diff_lines: &BTreeSet<usize>,
+    total: usize,
+    max_lines: usize,
+) -> (usize, usize) {
     let clamped = e.min(total).max(s);
-    if clamped.saturating_sub(s) < MAX_BIZ_UNIT_LINES {
+    if clamped.saturating_sub(s) < max_lines {
         return (s, clamped);
     }
     let first = diff_lines.range(s..=clamped).next().copied().unwrap_or(s);
-    let end =
-        (first.saturating_sub(MAX_BIZ_UNIT_LINES / 2).max(s) + MAX_BIZ_UNIT_LINES - 1).min(clamped);
-    (end.saturating_sub(MAX_BIZ_UNIT_LINES - 1).max(s), end)
+    let end = (first.saturating_sub(max_lines / 2).max(s) + max_lines - 1).min(clamped);
+    (end.saturating_sub(max_lines - 1).max(s), end)
 }
 
 fn touched_numeric_const(items: &[Item], diff_lines: &BTreeSet<usize>) -> bool {
@@ -315,6 +547,34 @@ fn touched_numeric_const(items: &[Item], diff_lines: &BTreeSet<usize>) -> bool {
         v.visit_expr(expr);
         v.signals.contains(SIG_CONST) || v.signals.contains(SIG_ARITH) || !v.math_methods.is_empty()
     })
+}
+
+fn detect_focus_and_risk(
+    block: &Block,
+    facts: &StaticFacts,
+    is_drop_impl: bool,
+) -> (Vec<String>, u8) {
+    let mut reasons = detect_formula_focus_reasons(block);
+    let mut score: u8 = if reasons.is_empty() { 0 } else { 2 };
+    let mut rv = RiskVisitor::default();
+    rv.visit_block(block);
+    if is_drop_impl || rv.signals.contains(SIG_CONCURRENCY) {
+        reasons.push(SIG_CONCURRENCY.to_owned());
+        score = score.saturating_add(3);
+    }
+    if rv.signals.contains(SIG_SHORTCIRCUIT_TAKE) || rv.take_or_swap_count >= 2 {
+        reasons.push(SIG_SHORTCIRCUIT_TAKE.to_owned());
+        score = score.saturating_add(3);
+    }
+    if rv.signals.contains(SIG_CLONED_WRAPPER) {
+        reasons.push(SIG_CLONED_WRAPPER.to_owned());
+        score = score.saturating_add(2);
+    }
+    if !facts.mutated_places.is_empty() {
+        reasons.push(SIG_MUT_UPDATE.to_owned());
+        score = score.saturating_add(1);
+    }
+    (reasons, score)
 }
 
 fn detect_formula_focus_reasons(block: &Block) -> Vec<String> {

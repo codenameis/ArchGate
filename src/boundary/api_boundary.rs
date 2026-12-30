@@ -322,6 +322,40 @@ fn collect_file_arch_warnings(
             )),
         });
     }
+    for facade in &summary.accessor_facades {
+        warnings.push(Diagnostic {
+            rule_id: "ARCH-WARN-ACCESSOR-FACADE".to_owned(),
+            severity: Severity::Warning,
+            file: rel_path.to_owned(),
+            line: facade.line.max(1),
+            message: format!(
+                "struct `{}` exposes {}/{} trivial 1-line field accessor methods (possible RG-COH-003 facade bloat); prefer pub(super) fields for disjoint borrows or cohesive domain methods",
+                facade.struct_name, facade.trivial_accessor_count, facade.total_inherent_methods
+            ),
+            baseline_key: Some(policy::boundary_key(
+                "ARCH-WARN-ACCESSOR-FACADE",
+                &facade.struct_name,
+                rel_path,
+            )),
+        });
+    }
+    for query in &summary.mut_query_methods {
+        let label = format!("{}::{}", query.owner_type, query.fn_name);
+        warnings.push(Diagnostic {
+            rule_id: "ARCH-WARN-CQS-MUT-QUERY".to_owned(),
+            severity: Severity::Warning,
+            file: rel_path.to_owned(),
+            line: query.line.max(1),
+            message: format!(
+                "query method `{label}` requires `&mut self` without mutating state; prefer `&self`"
+            ),
+            baseline_key: Some(policy::boundary_key(
+                "ARCH-WARN-CQS-MUT-QUERY",
+                &label,
+                rel_path,
+            )),
+        });
+    }
 }
 
 fn apply_arch_warn_waivers(
@@ -581,6 +615,72 @@ pub fn commit_order(o: ValidOrder) { let _ = o; }
                 reason: "staged wire protocol".to_owned(),
                 expires: Some("2099-12-31".to_owned()),
             }]),
+            graph: &graph,
+            scope_files: None,
+            dirty_files: None,
+        });
+        assert!(waived.warnings.is_empty(), "{waived:?}");
+        assert!(waived.expired_waivers.is_empty(), "{waived:?}");
+    }
+
+    #[test]
+    fn emits_accessor_facade_and_cqs_mut_query_warnings_and_honors_waivers() {
+        let tmp = TempDir::new().unwrap();
+        let src = r"
+pub struct Host { a: i32, b: i32, c: i32, d: i32, e: i32, f: i32 }
+impl Host {
+    pub(crate) fn a(&self) -> i32 { self.a }
+    pub(crate) fn set_a(&mut self, v: i32) { self.a = v; }
+    pub(crate) fn b(&self) -> i32 { self.b }
+    pub(crate) fn set_b(&mut self, v: i32) { self.b = v; }
+    pub(crate) fn c(&self) -> i32 { self.c }
+    pub(crate) fn set_c(&mut self, v: i32) { self.c = v; }
+    pub(crate) fn d(&self) -> i32 { self.d }
+    pub(crate) fn set_d(&mut self, v: i32) { self.d = v; }
+    pub(crate) fn e(&self) -> i32 { self.e }
+    pub(crate) fn set_e(&mut self, v: i32) { self.e = v; }
+    pub(crate) fn f(&self) -> i32 { self.f }
+    pub(crate) fn set_f(&mut self, v: i32) { self.f = v; }
+    pub(crate) fn has_active(&mut self) -> bool { self.a > 0 }
+}
+";
+        let graph = make_graph(&[("src/host.rs", src)]);
+        let rep = collect_architecture_warnings(&ArchWarningInput {
+            root: tmp.path(),
+            policy: &sample_policy(Vec::new()),
+            graph: &graph,
+            scope_files: None,
+            dirty_files: None,
+        });
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.rule_id == "ARCH-WARN-ACCESSOR-FACADE")
+        );
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.rule_id == "ARCH-WARN-CQS-MUT-QUERY")
+        );
+
+        let waived = collect_architecture_warnings(&ArchWarningInput {
+            root: tmp.path(),
+            policy: &sample_policy(vec![
+                WaiverConfig {
+                    id: "w-fac".to_owned(),
+                    rule: "ARCH-WARN-ACCESSOR-FACADE".to_owned(),
+                    scope: "src/host.rs".to_owned(),
+                    reason: "legacy FFI facade".to_owned(),
+                    expires: Some("2099-12-31".to_owned()),
+                },
+                WaiverConfig {
+                    id: "w-cqs".to_owned(),
+                    rule: "ARCH-WARN-CQS-MUT-QUERY".to_owned(),
+                    scope: "src/host.rs".to_owned(),
+                    reason: "trait signature bound".to_owned(),
+                    expires: Some("2099-12-31".to_owned()),
+                },
+            ]),
             graph: &graph,
             scope_files: None,
             dirty_files: None,

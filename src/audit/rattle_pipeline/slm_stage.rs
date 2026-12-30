@@ -42,6 +42,7 @@ pub(super) fn run_slm_stage(
     paths: &WorkspacePaths,
     cfg: &RattleGateConfig,
     candidates: &[SlmSliceCandidate],
+    diff_scout_candidates: &[SlmSliceCandidate],
     deferred_swallows: &[RattleDiagnostic],
     slm_policy: SlmRunPolicy,
 ) -> SlmStageResult {
@@ -49,8 +50,16 @@ pub(super) fn run_slm_stage(
     let split_at = cap.min(candidates.len());
     let triaged = candidates.get(..split_at).unwrap_or(&[]);
     let overflow = candidates.get(split_at..).unwrap_or(&[]);
+    let scout_cap = cfg
+        .slm_sidecar()
+        .max_diff_scout_slices
+        .min(diff_scout_candidates.len());
+    let scout_batch = diff_scout_candidates.get(..scout_cap).unwrap_or(&[]);
+    let mut combined = Vec::with_capacity(triaged.len() + scout_batch.len());
+    combined.extend(triaged.iter().cloned());
+    combined.extend(scout_batch.iter().cloned());
     let (mut slm_status, mut slm_records) =
-        run_optional_slm_triage(paths, cfg, triaged, slm_policy)?;
+        run_optional_slm_triage(paths, cfg, &combined, slm_policy)?;
     if let Some(block_out) =
         evaluate_slm_overflow_fallback(paths, cfg, &slm_status, triaged, deferred_swallows)
     {
@@ -353,6 +362,8 @@ pub(super) fn format_expired_waiver_failure(
 fn classify_warning_category(rule_id: &str) -> &'static str {
     match rule_id {
         "ARCH-WARN-PASSTHROUGH" => "Shallow Pass-Through",
+        "ARCH-WARN-ACCESSOR-FACADE" => "Accessor Facade Bloat",
+        "ARCH-WARN-CQS-MUT-QUERY" => "CQS Mutating Query",
         "ARCH-WARN-BOUNDARY-SYNC" | "ARCH-WARN-BOUNDARY-DYN" => "DOD / Boundary Sync-Dyn",
         "ARCH-WARN-TEMPORAL-CHAIN" => "Temporal Decomposition",
         "ARCH-DENY-SYNC" => "Deny Transitive Sync",

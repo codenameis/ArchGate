@@ -182,11 +182,14 @@ pub(super) fn collect_unwaived_audit_targets(
     graph_signals::append_graph_signals(graph, &mod_idx, None, &mut signals);
     append_graph_cqs_and_test_locks(graph, None, &mut signals);
     super::arch_audit_signals::append_workspace_audit_signals(
-        paths,
-        &ctx.metadata,
-        graph,
-        policy,
-        None,
+        &super::arch_audit_signals::WorkspaceAuditInput {
+            paths,
+            metadata: &ctx.metadata,
+            graph,
+            mod_idx: &mod_idx,
+            policy,
+            scope_files: None,
+        },
         &mut signals,
     );
     unsafe_signals::append_unsafe_surface_signals(

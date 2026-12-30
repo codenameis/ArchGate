@@ -1,3 +1,4 @@
+mod facade_cqs;
 mod pass_through;
 mod temporal_chain;
 
@@ -16,6 +17,7 @@ use super::summary::{
     PubPassThroughFact, PubTemporalChainFact,
 };
 use super::walk::{impl_item_attrs, item_attrs, trait_item_attrs};
+use facade_cqs::collect_facade_and_mut_queries;
 use pass_through::inspect_pass_through;
 use temporal_chain::collect_temporal_chains;
 
@@ -38,6 +40,11 @@ pub(super) fn extract_boundary_facts(ast: &syn::File, summary: &mut LocalAstSumm
         wrapper_seen: &mut wrapper_seen,
     };
     api_collector.visit_items(&ast.items);
+    collect_facade_and_mut_queries(
+        &ast.items,
+        &mut summary.accessor_facades,
+        &mut summary.mut_query_methods,
+    );
 }
 
 struct PubApiCollector<'a> {
@@ -441,5 +448,59 @@ mod tests {
         assert!(summary.pub_api_type_refs.iter().any(
             |t| t.item_kind == "error_enum_variant" && t.type_segments == vec!["sqlx", "Error"]
         ));
+    }
+
+    #[test]
+    fn detects_accessor_facade_and_cqs_mut_query_without_false_positives() {
+        let src = r"
+use std::sync::Arc;
+pub struct BloatedHost {
+    a: i32, b: i32, c: i32, d: i32, e: i32, f: i32,
+    win: Option<Arc<i32>>,
+}
+impl BloatedHost {
+    pub(crate) fn a(&self) -> i32 { self.a }
+    pub(crate) fn set_a(&mut self, v: i32) { self.a = v; }
+    pub(crate) fn b(&self) -> &i32 { &self.b }
+    pub(crate) fn b_mut(&mut self) -> &mut i32 { &mut self.b }
+    pub(crate) fn c(&self) -> i32 { self.c }
+    pub(crate) fn set_c(&mut self, v: i32) { self.c = v; }
+    pub(crate) fn d(&self) -> i32 { self.d }
+    pub(crate) fn set_d(&mut self, v: i32) { self.d = v; }
+    pub(crate) fn e(&self) -> i32 { self.e }
+    pub(crate) fn set_e(&mut self, v: i32) { self.e = v; }
+    pub(crate) fn f(&self) -> i32 { self.f }
+    pub(crate) fn win_cloned(&self) -> Option<Arc<i32>> { self.win.clone() }
+    pub(crate) fn hooks_has_active_animations(&mut self) -> bool {
+        self.a > 0
+    }
+    pub(crate) fn has_ready(&mut self) -> bool {
+        if self.a == 0 {
+            self.a = 1;
+        }
+        true
+    }
+}
+pub struct SmallDto { x: i32, y: i32 }
+impl SmallDto {
+    pub fn x(&self) -> i32 { self.x }
+    pub fn set_x(&mut self, v: i32) { self.x = v; }
+    pub fn y(&self) -> i32 { self.y }
+    pub fn set_y(&mut self, v: i32) { self.y = v; }
+}
+";
+        let ast = syn::parse_file(src).unwrap();
+        let mut summary = LocalAstSummary::default();
+        extract_boundary_facts(&ast, &mut summary);
+        assert_eq!(summary.accessor_facades.len(), 1);
+        assert_eq!(summary.accessor_facades[0].struct_name, "BloatedHost");
+        assert_eq!(summary.accessor_facades[0].trivial_accessor_count, 12);
+        assert_eq!(summary.accessor_facades[0].total_inherent_methods, 14);
+        assert_eq!(summary.mut_query_methods.len(), 1);
+        assert_eq!(summary.mut_query_methods[0].owner_type, "BloatedHost");
+        assert_eq!(
+            summary.mut_query_methods[0].fn_name,
+            "hooks_has_active_animations"
+        );
     }
 }

@@ -8,7 +8,13 @@ use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use crate::workspace::workspace_packages;
 
 use super::super::match_cqs_signals::push_sig;
+use super::super::mod_index::{ModKey, WorkspaceModIndex};
 use super::super::signals::SignalFinding;
+use super::ast_scope::{
+    AliasSnapshot, CfgModIndex, ScopedAliases, TypeKey, effective_mod_key, file_mod_key,
+    has_any_cfg_attr, has_repr_c_or_dto_derive, has_repr_transparent, resolve_type_key,
+    type_path_segments,
+};
 
 const MOCK_PREFIXES: [&str; 4] = ["Mock", "Stub", "Fake", "Noop"];
 const GOD_BUCKET_FIELD_THRESHOLD: usize = 40;
@@ -269,11 +275,23 @@ fn type_leaf_name(ty: &Type) -> String {
 const GOD_STRUCT_MUT_METHODS_THRESHOLD: usize = 30;
 const GOD_STRUCT_FIELD_THRESHOLD: usize = 10;
 const LARGE_CRATE_FILE_THRESHOLD: usize = 5;
+const ENCAP_PUB_CRATE_SPRAWL_THRESHOLD: usize = 12;
+const ENCAP_SPRAWL_CRATE_FILES_THRESHOLD: usize = 10;
+const ENCAP_SPRAWL_MIN_MUT_METHODS: usize = 3;
+const ENCAP_SPRAWL_MIN_IMPL_FILES: usize = 2;
 const OMNIBUS_TYPES_MIN_COUNT: usize = 5;
 const TRANSFER_STRUCT_SUFFIXES: [&str; 9] = [
     "Input", "Ctx", "Context", "Bundle", "Report", "Options", "Config", "Args", "Facts",
 ];
-const DTO_DERIVES: [&str; 5] = ["Serialize", "Deserialize", "Parser", "Args", "Subcommand"];
+const DTO_DERIVES: [&str; 7] = [
+    "Serialize",
+    "Deserialize",
+    "Parser",
+    "Args",
+    "Subcommand",
+    "Pod",
+    "Zeroable",
+];
 const RAW_COLLECTION_TYPES: [&str; 6] = [
     "HashMap", "BTreeMap", "HashSet", "BTreeSet", "Vec", "VecDeque",
 ];
@@ -288,14 +306,28 @@ enum StructKind {
 }
 
 struct StructSmellFact {
+    crate_key: String,
     file: String,
     line: usize,
     in_scope: bool,
     kind: StructKind,
+    is_transfer_struct: bool,
+    exposed_field_count: usize,
     named_field_count: usize,
     mut_self_methods: usize,
+    impl_files: BTreeSet<String>,
     field_names: BTreeSet<String>,
     method_writes: Vec<BTreeSet<String>>,
+}
+
+struct RawPendingImpl {
+    rel_path: String,
+    eff_mod: ModKey,
+    in_scope: bool,
+    owner_segs: Vec<String>,
+    aliases: AliasSnapshot,
+    mut_self_methods: usize,
+    raw_method_writes: Vec<BTreeSet<String>>,
 }
 
 struct EncapLeakHit {
@@ -311,13 +343,29 @@ struct EncapLeakHit {
 #[derive(Default)]
 pub(super) struct StructSmellCollector {
     crate_prod_files: BTreeMap<String, usize>,
-    struct_facts: BTreeMap<(String, String), StructSmellFact>,
+    struct_facts: BTreeMap<TypeKey, StructSmellFact>,
+    raw_pending_impls: Vec<RawPendingImpl>,
     encap_leaks: Vec<EncapLeakHit>,
     crate_type_counts: BTreeMap<String, (usize, usize)>,
 }
 
+struct SmellVisitCtx<'a> {
+    crate_key: &'a str,
+    rel_path: &'a str,
+    base_mod: &'a ModKey,
+    in_scope: bool,
+    inline_mods: Vec<String>,
+    aliases: ScopedAliases,
+}
+
 impl StructSmellCollector {
-    pub(super) fn visit_file(&mut self, rel_path: &str, ast: &syn::File, in_scope: bool) {
+    pub(super) fn visit_file(
+        &mut self,
+        rel_path: &str,
+        ast: &syn::File,
+        in_scope: bool,
+        mod_idx: &WorkspaceModIndex<'_>,
+    ) {
         if attrs_have_cfg_test(&ast.attrs) {
             return;
         }
@@ -325,46 +373,56 @@ impl StructSmellCollector {
             .split_once("/src/")
             .map_or_else(String::new, |(p, _)| p.to_owned());
         *self.crate_prod_files.entry(crate_key.clone()).or_insert(0) += 1;
-        self.visit_items(&crate_key, rel_path, &ast.items, in_scope);
+        let base_mod = file_mod_key(mod_idx, rel_path);
+        let mut ctx = SmellVisitCtx {
+            crate_key: &crate_key,
+            rel_path,
+            base_mod: &base_mod,
+            in_scope,
+            inline_mods: Vec::new(),
+            aliases: ScopedAliases::default(),
+        };
+        ctx.aliases.push_item_uses(&ast.items);
+        self.visit_items(&ast.items, &mut ctx);
+        ctx.aliases.pop();
     }
 
-    fn visit_items(&mut self, crate_key: &str, rel_path: &str, items: &[Item], in_scope: bool) {
+    fn visit_items(&mut self, items: &[Item], ctx: &mut SmellVisitCtx<'_>) {
         for item in items {
             match item {
                 Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
                     if let Some((_, inner)) = &m.content {
-                        self.visit_items(crate_key, rel_path, inner, in_scope);
+                        ctx.inline_mods.push(m.ident.to_string());
+                        let prev_aliases = std::mem::take(&mut ctx.aliases);
+                        ctx.aliases.push_item_uses(inner);
+                        self.visit_items(inner, ctx);
+                        ctx.aliases = prev_aliases;
+                        drop(ctx.inline_mods.pop());
                     }
                 }
                 Item::Enum(e)
                     if !attrs_have_cfg_test(&e.attrs) && matches!(e.vis, Visibility::Public(_)) =>
                 {
                     self.crate_type_counts
-                        .entry(crate_key.to_owned())
+                        .entry(ctx.crate_key.to_owned())
                         .or_default()
                         .0 += 1;
                 }
                 Item::Struct(s) if !attrs_have_cfg_test(&s.attrs) => {
-                    self.record_struct(crate_key, rel_path, s, in_scope);
+                    self.record_struct(s, ctx);
                 }
                 Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) && imp.trait_.is_none() => {
-                    self.record_inherent_impl(crate_key, imp);
+                    self.record_inherent_impl(imp, ctx);
                 }
                 _ => {}
             }
         }
     }
 
-    fn record_struct(
-        &mut self,
-        crate_key: &str,
-        rel_path: &str,
-        s: &syn::ItemStruct,
-        in_scope: bool,
-    ) {
+    fn record_struct(&mut self, s: &syn::ItemStruct, ctx: &SmellVisitCtx<'_>) {
         if matches!(s.vis, Visibility::Public(_)) {
             self.crate_type_counts
-                .entry(crate_key.to_owned())
+                .entry(ctx.crate_key.to_owned())
                 .or_default()
                 .0 += 1;
         }
@@ -381,26 +439,34 @@ impl StructSmellCollector {
         let is_transfer_struct = TRANSFER_STRUCT_SUFFIXES
             .iter()
             .any(|suf| sname.ends_with(suf));
-        if kind != StructKind::Dto
-            && !is_transfer_struct
-            && let Fields::Named(named) = &s.fields
-        {
+        let mut exposed_field_count = 0usize;
+        if let Fields::Named(named) = &s.fields {
             for field in &named.named {
+                if has_any_cfg_attr(&field.attrs) || matches!(&field.ty, Type::Reference(_)) {
+                    continue;
+                }
                 let is_pub_crate = matches!(
                     &field.vis,
                     Visibility::Restricted(r) if r.path.is_ident("crate")
                 );
+                let is_exposed = is_pub_crate
+                    || matches!(&field.vis, Visibility::Public(_))
+                    || matches!(&field.vis, Visibility::Restricted(r) if r.path.is_ident("super"));
+                if is_exposed {
+                    exposed_field_count += 1;
+                }
                 if is_pub_crate
-                    && !matches!(&field.ty, Type::Reference(_))
+                    && kind != StructKind::Dto
+                    && !is_transfer_struct
                     && let Some(id) = &field.ident
                     && let Some(type_label) =
                         leaked_collection_or_flag_label(&id.to_string(), &field.ty)
                 {
                     self.encap_leaks.push(EncapLeakHit {
-                        crate_key: crate_key.to_owned(),
-                        file: rel_path.to_owned(),
+                        crate_key: ctx.crate_key.to_owned(),
+                        file: ctx.rel_path.to_owned(),
                         line: id.span().start().line,
-                        in_scope,
+                        in_scope: ctx.in_scope,
                         struct_name: sname.clone(),
                         field_name: id.to_string(),
                         type_label,
@@ -408,53 +474,102 @@ impl StructSmellCollector {
                 }
             }
         }
+        let eff_mod = effective_mod_key(ctx.base_mod, &ctx.inline_mods);
         self.struct_facts
-            .entry((crate_key.to_owned(), sname))
+            .entry((eff_mod, sname))
             .or_insert_with(|| StructSmellFact {
-                file: rel_path.to_owned(),
+                crate_key: ctx.crate_key.to_owned(),
+                file: ctx.rel_path.to_owned(),
                 line: s.ident.span().start().line,
-                in_scope,
+                in_scope: ctx.in_scope,
                 kind,
+                is_transfer_struct,
+                exposed_field_count,
                 named_field_count: field_names.len(),
                 mut_self_methods: 0,
+                impl_files: BTreeSet::new(),
                 field_names,
                 method_writes: Vec::new(),
             });
     }
 
-    fn record_inherent_impl(&mut self, crate_key: &str, imp: &syn::ItemImpl) {
-        let owner = type_leaf_name(&imp.self_ty);
+    fn record_inherent_impl(&mut self, imp: &syn::ItemImpl, ctx: &SmellVisitCtx<'_>) {
+        let mut saw_method = false;
+        let mut mut_self_methods = 0usize;
+        let mut raw_method_writes = Vec::new();
         for ii in &imp.items {
             let ImplItem::Fn(f) = ii else { continue };
             if attrs_have_cfg_test(&f.attrs) || f.attrs.iter().any(is_test_fn_attr) {
                 continue;
             }
+            saw_method = true;
             self.crate_type_counts
-                .entry(crate_key.to_owned())
+                .entry(ctx.crate_key.to_owned())
                 .or_default()
                 .1 += 1;
             if let Some(rec) = f.sig.receiver()
                 && rec.reference.is_some()
                 && rec.mutability.is_some()
-                && let Some(sf) = self
-                    .struct_facts
-                    .get_mut(&(crate_key.to_owned(), owner.clone()))
             {
-                sf.mut_self_methods += 1;
-                let written = collect_written_fields(&f.block, &sf.field_names);
+                mut_self_methods += 1;
+                let written = collect_raw_written_fields(&f.block);
                 if !written.is_empty() {
-                    sf.method_writes.push(written);
+                    raw_method_writes.push(written);
+                }
+            }
+        }
+        if saw_method && let Some(owner_segs) = type_path_segments(&imp.self_ty) {
+            self.raw_pending_impls.push(RawPendingImpl {
+                rel_path: ctx.rel_path.to_owned(),
+                eff_mod: effective_mod_key(ctx.base_mod, &ctx.inline_mods),
+                in_scope: ctx.in_scope,
+                owner_segs,
+                aliases: ctx.aliases.snapshot(),
+                mut_self_methods,
+                raw_method_writes,
+            });
+        }
+    }
+
+    fn merge_pending_impls(&mut self, mod_idx: &WorkspaceModIndex<'_>, cfg_mods: &CfgModIndex) {
+        for pending in std::mem::take(&mut self.raw_pending_impls) {
+            let expanded = pending.aliases.expand_path(&pending.owner_segs);
+            let Some(key) = resolve_type_key(
+                mod_idx,
+                cfg_mods,
+                &pending.rel_path,
+                &pending.eff_mod,
+                &expanded,
+            ) else {
+                continue;
+            };
+            let Some(sf) = self.struct_facts.get_mut(&key) else {
+                continue;
+            };
+            sf.in_scope |= pending.in_scope;
+            sf.mut_self_methods += pending.mut_self_methods;
+            sf.impl_files.insert(pending.rel_path);
+            for raw_writes in pending.raw_method_writes {
+                let filtered: BTreeSet<String> = raw_writes
+                    .into_iter()
+                    .filter(|f| sf.field_names.contains(f))
+                    .collect();
+                if !filtered.is_empty() {
+                    sf.method_writes.push(filtered);
                 }
             }
         }
     }
 
     pub(super) fn finish(
-        self,
+        mut self,
         metadata: &Metadata,
+        mod_idx: &WorkspaceModIndex<'_>,
+        cfg_mods: &CfgModIndex,
         scope_files: Option<&BTreeSet<String>>,
         findings: &mut Vec<SignalFinding>,
     ) {
+        self.merge_pending_impls(mod_idx, cfg_mods);
         for ((_, name), fact) in &self.struct_facts {
             if !fact.in_scope || fact.kind == StructKind::Transparent {
                 continue;
@@ -477,6 +592,30 @@ impl StructSmellCollector {
                     format!(
                         "god struct `{name}` ({} named fields, {} `&mut self` methods, {clusters} disjoint write clusters); split into cohesive <= 7-field sub-structs",
                         fact.named_field_count, fact.mut_self_methods
+                    ),
+                );
+            }
+            let files = self
+                .crate_prod_files
+                .get(&fact.crate_key)
+                .copied()
+                .unwrap_or(0);
+            if fact.kind == StructKind::Domain
+                && !fact.is_transfer_struct
+                && fact.exposed_field_count >= ENCAP_PUB_CRATE_SPRAWL_THRESHOLD
+                && files > ENCAP_SPRAWL_CRATE_FILES_THRESHOLD
+                && (fact.mut_self_methods >= ENCAP_SPRAWL_MIN_MUT_METHODS
+                    || fact.impl_files.len() >= ENCAP_SPRAWL_MIN_IMPL_FILES)
+            {
+                push_sig(
+                    findings,
+                    "SIG-ENCAP-LEAK-001",
+                    &fact.file,
+                    fact.line,
+                    format!("{name}:{}exposed_fields", fact.exposed_field_count),
+                    format!(
+                        "domain struct `{name}` exposes {} non-private fields across {files}-file crate; group orthogonal state into private sub-structs with narrow borrows",
+                        fact.exposed_field_count
                     ),
                 );
             }
@@ -549,20 +688,9 @@ impl StructSmellCollector {
 }
 
 fn classify_struct_kind(attrs: &[Attribute]) -> StructKind {
-    if attrs.iter().any(|a| {
-        a.path().is_ident("repr")
-            && a.meta
-                .require_list()
-                .is_ok_and(|l| l.tokens.to_string().contains("transparent"))
-    }) {
+    if has_repr_transparent(attrs) {
         StructKind::Transparent
-    } else if attrs.iter().any(|a| {
-        a.path().is_ident("derive")
-            && a.meta.require_list().is_ok_and(|l| {
-                let txt = l.tokens.to_string();
-                DTO_DERIVES.iter().any(|d| txt.contains(d))
-            })
-    }) {
+    } else if has_repr_c_or_dto_derive(attrs, &DTO_DERIVES) {
         StructKind::Dto
     } else {
         StructKind::Domain
@@ -584,16 +712,13 @@ fn leaked_collection_or_flag_label(field_name: &str, ty: &Type) -> Option<String
     is_flag.then_some(leaf)
 }
 
-fn collect_written_fields(block: &Block, owner_fields: &BTreeSet<String>) -> BTreeSet<String> {
-    struct WriteScan<'a> {
-        owner_fields: &'a BTreeSet<String>,
+fn collect_raw_written_fields(block: &Block) -> BTreeSet<String> {
+    struct WriteScan {
         written: BTreeSet<String>,
     }
-    impl<'ast> Visit<'ast> for WriteScan<'_> {
+    impl<'ast> Visit<'ast> for WriteScan {
         fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
-            if let Some(f) = self_field_name(&node.left)
-                && self.owner_fields.contains(&f)
-            {
+            if let Some(f) = self_field_name(&node.left) {
                 self.written.insert(f);
             }
             visit::visit_expr_assign(self, node);
@@ -602,7 +727,6 @@ fn collect_written_fields(block: &Block, owner_fields: &BTreeSet<String>) -> BTr
             let m = node.method.to_string();
             if STDLIB_MUT_METHODS.split(' ').any(|k| k == m)
                 && let Some(f) = self_field_name(&node.receiver)
-                && self.owner_fields.contains(&f)
             {
                 self.written.insert(f);
             }
@@ -610,7 +734,6 @@ fn collect_written_fields(block: &Block, owner_fields: &BTreeSet<String>) -> BTr
         }
     }
     let mut scan = WriteScan {
-        owner_fields,
         written: BTreeSet::new(),
     };
     scan.visit_block(block);

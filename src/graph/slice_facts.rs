@@ -25,6 +25,7 @@ pub enum SlmTaskKind {
     ErrSwallowVsFallback,
     BorrowEvasionCloneOrParseViolation,
     SemanticHollowStub,
+    DiffLogicAndInvariantScout,
 }
 
 impl SlmTaskKind {
@@ -35,6 +36,7 @@ impl SlmTaskKind {
             Self::BorrowEvasionCloneOrParseViolation => "RG-SLM-002",
             Self::SemanticHollowStub => "RG-SLM-003",
             Self::UnsafeSafetyCommentAlignment => "RG-SLM-004",
+            Self::DiffLogicAndInvariantScout => "RG-SLM-005",
         }
     }
 
@@ -45,6 +47,7 @@ impl SlmTaskKind {
             Self::ErrSwallowVsFallback => "ERR_SWALLOW_VS_FALLBACK",
             Self::BorrowEvasionCloneOrParseViolation => "BORROW_EVASION_CLONE_OR_PARSE_VIOLATION",
             Self::SemanticHollowStub => "SEMANTIC_HOLLOW_STUB",
+            Self::DiffLogicAndInvariantScout => "DIFF_LOGIC_AND_INVARIANT_SCOUT",
         }
     }
 
@@ -55,6 +58,7 @@ impl SlmTaskKind {
             Self::SemanticHollowStub => 1,
             Self::ErrSwallowVsFallback => 2,
             Self::BorrowEvasionCloneOrParseViolation => 3,
+            Self::DiffLogicAndInvariantScout => 4,
         }
     }
 }
@@ -70,6 +74,8 @@ pub struct StaticFacts {
     pub preceding_guards: Vec<String>,
     pub callee_signatures: Vec<String>,
     pub pointer_width_facts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paired_test_assertions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +140,18 @@ pub fn extract_fn_static_facts(
     start_line: usize,
     end_line: usize,
 ) -> Option<(String, StaticFacts)> {
+    let (enclosing, facts, _) =
+        extract_fn_static_facts_with_callees(source, layer_role, start_line, end_line)?;
+    Some((enclosing, facts))
+}
+
+#[must_use]
+pub fn extract_fn_static_facts_with_callees(
+    source: &str,
+    layer_role: &str,
+    start_line: usize,
+    end_line: usize,
+) -> Option<(String, StaticFacts, Vec<String>)> {
     let ast = syn::parse_file(source).ok()?;
     let lines: Vec<&str> = source.lines().collect();
     let empty_fns = BTreeSet::new();
@@ -154,7 +172,7 @@ fn find_fn_facts_in_items(
     layer_role: &str,
     span: (usize, usize),
     result_fns: &BTreeSet<String>,
-) -> Option<(String, StaticFacts)> {
+) -> Option<(String, StaticFacts, Vec<String>)> {
     for item in items {
         match item {
             Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
@@ -214,7 +232,7 @@ fn build_one_fn_facts(
     lines: &[&str],
     layer_role: &str,
     result_fns: &BTreeSet<String>,
-) -> (String, StaticFacts) {
+) -> (String, StaticFacts, Vec<String>) {
     let fn_start = sig.span().start().line.max(1);
     let enclosing_fn = match owner {
         Some(ty) => format!("{ty}::{}", sig.ident),
@@ -224,6 +242,7 @@ fn build_one_fn_facts(
     let param_connected = compute_param_to_return_connected(sig, block);
     let mut visitor = FnFactVisitor::new(lines, None, result_fns, param_connected);
     visitor.visit_block(block);
+    let callee_names = visitor.callee_names;
     let facts = StaticFacts {
         enclosing_fn: enclosing_fn.clone(),
         layer_role: layer_role.to_owned(),
@@ -232,10 +251,11 @@ fn build_one_fn_facts(
         early_return_lines: visitor.early_return_lines,
         param_to_return_connected: visitor.param_return_connected,
         preceding_guards: visitor.guards.into_iter().map(|(_, g)| g).collect(),
-        callee_signatures: visitor.callee_names,
+        callee_signatures: callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts,
+        paired_test_assertions: Vec::new(),
     };
-    (enclosing_fn, facts)
+    (enclosing_fn, facts, callee_names)
 }
 
 #[must_use]
@@ -413,6 +433,7 @@ fn emit_fn_candidates(
             .collect(),
         callee_signatures: visitor.callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts.clone(),
+        paired_test_assertions: Vec::new(),
     };
     let mut push_kind = |task_kind: SlmTaskKind, target_line: usize, fact_line: usize| {
         let slice = build_dominator_folded_slice(
@@ -485,5 +506,24 @@ mod tests {
                 .any(|f| f.contains("offset + 2 <= buf.len()"))
         );
         assert_eq!(c.code_slice.line_count, 9);
+    }
+
+    #[test]
+    fn detects_cloned_wrapper_calls_as_borrow_evasion_candidates() {
+        use super::{SlmTaskKind, extract_slm_candidates};
+        let src = concat!(
+            "fn process(platform: &Platform, adapter: &mut Adapter, ev: &Event) {\n",
+            "    if let Some(win) = platform.window_cloned() {\n",
+            "        adapter.process_event(&win, ev);\n",
+            "    }\n",
+            "}\n",
+        );
+        let cands = extract_slm_candidates("src/app.rs", src, "app_shell", 80, 0);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(
+            cands[0].task_kind,
+            SlmTaskKind::BorrowEvasionCloneOrParseViolation
+        );
+        assert_eq!(cands[0].target_line, 2);
     }
 }

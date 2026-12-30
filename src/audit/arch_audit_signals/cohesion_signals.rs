@@ -1,3 +1,5 @@
+mod hollow_method;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use syn::spanned::Spanned;
@@ -9,7 +11,15 @@ use syn::{
 use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
 
 use super::super::match_cqs_signals::push_sig;
+use super::super::mod_index::{ModKey, WorkspaceModIndex};
 use super::super::signals::SignalFinding;
+use super::ast_scope::{
+    AliasSnapshot, CfgModIndex, ScopedAliases, effective_mod_key, file_mod_key, resolve_type_key,
+    type_leaf_ident, type_path_segments,
+};
+use hollow_method::{
+    HollowMethodHit, HollowResolveCtx, HollowScanSite, detect_hollow_method, has_cfg,
+};
 
 const MIN_DELEGATION_HOPS: usize = 3;
 const MAX_DELEGATION_DEPTH: usize = 8;
@@ -29,6 +39,14 @@ const SKIP_FORWARDER_NAMES: [&str; 10] = [
 ];
 const DTO_DERIVES: [&str; 5] = ["Serialize", "Deserialize", "Parser", "Args", "Subcommand"];
 
+struct RawMethodCount {
+    rel_path: String,
+    eff_mod: ModKey,
+    owner_segs: Vec<String>,
+    aliases: AliasSnapshot,
+    method: String,
+}
+
 #[derive(Default)]
 pub(super) struct CohesionSignalCollector {
     dto_structs: BTreeSet<(String, String)>,
@@ -36,6 +54,8 @@ pub(super) struct CohesionSignalCollector {
     short_fn_index: BTreeMap<String, BTreeMap<String, Option<String>>>,
     wrapper_candidates: Vec<WrapperStructFact>,
     mirror_dtos: Vec<MirrorDtoHit>,
+    hollow_methods: Vec<(Option<usize>, HollowMethodHit)>,
+    raw_method_counts: Vec<RawMethodCount>,
 }
 
 struct ForwarderInfo {
@@ -73,7 +93,9 @@ struct FileScanCtx<'a> {
     crate_key: &'a str,
     mod_stem: &'a str,
     rel_path: &'a str,
+    base_mod: &'a ModKey,
     in_scope: bool,
+    under_cfg: bool,
     local_structs: &'a BTreeMap<String, (usize, bool)>,
 }
 
@@ -85,7 +107,13 @@ struct ForwarderTarget<'a> {
 }
 
 impl CohesionSignalCollector {
-    pub(super) fn visit_file(&mut self, rel_path: &str, ast: &syn::File, in_scope: bool) {
+    pub(super) fn visit_file(
+        &mut self,
+        rel_path: &str,
+        ast: &syn::File,
+        in_scope: bool,
+        mod_idx: &WorkspaceModIndex<'_>,
+    ) {
         if attrs_have_cfg_test(&ast.attrs) {
             return;
         }
@@ -93,6 +121,7 @@ impl CohesionSignalCollector {
             .split_once("/src/")
             .map_or_else(String::new, |(p, _)| p.to_owned());
         let mod_stem = file_mod_stem(rel_path);
+        let base_mod = file_mod_key(mod_idx, rel_path);
         let mut local_structs = BTreeMap::new();
         collect_local_structs(
             &ast.items,
@@ -104,19 +133,61 @@ impl CohesionSignalCollector {
             crate_key: &crate_key,
             mod_stem: &mod_stem,
             rel_path,
+            base_mod: &base_mod,
             in_scope,
+            under_cfg: has_cfg(&ast.attrs),
             local_structs: &local_structs,
         };
-        self.visit_items(&ast.items, &ctx);
+        let mut inline_mods = Vec::new();
+        let mut aliases = ScopedAliases::default();
+        aliases.push_item_uses(&ast.items);
+        self.visit_items(&ast.items, &ctx, &mut inline_mods, &mut aliases);
+        aliases.pop();
     }
 
-    pub(super) fn finish(self, findings: &mut Vec<SignalFinding>) {
+    pub(super) fn finish(
+        self,
+        mod_idx: &WorkspaceModIndex<'_>,
+        cfg_mods: &CfgModIndex,
+        findings: &mut Vec<SignalFinding>,
+    ) {
         self.emit_delegation_chains(findings);
         self.emit_wrapper_structs(findings);
         self.emit_mirror_dtos(findings);
+        let mut type_counts = BTreeMap::new();
+        let mut resolved_owners = Vec::with_capacity(self.raw_method_counts.len());
+        for item in &self.raw_method_counts {
+            let exp = item.aliases.expand_path(&item.owner_segs);
+            let key = resolve_type_key(mod_idx, cfg_mods, &item.rel_path, &item.eff_mod, &exp);
+            if let Some(k) = &key {
+                *type_counts
+                    .entry((k.clone(), item.method.clone()))
+                    .or_insert(0) += 1;
+            }
+            resolved_owners.push(key);
+        }
+        let resolved_hits: Vec<HollowMethodHit> = self
+            .hollow_methods
+            .into_iter()
+            .map(|(raw_idx, mut hit)| {
+                hit.owner_key = raw_idx.and_then(|i| resolved_owners.get(i).cloned().flatten());
+                hit
+            })
+            .collect();
+        let hctx = HollowResolveCtx {
+            cfg_mods,
+            type_counts: &type_counts,
+        };
+        hollow_method::emit_hollow_methods(&resolved_hits, &hctx, findings);
     }
 
-    fn visit_items(&mut self, items: &[Item], ctx: &FileScanCtx<'_>) {
+    fn visit_items(
+        &mut self,
+        items: &[Item],
+        ctx: &FileScanCtx<'_>,
+        inline_mods: &mut Vec<String>,
+        aliases: &mut ScopedAliases,
+    ) {
         for item in items {
             match item {
                 Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
@@ -124,9 +195,15 @@ impl CohesionSignalCollector {
                         let sub_mod = format!("{}::{}", ctx.mod_stem, m.ident);
                         let sub_ctx = FileScanCtx {
                             mod_stem: &sub_mod,
+                            under_cfg: ctx.under_cfg || has_cfg(&m.attrs),
                             ..*ctx
                         };
-                        self.visit_items(inner, &sub_ctx);
+                        inline_mods.push(m.ident.to_string());
+                        let prev_aliases = std::mem::take(aliases);
+                        aliases.push_item_uses(inner);
+                        self.visit_items(inner, &sub_ctx, inline_mods, aliases);
+                        *aliases = prev_aliases;
+                        drop(inline_mods.pop());
                     }
                 }
                 Item::Fn(f)
@@ -147,14 +224,20 @@ impl CohesionSignalCollector {
                     );
                 }
                 Item::Impl(imp) if !attrs_have_cfg_test(&imp.attrs) => {
-                    self.record_impl_item(imp, ctx);
+                    self.record_impl_item(imp, ctx, inline_mods, aliases);
                 }
                 _ => {}
             }
         }
     }
 
-    fn record_impl_item(&mut self, imp: &syn::ItemImpl, ctx: &FileScanCtx<'_>) {
+    fn record_impl_item(
+        &mut self,
+        imp: &syn::ItemImpl,
+        ctx: &FileScanCtx<'_>,
+        inline_mods: &[String],
+        aliases: &ScopedAliases,
+    ) {
         let owner = type_leaf_ident(&imp.self_ty);
         if let Some((_, tpath, _)) = &imp.trait_ {
             if tpath.segments.last().is_some_and(|s| s.ident == "From")
@@ -165,6 +248,9 @@ impl CohesionSignalCollector {
             }
             return;
         }
+        let eff_mod = effective_mod_key(ctx.base_mod, inline_mods);
+        let owner_segs = type_path_segments(&imp.self_ty);
+        let owner_snap = aliases.snapshot();
         let is_transparent = ctx.local_structs.get(&owner).is_some_and(|(_, tr)| *tr);
         let mut total_methods = 0usize;
         let mut field_delegations: BTreeMap<String, usize> = BTreeMap::new();
@@ -176,6 +262,33 @@ impl CohesionSignalCollector {
             let short = f.sig.ident.to_string();
             let full_key = format!("{}::{}::{owner}::{short}", ctx.crate_key, ctx.mod_stem);
             self.register_short_fn(ctx.crate_key, &short, &full_key);
+            let raw_idx = owner_segs.as_ref().map(|segs| {
+                let idx = self.raw_method_counts.len();
+                self.raw_method_counts.push(RawMethodCount {
+                    rel_path: ctx.rel_path.to_owned(),
+                    eff_mod: eff_mod.clone(),
+                    owner_segs: segs.clone(),
+                    aliases: owner_snap.clone(),
+                    method: short.clone(),
+                });
+                idx
+            });
+            if !ctx.under_cfg
+                && !has_cfg(&imp.attrs)
+                && !owner.is_empty()
+                && let Some(hit) = detect_hollow_method(
+                    &owner,
+                    None,
+                    f,
+                    HollowScanSite {
+                        mod_key: &eff_mod,
+                        rel_path: ctx.rel_path,
+                        in_scope: ctx.in_scope,
+                    },
+                )
+            {
+                self.hollow_methods.push((raw_idx, hit));
+            }
             if !is_transparent && !SKIP_FORWARDER_NAMES.contains(&short.as_str()) {
                 if !is_simple_field_getter(&f.sig, &f.block) && !is_zero_arg_bool_getter(&f.sig) {
                     total_methods += 1;
@@ -675,18 +788,4 @@ fn first_generic_type_arg(path: &syn::Path) -> Option<String> {
         GenericArgument::Type(ty) => Some(type_leaf_ident(ty)),
         _ => None,
     })
-}
-
-fn type_leaf_ident(ty: &Type) -> String {
-    match ty {
-        Type::Path(tp) => tp
-            .path
-            .segments
-            .last()
-            .map_or_else(String::new, |s| s.ident.to_string()),
-        Type::Reference(tr) => type_leaf_ident(&tr.elem),
-        Type::Paren(p) => type_leaf_ident(&p.elem),
-        Type::Group(g) => type_leaf_ident(&g.elem),
-        _ => String::new(),
-    }
 }

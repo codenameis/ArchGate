@@ -258,6 +258,25 @@ fn validate_slm_and_packet_cfg(cfg: &RattleGateConfig) -> Result<(), PolicyError
             "slm_sidecar.max_slices_per_audit must be >= 1".to_owned(),
         ));
     }
+    if slm.max_diff_scout_slices > 64 {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.max_diff_scout_slices must be within 0..=64".to_owned(),
+        ));
+    }
+    if !(20..=240).contains(&slm.diff_scout_max_lines) {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.diff_scout_max_lines must be within 20..=240".to_owned(),
+        ));
+    }
+    if !slm.diff_scout_confidence_threshold.is_finite()
+        || slm.diff_scout_confidence_threshold <= 0.0
+        || slm.diff_scout_confidence_threshold > 1.0
+    {
+        return Err(PolicyError::InvalidPolicy(
+            "slm_sidecar.diff_scout_confidence_threshold must be finite within (0.0, 1.0]"
+                .to_owned(),
+        ));
+    }
     if slm.max_input_tokens < 512 {
         return Err(PolicyError::InvalidPolicy(
             "slm_sidecar.max_input_tokens must be >= 512".to_owned(),

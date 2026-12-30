@@ -1,6 +1,11 @@
+mod ast_scope;
 mod cohesion_signals;
 mod crate_checks;
+mod dead_config;
+mod enum_partial;
 mod facade_bucket;
+
+pub(super) use ast_scope::WorkspaceAuditInput;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -8,7 +13,6 @@ use std::path::Path;
 use cargo_metadata::{Metadata, TargetKind};
 use toml::{Table, Value};
 
-use crate::graph::WorkspaceGraph;
 use crate::policy::{BoundariesPolicy, FileRole, PolicyMode, ZoneProfile};
 use crate::workspace::{
     WorkspacePaths, path_to_slash_string, strip_windows_verbatim_prefix, workspace_packages,
@@ -62,29 +66,27 @@ const IO_DEP_NAMES: [&str; 17] = [
 ];
 
 pub(super) fn append_workspace_audit_signals(
-    paths: &WorkspacePaths,
-    metadata: &Metadata,
-    graph: &WorkspaceGraph,
-    policy: &BoundariesPolicy,
-    scope_files: Option<&BTreeSet<String>>,
+    input: &WorkspaceAuditInput<'_>,
     findings: &mut Vec<SignalFinding>,
 ) {
-    check_workspace_lint_completeness(paths, metadata, scope_files, findings);
-    check_feature_dag_pollution(paths, metadata, scope_files, findings);
-    let lib_roots = collect_pure_lib_pkg_dirs(paths, metadata, policy);
-    let lib_pub_mod_files = collect_lib_pub_mod_files(paths, metadata);
+    check_workspace_lint_completeness(input.paths, input.metadata, input.scope_files, findings);
+    check_feature_dag_pollution(input.paths, input.metadata, input.scope_files, findings);
+    let lib_roots = collect_pure_lib_pkg_dirs(input.paths, input.metadata, input.policy);
+    let lib_pub_mod_files = collect_lib_pub_mod_files(input.paths, input.metadata);
     let mut traits_seen: BTreeMap<String, (String, usize)> = BTreeMap::new();
     let mut trait_impls: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut struct_defs: BTreeMap<String, StructBucketInfo> = BTreeMap::new();
     let mut type_usages: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut cfg_mods = ast_scope::CfgModIndex::default();
     let mut crate_collector = crate_checks::CrateAuditCollector::default();
     let mut cohesion_collector = cohesion_signals::CohesionSignalCollector::default();
     let mut struct_smells = facade_bucket::StructSmellCollector::default();
-
-    for (rel_path, analyzed) in &graph.files {
-        let in_scope = scope_files.is_none_or(|s| s.contains(rel_path));
+    let mut dead_cfg = dead_config::DeadConfigCollector::default();
+    let mut enum_part = enum_partial::EnumPartialCollector::default();
+    for (rel_path, analyzed) in &input.graph.files {
+        let in_scope = input.scope_files.is_none_or(|s| s.contains(rel_path));
         if analyzed.role == FileRole::Test && in_scope {
-            if let Ok(src) = std::fs::read_to_string(paths.root.join(rel_path))
+            if let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel_path))
                 && let Ok(ast) = syn::parse_file(&src)
             {
                 survivability_signals::inspect_test_file_vacuous_asserts(rel_path, &ast, findings);
@@ -94,7 +96,7 @@ pub(super) fn append_workspace_audit_signals(
         if analyzed.role != FileRole::Prod {
             continue;
         }
-        let Ok(src) = std::fs::read_to_string(paths.root.join(rel_path)) else {
+        let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel_path)) else {
             continue;
         };
         let Ok(ast) = syn::parse_file(&src) else {
@@ -107,6 +109,7 @@ pub(super) fn append_workspace_audit_signals(
             struct_defs: &mut struct_defs,
             type_usages: &mut type_usages,
         };
+        cfg_mods.visit_file(rel_path, &ast, input.mod_idx);
         crate_collector.visit_file(
             &crate_checks::CrateFileVisit {
                 rel_path,
@@ -117,15 +120,20 @@ pub(super) fn append_workspace_audit_signals(
             },
             findings,
         );
-        cohesion_collector.visit_file(rel_path, &ast, in_scope);
-        struct_smells.visit_file(rel_path, &ast, in_scope);
+        cohesion_collector.visit_file(rel_path, &ast, in_scope, input.mod_idx);
+        struct_smells.visit_file(rel_path, &ast, in_scope, input.mod_idx);
+        dead_cfg.visit_file(rel_path, &ast, in_scope, input.mod_idx);
+        enum_part.visit_file(rel_path, &ast, in_scope, input.mod_idx);
         inspect_prod_file_audit(rel_path, &ast, in_scope, &mut facts, findings);
     }
-    crate_collector.finish(scope_files, &lib_pub_mod_files, findings);
-    cohesion_collector.finish(findings);
-    struct_smells.finish(metadata, scope_files, findings);
-    emit_facade_trait_signals(&traits_seen, &trait_impls, scope_files, findings);
-    emit_god_bucket_signals(&struct_defs, &type_usages, scope_files, findings);
+    let sf = input.scope_files;
+    crate_collector.finish(sf, &lib_pub_mod_files, findings);
+    cohesion_collector.finish(input.mod_idx, &cfg_mods, findings);
+    struct_smells.finish(input.metadata, input.mod_idx, &cfg_mods, sf, findings);
+    dead_cfg.finish(input.mod_idx, &cfg_mods, sf, findings);
+    enum_part.finish(input.mod_idx, &cfg_mods, sf, findings);
+    emit_facade_trait_signals(&traits_seen, &trait_impls, sf, findings);
+    emit_god_bucket_signals(&struct_defs, &type_usages, sf, findings);
 }
 
 fn check_workspace_lint_completeness(

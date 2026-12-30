@@ -85,6 +85,13 @@ pub fn should_escalate(
             response.verdict == SlmVerdict::Violation
                 && response.confidence >= cfg.escalation_confidence_threshold
         }
+        SlmTaskKind::DiffLogicAndInvariantScout => {
+            (response.verdict == SlmVerdict::Violation
+                && response.confidence >= cfg.diff_scout_confidence_threshold)
+                || (response.verdict == SlmVerdict::Uncertain
+                    && response.confidence
+                        >= (cfg.diff_scout_confidence_threshold + 0.05).min(0.95))
+        }
     }
 }
 
@@ -122,7 +129,10 @@ pub fn triage_candidates_optional_log(
 ) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
     let endpoint = LoopbackEndpoint::parse(&cfg.endpoint)?;
     let _session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
-    let cap = cfg.max_slices_per_audit.min(candidates.len());
+    let cap = cfg
+        .max_slices_per_audit
+        .saturating_add(cfg.max_diff_scout_slices)
+        .min(candidates.len());
     let mut records = Vec::with_capacity(cap);
     for cand in candidates.get(..cap).unwrap_or(&[]) {
         let is_tcb = cand.task_kind == SlmTaskKind::UnsafeSafetyCommentAlignment;
@@ -218,6 +228,140 @@ mod tests {
             },
             &SlmSidecarCfg::default()
         ));
+    }
+
+    #[test]
+    fn diff_scout_escalation_thresholds_match_policy() {
+        use super::{SlmTriageResponse, SlmVerdict, should_escalate};
+        use crate::graph::slice_facts::SlmTaskKind;
+        use crate::policy::SlmSidecarCfg;
+
+        let cfg = SlmSidecarCfg::default();
+        let make = |verdict, confidence| SlmTriageResponse {
+            request_id: "scout-0001".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            cited_lines: vec![1],
+            rationale: "check callee lock scope".to_owned(),
+            verdict,
+            confidence,
+        };
+        assert!(should_escalate(
+            SlmTaskKind::DiffLogicAndInvariantScout,
+            &make(SlmVerdict::Violation, 0.70),
+            &cfg
+        ));
+        assert!(!should_escalate(
+            SlmTaskKind::DiffLogicAndInvariantScout,
+            &make(SlmVerdict::Violation, 0.69),
+            &cfg
+        ));
+        assert!(should_escalate(
+            SlmTaskKind::DiffLogicAndInvariantScout,
+            &make(SlmVerdict::Uncertain, 0.75),
+            &cfg
+        ));
+        assert!(!should_escalate(
+            SlmTaskKind::DiffLogicAndInvariantScout,
+            &make(SlmVerdict::Uncertain, 0.74),
+            &cfg
+        ));
+        assert!(!should_escalate(
+            SlmTaskKind::DiffLogicAndInvariantScout,
+            &make(SlmVerdict::Benign, 0.99),
+            &cfg
+        ));
+    }
+
+    #[test]
+    fn triage_cap_preserves_diff_scout_budget_alongside_base_slices() {
+        use super::triage_candidates;
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        use crate::policy::SlmSidecarCfg;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use tempfile::TempDir;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut replies = [
+                ("triage-0001", "ERR_SWALLOW_VS_FALLBACK"),
+                ("scout-0001", "DIFF_LOGIC_AND_INVARIANT_SCOUT"),
+            ]
+            .into_iter();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 8192];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /health") {
+                    r#"{"status":"ok"}"#.to_owned()
+                } else {
+                    let (req_id, kind) = replies.next().unwrap();
+                    let content = serde_json::json!({
+                        "request_id": req_id,
+                        "task_kind": kind,
+                        "cited_lines": [1],
+                        "rationale": "ok",
+                        "verdict": "BENIGN",
+                        "confidence": 0.9
+                    })
+                    .to_string();
+                    serde_json::json!({
+                        "choices": [{ "message": { "content": content } }]
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let make_cand = |id: &str, kind: SlmTaskKind, rule: &str| SlmSliceCandidate {
+            request_id: id.to_owned(),
+            task_kind: kind,
+            candidate_rule_id: rule.to_owned(),
+            target_line: 1,
+            static_facts: StaticFacts::default(),
+            code_slice: NumberedCodeSlice {
+                file: "src/a.rs".to_owned(),
+                start_line: 1,
+                end_line: 1,
+                line_count: 1,
+                numbered_code: "1+ | fn a() {}".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let cands = vec![
+            make_cand(
+                "triage-0001",
+                SlmTaskKind::ErrSwallowVsFallback,
+                "RG-SLM-001",
+            ),
+            make_cand(
+                "scout-0001",
+                SlmTaskKind::DiffLogicAndInvariantScout,
+                "RG-SLM-005",
+            ),
+        ];
+        let cfg = SlmSidecarCfg {
+            endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            max_slices_per_audit: 1,
+            max_diff_scout_slices: 1,
+            ..SlmSidecarCfg::default()
+        };
+        let tmp = TempDir::new().unwrap();
+        let records = triage_candidates(tmp.path(), &cfg, &cands, false).unwrap();
+        handle.join().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].candidate.request_id, "triage-0001");
+        assert_eq!(records[1].candidate.request_id, "scout-0001");
     }
 
     #[test]

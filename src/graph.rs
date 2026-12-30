@@ -39,14 +39,14 @@ use crate::workspace::{
 
 pub use extract::parse_local_ast_summary;
 pub use summary::{
-    BoundaryWrapperKind, CharBoundaryFnFact, DeadSilencerFact, DirectCallFact, FileContentKind,
-    FnEffectsFact, FnMutProfile, FnSpan, FsWriteCallFact, HelperShatteringMetric, LocalAstSummary,
-    ModDecl, MutationEventFact, ProdFnFact, ProdItemKindFact, PubApiTypeRef,
-    PubBoundaryWrapperFact, PubPassThroughFact, PubStructField, PubTemporalChainFact,
-    ReexportEntry, RestrictedPubSymbol, ReturnTypeKind, RuleViolation, SansIoFact,
-    SelfReceiverKind, StructuralExpectFact, TestAstLockFact, TestOnlyImportFact, TupleSmuggleFact,
-    TypeMutSummary, UnderscoreUseFact, UnsafeDocStatus, UnsafeSurfaceFact, UnsafeUsageFact,
-    UnusedParamFact, UseEdge, UseGlobKind,
+    AccessorFacadeFact, BoundaryWrapperKind, CharBoundaryFnFact, DeadSilencerFact, DirectCallFact,
+    FileContentKind, FnEffectsFact, FnMutProfile, FnSpan, FsWriteCallFact, HelperShatteringMetric,
+    LocalAstSummary, ModDecl, MutQueryFact, MutationEventFact, ProdFnFact, ProdItemKindFact,
+    PubApiTypeRef, PubBoundaryWrapperFact, PubPassThroughFact, PubStructField,
+    PubTemporalChainFact, ReexportEntry, RestrictedPubSymbol, ReturnTypeKind, RuleViolation,
+    SansIoFact, SelfReceiverKind, StructuralExpectFact, TestAstLockFact, TestOnlyImportFact,
+    TupleSmuggleFact, TypeMutSummary, UnderscoreUseFact, UnsafeDocStatus, UnsafeSurfaceFact,
+    UnsafeUsageFact, UnusedParamFact, UseEdge, UseGlobKind,
 };
 
 #[derive(Debug, Error)]

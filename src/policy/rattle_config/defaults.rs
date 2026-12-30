@@ -176,6 +176,9 @@ impl Default for SlmSidecarCfg {
             max_slices_per_audit: default_max_slices(),
             min_slice_lines: default_min_slice_lines(),
             max_slice_lines: default_max_slice_lines(),
+            max_diff_scout_slices: default_max_diff_scout_slices(),
+            diff_scout_max_lines: default_diff_scout_max_lines(),
+            diff_scout_confidence_threshold: default_diff_scout_conf(),
             context_size: default_context_size(),
             max_input_tokens: default_max_input_tok(),
             max_completion_tokens: default_max_comp_tok(),
@@ -348,6 +351,15 @@ pub(super) const fn default_min_slice_lines() -> usize {
 }
 pub(super) const fn default_max_slice_lines() -> usize {
     80
+}
+pub(super) const fn default_max_diff_scout_slices() -> usize {
+    6
+}
+pub(super) const fn default_diff_scout_max_lines() -> usize {
+    120
+}
+pub(super) const fn default_diff_scout_conf() -> f64 {
+    0.70
 }
 pub(super) const fn default_timeout_multiplier() -> f64 {
     3.0

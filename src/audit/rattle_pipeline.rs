@@ -250,6 +250,7 @@ fn execute_review_after_gates(
             opts,
             effective_base,
             candidates: &bundle.candidates,
+            diff_scout_candidates: &bundle.diff_scout_candidates,
             deferred_swallows,
             skip_for_arch_warn: fail_fast_arch_warn,
         })? {
@@ -298,6 +299,7 @@ struct ReviewStageInput<'a> {
     opts: &'a RattleReviewOptions,
     effective_base: &'a str,
     candidates: &'a [crate::graph::slice_facts::SlmSliceCandidate],
+    diff_scout_candidates: &'a [crate::graph::slice_facts::SlmSliceCandidate],
     deferred_swallows: &'a [crate::policy::RattleDiagnostic],
     skip_for_arch_warn: bool,
 }
@@ -322,6 +324,7 @@ fn run_optional_review_stages(
         input.paths,
         input.cfg,
         input.candidates,
+        input.diff_scout_candidates,
         input.deferred_swallows,
         input.opts.slm_policy,
     ) {

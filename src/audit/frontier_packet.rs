@@ -231,6 +231,7 @@ pub(crate) fn build_frontier_packet_for_review(
         "Verify domain formula correctness and sign conventions against business requirements (outside static/SLM scope).".to_owned(),
         "Verify loop/recursion termination and distributed liveness outside finite Mermaid state machines.".to_owned(),
         "Confirm any escalated unsafe/FFI or error-fallback slice satisfies caller invariants.".to_owned(),
+        "Verify any escalated TOCTOU/lock-boundary, state-transition, or borrow-evasion suspect by inspecting the named callee body before fixing.".to_owned(),
     ];
     if arch.mermaid_specs_checked.is_empty() {
         arch.mermaid_specs_checked = input.mermaid_specs_checked;

@@ -88,7 +88,9 @@ pub(super) fn parse_chat_completion_response(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| SlmClientError::Protocol("missing request_id".to_owned()))?;
-    if resp_id.starts_with("triage-") && resp_id != cand.request_id {
+    if (resp_id.starts_with("triage-") || resp_id.starts_with("scout-"))
+        && resp_id != cand.request_id
+    {
         return Err(SlmClientError::Protocol(format!(
             "request_id mismatch: expected='{}' got='{resp_id}'",
             cand.request_id
@@ -175,6 +177,17 @@ Write 1-2 direct sentences (<= 45 words) naming the clone line and callee signat
 If parameters do not meaningfully drive the return value, verdict MUST be VIOLATION; if parameters compute the return value, verdict is BENIGN. \
 Write 1-2 direct sentences (<= 45 words) stating the exact lines (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
         }
+        SlmTaskKind::DiffLogicAndInvariantScout => {
+            "You are an adversarial Rust diff scout nominating concrete bug suspects for a Frontier reviewer to verify and fix. \
+Focus on lines marked with `+` and cross-check [STATIC_FACTS].callee_signatures and [PAIRED_TESTS]. \
+Flag VIOLATION (or UNCERTAIN if a callee body must be inspected by the Frontier model) ONLY for concrete, high-impact defects: \
+(1) Concurrency/TOCTOU/Re-entrancy: reading epoch/version/state after a call that may release a lock, RefCell borrow_mut held across dispose/callback, Drop unwind double-borrow. \
+(2) State-Transition/Invariant bugs: short-circuiting side-effecting .take() calls, checking prior state after mutating it, partial update dropping dynamic state or bypass flags. \
+(3) Ownership/API Facade regression: calling *_cloned()/.clone() when a borrow accessor or &T callee exists, or read-only is_*/has_* forcing &mut self. \
+(4) Wrong-Oracle test diff: test asserting the wrong path/id or missing the claimed side effect. \
+If no concrete failure scenario exists, return BENIGN. \
+In rationale (<= 65 words, single quotes or backticks only; NEVER use double-quote characters), state: [bug class], exact counterexample, and what callee/file the Frontier reviewer must inspect. Output ONLY strict JSON."
+        }
     }
 }
 
@@ -218,6 +231,11 @@ fn fit_user_prompt_budget(
 
 fn format_user_prompt(cand: &SlmSliceCandidate) -> String {
     let f = &cand.static_facts;
+    let paired_section = if f.paired_test_assertions.is_empty() {
+        String::new()
+    } else {
+        format!("\n[PAIRED_TESTS]\n{:?}", f.paired_test_assertions)
+    };
     format!(
         "[STATIC_FACTS]\n\
 request_id: {}\n\
@@ -230,7 +248,7 @@ early_return_lines: {:?}\n\
 param_to_return_connected: {}\n\
 preceding_guards: {:?}\n\
 pointer_width_facts: {:?}\n\
-callee_signatures: {:?}\n\
+callee_signatures: {:?}{paired_section}\n\
 [CODE_SLICE {}:{}..{} ({} lines)]\n\
 {}",
         cand.request_id,
@@ -309,5 +327,63 @@ mod tests {
             err_body["chat_template_kwargs"]["reasoning_effort"],
             "xhigh"
         );
+    }
+
+    #[test]
+    fn diff_scout_prompt_includes_paired_tests_and_validates_scout_id() {
+        use super::{build_chat_request_json, parse_chat_completion_response};
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        use crate::policy::SlmSidecarCfg;
+        use serde_json::Value;
+
+        let cand = SlmSliceCandidate {
+            request_id: "scout-0001".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 3,
+            static_facts: StaticFacts {
+                enclosing_fn: "emit".to_owned(),
+                layer_role: "domain".to_owned(),
+                fn_signature: "fn emit()".to_owned(),
+                callee_signatures: vec!["fn font_face_epoch(&self) -> u64".to_owned()],
+                paired_test_assertions: vec!["assert_eq!(got, 1);".to_owned()],
+                ..StaticFacts::default()
+            },
+            code_slice: NumberedCodeSlice {
+                file: "src/emit.rs".to_owned(),
+                start_line: 1,
+                end_line: 4,
+                line_count: 4,
+                numbered_code: "   3+ | let post = engine.font_face_epoch();".to_owned(),
+            },
+            referenced_callees: vec!["font_face_epoch".to_owned()],
+            in_diff: true,
+        };
+        let body: Value = serde_json::from_str(
+            &build_chat_request_json(&SlmSidecarCfg::default(), &cand).unwrap(),
+        )
+        .unwrap();
+        let user_msg = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user_msg.contains("[PAIRED_TESTS]"));
+        assert!(user_msg.contains("assert_eq!(got, 1);"));
+
+        let bad_resp = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "request_id": "scout-0099",
+                        "task_kind": "DIFF_LOGIC_AND_INVARIANT_SCOUT",
+                        "cited_lines": [3],
+                        "rationale": "mismatch",
+                        "verdict": "UNCERTAIN",
+                        "confidence": 0.8
+                    }).to_string()
+                }
+            }]
+        })
+        .to_string();
+        assert!(parse_chat_completion_response(&bad_resp, &cand).is_err());
     }
 }

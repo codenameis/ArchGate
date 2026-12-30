@@ -376,11 +376,14 @@ fn execute_audit_core(
     graph_signals::append_graph_signals(graph, &mod_idx, scope.prod, &mut signals);
     report::append_graph_cqs_and_test_locks(graph, scope.prod, &mut signals);
     arch_audit_signals::append_workspace_audit_signals(
-        paths,
-        &ctx.metadata,
-        graph,
-        &policy,
-        scope.all,
+        &arch_audit_signals::WorkspaceAuditInput {
+            paths,
+            metadata: &ctx.metadata,
+            graph,
+            mod_idx: &mod_idx,
+            policy: &policy,
+            scope_files: scope.all,
+        },
         &mut signals,
     );
     let unsafe_count = unsafe_signals::collect_unsafe_signals(

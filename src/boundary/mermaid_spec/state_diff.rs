@@ -9,7 +9,6 @@ use super::graph_checks::mmd_diag;
 pub struct FnStateTransitions {
     pub matched_source_variants: BTreeSet<(String, String)>,
     pub constructed_variants: BTreeSet<(String, String)>,
-    pub takes_state_param: bool,
     pub has_source_guard_facts: bool,
 }
 

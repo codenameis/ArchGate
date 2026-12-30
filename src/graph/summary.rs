@@ -308,6 +308,21 @@ pub struct PubTemporalChainFact {
     pub line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessorFacadeFact {
+    pub struct_name: String,
+    pub trivial_accessor_count: usize,
+    pub total_inherent_methods: usize,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutQueryFact {
+    pub owner_type: String,
+    pub fn_name: String,
+    pub line: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LocalAstSummary {
     pub prod_lines: usize,
@@ -371,6 +386,10 @@ pub struct LocalAstSummary {
     pub pub_pass_throughs: Vec<PubPassThroughFact>,
     #[serde(default)]
     pub pub_temporal_chains: Vec<PubTemporalChainFact>,
+    #[serde(default)]
+    pub accessor_facades: Vec<AccessorFacadeFact>,
+    #[serde(default)]
+    pub mut_query_methods: Vec<MutQueryFact>,
 }
 
 impl LocalAstSummary {
