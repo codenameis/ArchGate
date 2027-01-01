@@ -5,17 +5,48 @@ use crate::policy::{REQUIRED_REASONING_EFFORT, SlmSidecarCfg};
 
 use super::{SlmClientError, SlmTriageResponse, SlmVerdict};
 
+#[derive(Clone, Copy)]
+pub(super) enum ReasoningFlavor {
+    LegacyXhigh,
+    GptOssHarmony,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ResponseFormatMode {
+    JsonSchema,
+    JsonObject,
+}
+
 pub(super) fn build_chat_request_json(
     cfg: &SlmSidecarCfg,
     cand: &SlmSliceCandidate,
+) -> Result<String, SlmClientError> {
+    build_chat_request_json_with_mode(
+        cfg,
+        cand,
+        ReasoningFlavor::LegacyXhigh,
+        ResponseFormatMode::JsonSchema,
+    )
+}
+
+pub(super) fn build_chat_request_json_with_mode(
+    cfg: &SlmSidecarCfg,
+    cand: &SlmSliceCandidate,
+    flavor: ReasoningFlavor,
+    format_mode: ResponseFormatMode,
 ) -> Result<String, SlmClientError> {
     let max_tokens = if cand.task_kind == SlmTaskKind::UnsafeSafetyCommentAlignment {
         cfg.tcb_max_completion_tokens
     } else {
         cfg.max_completion_tokens
     };
-    let system_prompt = system_rubric(cand.task_kind);
-    let user_prompt = fit_user_prompt_budget(system_prompt, cand, cfg.max_input_tokens);
+    let mut system_prompt = system_rubric(cand.task_kind).to_owned();
+    if matches!(format_mode, ResponseFormatMode::JsonObject) {
+        system_prompt.push_str(
+            " Return strictly ONE JSON object with keys: request_id (exact string), task_kind (exact string), cited_lines (1..6 positive ints), rationale (string <= 900 chars, no double quotes inside), verdict ('VIOLATION'|'BENIGN'|'UNCERTAIN'), confidence (0.0..1.0).",
+        );
+    }
+    let user_prompt = fit_user_prompt_budget(&system_prompt, cand, cfg.max_input_tokens);
 
     // Cognitive property order: cite lines and justify BEFORE choosing verdict/confidence.
     let schema = json!({
@@ -31,11 +62,31 @@ pub(super) fn build_chat_request_json(
                 "minItems": 1,
                 "maxItems": 6
             },
-            "rationale": { "type": "string", "maxLength": 560 },
+            "rationale": { "type": "string", "maxLength": 900 },
             "verdict": { "type": "string", "enum": ["VIOLATION", "BENIGN", "UNCERTAIN"] },
             "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
         }
     });
+    let response_format = match format_mode {
+        ResponseFormatMode::JsonSchema => json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "SlmTriageResponse",
+                "strict": true,
+                "schema": schema
+            }
+        }),
+        ResponseFormatMode::JsonObject => json!({ "type": "json_object" }),
+    };
+    let chat_template_kwargs = match flavor {
+        ReasoningFlavor::GptOssHarmony => {
+            json!({ "reasoning_effort": super::server_guard::harmony_reasoning_effort(&cfg.reasoning_effort) })
+        }
+        ReasoningFlavor::LegacyXhigh => json!({
+            "enable_thinking": true,
+            "reasoning_effort": REQUIRED_REASONING_EFFORT
+        }),
+    };
 
     let payload = json!({
         "model": cfg.model,
@@ -44,18 +95,8 @@ pub(super) fn build_chat_request_json(
         "repeat_penalty": cfg.repeat_penalty,
         "seed": cfg.seed,
         "max_tokens": max_tokens,
-        "chat_template_kwargs": {
-            "enable_thinking": true,
-            "reasoning_effort": REQUIRED_REASONING_EFFORT
-        },
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "SlmTriageResponse",
-                "strict": true,
-                "schema": schema
-            }
-        },
+        "chat_template_kwargs": chat_template_kwargs,
+        "response_format": response_format,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
@@ -88,7 +129,9 @@ pub(super) fn parse_chat_completion_response(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| SlmClientError::Protocol("missing request_id".to_owned()))?;
-    if (resp_id.starts_with("triage-") || resp_id.starts_with("scout-"))
+    if (resp_id.starts_with("triage-")
+        || resp_id.starts_with("scout-")
+        || resp_id.starts_with("test-scout-"))
         && resp_id != cand.request_id
     {
         return Err(SlmClientError::Protocol(format!(
@@ -178,15 +221,22 @@ If parameters do not meaningfully drive the return value, verdict MUST be VIOLAT
 Write 1-2 direct sentences (<= 45 words) stating the exact lines (no heading prefixes; NEVER use double-quote characters in rationale, use single quotes or backticks). Output ONLY strict JSON."
         }
         SlmTaskKind::DiffLogicAndInvariantScout => {
-            "You are an adversarial Rust diff scout nominating concrete bug suspects for a Frontier reviewer to verify and fix. \
-Focus on lines marked with `+` and cross-check [STATIC_FACTS].callee_signatures and [PAIRED_TESTS]. \
-Flag VIOLATION (or UNCERTAIN if a callee body must be inspected by the Frontier model) ONLY for concrete, high-impact defects: \
-(1) Concurrency/TOCTOU/Re-entrancy: reading epoch/version/state after a call that may release a lock, RefCell borrow_mut held across dispose/callback, Drop unwind double-borrow. \
-(2) State-Transition/Invariant bugs: short-circuiting side-effecting .take() calls, checking prior state after mutating it, partial update dropping dynamic state or bypass flags. \
-(3) Ownership/API Facade regression: calling *_cloned()/.clone() when a borrow accessor or &T callee exists, or read-only is_*/has_* forcing &mut self. \
-(4) Wrong-Oracle test diff: test asserting the wrong path/id or missing the claimed side effect. \
-If no concrete failure scenario exists, return BENIGN. \
-In rationale (<= 65 words, single quotes or backticks only; NEVER use double-quote characters), state: [bug class], exact counterexample, and what callee/file the Frontier reviewer must inspect. Output ONLY strict JSON."
+            "You are an adversarial Rust principal reviewer hunting hidden side effects and cross-function bugs. \
+NEVER judge the `+` diff lines in isolation. Treat every edit as suspect until you cross-check [CODE_SLICE] (including any `-` removed lines) against ALL entries in [LINKED_CONTEXT] (owner_state, sibling_method, sibling_parity, callee_body, caller_site) and [PAIRED_TESTS]. \
+Execute this 4-step analysis before deciding: \
+(1) State & Side-Effect Ripple: check owner_state and sibling_method for partial-failure non-atomicity (mutating self.* before a fallible call leaving target/cache split), stuck error/diagnostic banners or dirty flags on early Unchanged/revert (Ctrl+Z) returns, and short-circuiting side-effecting .take() calls. \
+(2) Dual-Path & Callee Contract Parity: compare against sibling_parity and callee_body for ordering/cascade/hash divergence (e.g. BTreeMap/HashMap vs DFS order), inconsistent filtering (dual-role items skipped in one path), case-sensitivity mismatch (e.g. lowercased keys vs exact extension equality), or redundant expensive work before cheap guards. \
+(3) Caller Ripple & Missed Events: check caller_site (and any helper it calls) for polling/watching/invalidation code that misses newly created, deleted, or renamed entries produced or dropped by this function. \
+(4) Concurrency, Ownership & Self-Kill Gate: check TOCTOU epoch/lock reads after release, RefCell borrow_mut across callbacks/dispose, Drop unwind double-borrows, *_cloned()/.clone() when a borrow accessor exists, and read-only is_*/has_* taking &mut self. Return BENIGN ONLY if every concrete failure scenario is refuted by visible guards or type invariants: before returning BENIGN, explicitly refute every [STATIC_FACTS].risk_signals entry and every [LINKED_CONTEXT] snippet (state fields skipped on early return, mutations before fallible or error-enum calls, parity order/filter/case mismatches, and caller_site helpers missing newly created or removed entries). \
+When [CODE_SLICE] and [LINKED_CONTEXT] visibly demonstrate the bug, verdict MUST be VIOLATION with confidence >= 0.80 (do not downgrade visible defects to UNCERTAIN). Use UNCERTAIN (with confidence >= 0.75 to escalate) ONLY when a concrete suspected defect depends on an unseen function body absent from [LINKED_CONTEXT]. \
+Keep internal reasoning concise (<= 250 words). In rationale (<= 110 words, single quotes or backticks only; NEVER use double-quote characters), state: [bug_class], exact trigger and side-effect sequence, and the linked file:line the Frontier reviewer must inspect or fix. Output ONLY strict JSON."
+        }
+        SlmTaskKind::TestOracleQuality => {
+            "You are an adversarial Rust test-oracle auditor. Do NOT just check whether assertions exist; check whether the assertions in this changed #[test] would actually FAIL if the behavior implied by its name, comments, and test inputs broke. \
+Cross-check the test body against [LINKED_CONTEXT] prod_api to spot observable state/geometry/scene/output APIs the test ignored. \
+Flag VIOLATION (or UNCERTAIN if a helper body must be checked) if the test: (1) asserts only counters, patch counts, booleans, or .is_ok()/.is_some() without checking the actual mutated layout/style/data/side effect; (2) passes the wrong id/path/arg so it tests a fallback unintentionally; or (3) omits recovery/order-parity assertions for the regression it claims to guard. \
+Return BENIGN if assertions directly verify the real observable postconditions. \
+In rationale (<= 95 words, single quotes or backticks only; NEVER use double-quote characters), state what broken implementation would falsely pass and which prod_api/assertion is missing. Output ONLY strict JSON."
         }
     }
 }
@@ -203,10 +253,29 @@ fn fit_user_prompt_budget(
     let max_user_bytes = max_input_tokens
         .saturating_mul(4)
         .saturating_sub(system_prompt.len());
+    // Trim lowest-priority trailing [LINKED_CONTEXT] snippets first so primary diff stays intact.
     let mut trimmed = cand.clone();
+    while !trimmed.static_facts.linked_context.is_empty() {
+        if let Some(last) = trimmed.static_facts.linked_context.last_mut() {
+            let lines: Vec<&str> = last.code.lines().collect();
+            if lines.len() > 14 {
+                last.code = lines.get(..lines.len() / 2).unwrap_or(&[]).join("\n");
+                let candidate_prompt = format_user_prompt(&trimmed);
+                if candidate_prompt.len() <= max_user_bytes {
+                    return candidate_prompt;
+                }
+                continue;
+            }
+        }
+        trimmed.static_facts.linked_context.pop();
+        let candidate_prompt = format_user_prompt(&trimmed);
+        if candidate_prompt.len() <= max_user_bytes {
+            return candidate_prompt;
+        }
+    }
     let lines: Vec<&str> = cand.code_slice.numbered_code.lines().collect();
     let mut take_n = lines.len().saturating_sub(8);
-    let target_prefix = format!("{}:", cand.target_line);
+    let target_prefix = format!("{}:", trimmed.target_line);
     let target_idx = lines
         .iter()
         .position(|l| l.trim_start().starts_with(&target_prefix))
@@ -236,6 +305,32 @@ fn format_user_prompt(cand: &SlmSliceCandidate) -> String {
     } else {
         format!("\n[PAIRED_TESTS]\n{:?}", f.paired_test_assertions)
     };
+    let linked_section = if f.linked_context.is_empty() {
+        String::new()
+    } else {
+        let mut buf = String::from("\n[LINKED_CONTEXT]");
+        for snip in &f.linked_context {
+            let start_s = snip.start_line.to_string();
+            let end_s = snip.end_line.to_string();
+            for part in [
+                "\n--- [LINKED: ",
+                &snip.relation,
+                " ",
+                &snip.symbol,
+                " (",
+                &snip.file,
+                ":",
+                &start_s,
+                "..",
+                &end_s,
+                ")] ---\n",
+                &snip.code,
+            ] {
+                buf.push_str(part);
+            }
+        }
+        buf
+    };
     format!(
         "[STATIC_FACTS]\n\
 request_id: {}\n\
@@ -248,7 +343,7 @@ early_return_lines: {:?}\n\
 param_to_return_connected: {}\n\
 preceding_guards: {:?}\n\
 pointer_width_facts: {:?}\n\
-callee_signatures: {:?}{paired_section}\n\
+callee_signatures: {:?}{paired_section}{linked_section}\n\
 [CODE_SLICE {}:{}..{} ({} lines)]\n\
 {}",
         cand.request_id,
@@ -271,10 +366,40 @@ callee_signatures: {:?}{paired_section}\n\
 }
 
 fn strip_thinking_prefix(content: &str) -> &str {
-    if let Some((_, after)) = content.split_once("</think>") {
+    let after_think = if let Some((_, after)) = content.split_once("</think>") {
         after.trim()
     } else {
         content
+    };
+    let after_harmony =
+        if let Some((_, after)) = after_think.rsplit_once("<|channel|>final<|message|>") {
+            after.trim()
+        } else if let Some((_, after)) = after_think.rsplit_once("<|message|>") {
+            after.trim()
+        } else {
+            after_think
+        };
+    let no_end = after_harmony
+        .split("<|return|>")
+        .next()
+        .unwrap_or(after_harmony)
+        .split("<|end|>")
+        .next()
+        .unwrap_or(after_harmony)
+        .trim();
+    let unfenced = if let Some(rest) = no_end.strip_prefix("```json") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else if let Some(rest) = no_end.strip_prefix("```") {
+        rest.trim().strip_suffix("```").unwrap_or(rest).trim()
+    } else {
+        no_end
+    };
+    if let (Some(start), Some(end)) = (unfenced.find('{'), unfenced.rfind('}'))
+        && start <= end
+    {
+        unfenced.get(start..=end).unwrap_or(unfenced)
+    } else {
+        unfenced
     }
 }
 
@@ -385,5 +510,134 @@ mod tests {
         })
         .to_string();
         assert!(parse_chat_completion_response(&bad_resp, &cand).is_err());
+    }
+
+    #[test]
+    fn renders_and_trims_linked_context_preserving_primary_diff_slice() {
+        use super::fit_user_prompt_budget;
+        use crate::graph::slice_facts::{
+            LinkedContextSnippet, NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+
+        let cand = SlmSliceCandidate {
+            request_id: "scout-0001".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 10,
+            static_facts: StaticFacts {
+                enclosing_fn: "Session::reload_inner".to_owned(),
+                linked_context: vec![
+                    LinkedContextSnippet {
+                        relation: "owner_state".to_owned(),
+                        symbol: "struct Session".to_owned(),
+                        file: "src/session.rs".to_owned(),
+                        start_line: 1,
+                        end_line: 3,
+                        code: "   1  | pub struct Session { banner: Option<String> }".to_owned(),
+                    },
+                    LinkedContextSnippet {
+                        relation: "caller_site".to_owned(),
+                        symbol: "tick".to_owned(),
+                        file: "src/panel.rs".to_owned(),
+                        start_line: 10,
+                        end_line: 80,
+                        code: (1..=60)
+                            .map(|i| {
+                                format!(
+                                    "{i:>4}  | let filler_{i} = \"abcdefghijklmnopqrstuvwxyz\";"
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    },
+                ],
+                ..StaticFacts::default()
+            },
+            code_slice: NumberedCodeSlice {
+                file: "src/session.rs".to_owned(),
+                start_line: 8,
+                end_line: 12,
+                line_count: 5,
+                numbered_code: "  10+ | if self.hash == prev { return Unchanged; }".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let prompt = fit_user_prompt_budget("sys", &cand, 512);
+        assert!(prompt.contains("[LINKED_CONTEXT]"));
+        assert!(prompt.contains("owner_state"));
+        assert!(prompt.contains("10+ | if self.hash == prev"));
+    }
+
+    #[test]
+    fn parses_harmony_final_channel_and_fenced_json() {
+        use super::{
+            ReasoningFlavor, ResponseFormatMode, build_chat_request_json_with_mode,
+            parse_chat_completion_response,
+        };
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        use crate::policy::SlmSidecarCfg;
+        use serde_json::Value;
+
+        let cand = SlmSliceCandidate {
+            request_id: "test-scout-0001".to_owned(),
+            task_kind: SlmTaskKind::TestOracleQuality,
+            candidate_rule_id: "RG-SLM-006".to_owned(),
+            target_line: 4,
+            static_facts: StaticFacts::default(),
+            code_slice: NumberedCodeSlice {
+                file: "tests/e2e.rs".to_owned(),
+                start_line: 1,
+                end_line: 6,
+                line_count: 6,
+                numbered_code: "   4+ | assert_eq!(count, 1);".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let req_json: Value = serde_json::from_str(
+            &build_chat_request_json_with_mode(
+                &SlmSidecarCfg::default(),
+                &cand,
+                ReasoningFlavor::GptOssHarmony,
+                ResponseFormatMode::JsonObject,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(req_json["chat_template_kwargs"]["reasoning_effort"], "low");
+        let med_cfg = SlmSidecarCfg {
+            reasoning_effort: "medium".to_owned(),
+            ..SlmSidecarCfg::default()
+        };
+        let med_json: Value = serde_json::from_str(
+            &build_chat_request_json_with_mode(
+                &med_cfg,
+                &cand,
+                ReasoningFlavor::GptOssHarmony,
+                ResponseFormatMode::JsonObject,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            med_json["chat_template_kwargs"]["reasoning_effort"],
+            "medium"
+        );
+        assert_eq!(req_json["response_format"]["type"], "json_object");
+
+        let harmony_raw = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": "<|channel|>analysis<|message|>thinking<|end|><|start|>assistant<|channel|>final<|message|>```json\n{\"request_id\":\"test-scout-0001\",\"task_kind\":\"TEST_ORACLE_QUALITY\",\"cited_lines\":[4],\"rationale\":\"counter only\",\"verdict\":\"VIOLATION\",\"confidence\":0.84}\n```<|return|>"
+                }
+            }]
+        })
+        .to_string();
+        let parsed = parse_chat_completion_response(&harmony_raw, &cand).unwrap();
+        assert_eq!(parsed.request_id, "test-scout-0001");
+        assert_eq!(parsed.cited_lines, vec![4]);
     }
 }

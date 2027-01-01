@@ -22,6 +22,13 @@ enum ReadySignal {
 
 pub struct SidecarSession {
     owned_child: Option<Child>,
+    is_gpt_oss_harmony: bool,
+}
+
+impl SidecarSession {
+    pub(super) const fn is_gpt_oss_harmony(&self) -> bool {
+        self.is_gpt_oss_harmony
+    }
 }
 
 impl Drop for SidecarSession {
@@ -43,11 +50,13 @@ pub(super) fn ensure_sidecar_session(
     cfg: &SlmSidecarCfg,
     autostart: bool,
 ) -> Result<SidecarSession, SlmClientError> {
-    if endpoint
-        .get_health(Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS))
-        .is_ok_and(|code| code == 200)
+    if let Ok((200, is_llama_cpp)) =
+        endpoint.get_health_with_server_hint(Duration::from_millis(HEALTH_PROBE_TIMEOUT_MS))
     {
-        return Ok(SidecarSession { owned_child: None });
+        return Ok(SidecarSession {
+            owned_child: None,
+            is_gpt_oss_harmony: is_llama_cpp && cfg.model.to_ascii_lowercase().contains("gpt-oss"),
+        });
     }
     if !autostart {
         return Err(SlmClientError::Unreachable(
@@ -57,6 +66,7 @@ pub(super) fn ensure_sidecar_session(
 
     let assets = locate_local_sidecar_assets(root, cfg)?;
     verify_assets_sha256(&assets, cfg)?;
+    let is_gpt_oss = assets.is_gpt_oss();
 
     let host_ip = endpoint.host_ip_str();
     let args = build_llama_server_args(&assets, &host_ip, endpoint.port(), cfg);
@@ -71,7 +81,17 @@ pub(super) fn ensure_sidecar_session(
 
     let (tx, rx) = mpsc::sync_channel::<ReadySignal>(1);
     spawn_stderr_watcher(&mut child, tx);
-    await_sidecar_ready(child, &rx, endpoint)
+    await_sidecar_ready(child, &rx, endpoint, is_gpt_oss)
+}
+
+pub(super) fn harmony_reasoning_effort(raw: &str) -> &'static str {
+    if raw.eq_ignore_ascii_case("medium") {
+        "medium"
+    } else if raw.eq_ignore_ascii_case("high") {
+        "high"
+    } else {
+        "low"
+    }
 }
 
 fn effective_reasoning_budget(raw: i32) -> i32 {
@@ -102,13 +122,25 @@ fn build_llama_server_args(
     } else {
         format!("{}", cfg.top_p)
     };
+    let rep_arg = format!("{}", cfg.repeat_penalty);
     let seed_arg = cfg.seed.to_string();
     let mut args = vec!["-m".to_owned(), assets.gguf_rel.clone()];
     if let Some(lora_rel) = &assets.lora_rel {
         args.push("--lora".to_owned());
         args.push(lora_rel.clone());
     }
-    let placement: Vec<&str> = if assets.is_sharded_moe {
+    let placement: Vec<&str> = if assets.is_gpt_oss() {
+        vec![
+            "--load-mode",
+            "none",
+            "--fit",
+            "on",
+            "--fit-target",
+            &fit_target_arg,
+            "--fit-ctx",
+            "8192",
+        ]
+    } else if assets.is_sharded_moe {
         vec![
             "--load-mode",
             "mmap",
@@ -127,12 +159,27 @@ fn build_llama_server_args(
     let fixed = [
         "--alias", &cfg.model, "--host", host_ip, "--port", &port_arg,
     ];
+    let harmony_effort = harmony_reasoning_effort(&cfg.reasoning_effort);
+    let reasoning: Vec<&str> = if assets.is_gpt_oss() {
+        vec![
+            "--jinja",
+            "--reasoning-format",
+            "auto",
+            "--reasoning-effort",
+            harmony_effort,
+            "--reasoning-budget",
+            &budget_arg,
+        ]
+    } else {
+        vec![
+            "--jinja",
+            "--reasoning-format",
+            "deepseek",
+            "--reasoning-budget",
+            &budget_arg,
+        ]
+    };
     let tail = [
-        "--jinja",
-        "--reasoning-format",
-        "deepseek",
-        "--reasoning-budget",
-        &budget_arg,
         "-c",
         &ctx_arg,
         "-np",
@@ -149,6 +196,8 @@ fn build_llama_server_args(
         &temp_arg,
         "--top-p",
         &top_p_arg,
+        "--repeat-penalty",
+        &rep_arg,
         "--seed",
         &seed_arg,
     ];
@@ -156,6 +205,7 @@ fn build_llama_server_args(
         fixed
             .into_iter()
             .chain(placement)
+            .chain(reasoning)
             .chain(tail)
             .map(str::to_owned),
     );
@@ -189,6 +239,7 @@ fn await_sidecar_ready(
     mut child: Child,
     rx: &mpsc::Receiver<ReadySignal>,
     endpoint: &LoopbackEndpoint,
+    is_gpt_oss_harmony: bool,
 ) -> Result<SidecarSession, SlmClientError> {
     match rx.recv_timeout(Duration::from_secs(STARTUP_WAIT_SECS)) {
         Ok(ReadySignal::Listening) => {}
@@ -205,6 +256,7 @@ fn await_sidecar_ready(
     {
         Ok(SidecarSession {
             owned_child: Some(child),
+            is_gpt_oss_harmony,
         })
     } else {
         terminate_child(&mut child);
@@ -354,5 +406,56 @@ mod tests {
 
         std::fs::write(mdir.join(s2_rel), b"tampered").unwrap();
         assert!(verify_assets_sha256(&qassets, &cfg).is_err());
+    }
+
+    #[test]
+    fn locates_gpt_oss_mxfp4_and_uses_harmony_auto_high_fit() {
+        use super::super::model_assets::{locate_local_sidecar_assets, verify_assets_sha256};
+        use super::build_llama_server_args;
+        use crate::policy::{DEFAULT_GPT_OSS_MODEL_FILENAME, SlmSidecarCfg};
+        use crate::workspace::encode_hex;
+        use sha2::{Digest, Sha256};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let mdir = tmp.path().join("models");
+        let gdir = mdir.join("gpt-oss-20b");
+        std::fs::create_dir_all(mdir.join("llama-cpp")).unwrap();
+        std::fs::create_dir_all(&gdir).unwrap();
+        std::fs::write(mdir.join("llama-cpp/llama-server.exe"), b"exe").unwrap();
+        let raw = b"gpt-oss-mxfp4";
+        std::fs::write(mdir.join(DEFAULT_GPT_OSS_MODEL_FILENAME), raw).unwrap();
+        let h = encode_hex(&Sha256::digest(raw));
+        std::fs::write(
+            gdir.join("SHA256SUMS.txt"),
+            format!("{h}  gpt-oss-20b-Coding-Distill.MXFP4.gguf\n"),
+        )
+        .unwrap();
+
+        let cfg = SlmSidecarCfg::default();
+        let assets = locate_local_sidecar_assets(tmp.path(), &cfg).unwrap();
+        assert!(assets.is_gpt_oss());
+        assert!(assets.is_sharded_moe);
+        assert!(assets.lora_rel.is_none());
+        verify_assets_sha256(&assets, &cfg).unwrap();
+
+        let args = build_llama_server_args(&assets, "127.0.0.1", 8091, &cfg);
+        assert!(args.windows(2).any(|w| w == ["--load-mode", "none"]));
+        assert!(
+            args.windows(4)
+                .any(|w| w == ["--reasoning-format", "auto", "--reasoning-effort", "low"])
+        );
+        let mut med_cfg = cfg;
+        med_cfg.reasoning_effort = "medium".to_owned();
+        let med_args = build_llama_server_args(&assets, "127.0.0.1", 8091, &med_cfg);
+        assert!(
+            med_args
+                .windows(4)
+                .any(|w| w == ["--reasoning-format", "auto", "--reasoning-effort", "medium"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
+        assert!(!args.contains(&"--lazy-mode".to_owned()));
+        assert!(!args.contains(&"deepseek".to_owned()));
+        assert!(args.windows(2).any(|w| w == ["--repeat-penalty", "1.05"]));
     }
 }

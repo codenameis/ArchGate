@@ -691,18 +691,20 @@ stateDiagram-v2
 2. **컴파일러 사실 헤더(`[STATIC_FACTS]`) 강제 결합:** 모든 요청은 `ra_ap_hir` 및 `IntraCfg`가 산출한 상태 변이 위치, 조기 반환 줄 번호, 파라미터→반환 연결 여부, 직전 런타임 가드 조건식, 피호출 외부 함수 시그니처를 함께 전달한다.
 3. **4대 한정 분류 과업(`task_kind`):**
 
-| 규칙 ID | `task_kind` | 판정 과업 | 추론 모드 (`Qwen4-35B-A3B` 기본 / `Nanbeige4.3-3B` 폴백) | 출력 토큰 상한 | 에스컬레이션 조건 (Tier 4 편입) |
+| 규칙 ID | `task_kind` | 판정 과업 | 추론 모드 (`gpt-oss-20b-Coding-Distill` MXFP4 기본 / `Nanbeige4.3-3B` 폴백) | 출력 토큰 상한 | 에스컬레이션 조건 (Tier 4 편입) |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | 의미론적 에러 삼킴 vs 정당한 기본값 폴백 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | 보로우 회피용 `.clone()` / `*_cloned()` 래퍼 호출 / `Parse, don't validate` 위반 vs 정당한 복제 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | 형식적 파라미터 참조로 정적 Def-Use를 우회한 껍데기 스텁 여부 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
-| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `[tcb]` `// SAFETY:` 주석 사전조건과 직전 가드 조건문의 논리 부합 여부 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | **Fail-Closed:** `verdict != "BENIGN"` \|\| `confidence < 0.85` |
-| `RG-SLM-005` | `DIFF_LOGIC_AND_INVARIANT_SCOUT` | `git diff` 변경 함수(`+` 마커 + 호출 시그니처 + `[PAIRED_TESTS]`, 기본 최대 `120`줄) 대상 TOCTOU/락·상태 전이·`*_cloned`/CQS·오라클 테스트 의심 지목 | `enable_thinking: true`, `reasoning_effort: "xhigh"` | `4096` | `(VIOLATION && confidence >= 0.70)` \|\| `(UNCERTAIN && confidence >= 0.75)` |
+| `RG-SLM-001` | `ERR_SWALLOW_VS_FALLBACK` | 의미론적 에러 삼킴 vs 정당한 기본값 폴백 | Harmony `--reasoning-format auto --reasoning-effort low` (설정 가능 `low`/`medium`/`high`) | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-002` | `BORROW_EVASION_CLONE_OR_PARSE_VIOLATION` | 보로우 회피용 `.clone()` / `*_cloned()` 래퍼 호출 / `Parse, don't validate` 위반 vs 정당한 복제 | Harmony `--reasoning-format auto --reasoning-effort low` (설정 가능 `low`/`medium`/`high`) | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-003` | `SEMANTIC_HOLLOW_STUB` | 형식적 파라미터 참조로 정적 Def-Use를 우회한 껍데기 스텁 여부 | Harmony `--reasoning-format auto --reasoning-effort low` (설정 가능 `low`/`medium`/`high`) | `4096` | `verdict == "VIOLATION"` && `confidence >= 0.78` |
+| `RG-SLM-004` | `UNSAFE_SAFETY_COMMENT_ALIGNMENT` | `[tcb]` `// SAFETY:` 주석 사전조건과 직전 가드 조건문의 논리 부합 여부 | Harmony `--reasoning-format auto --reasoning-effort low` (설정 가능 `low`/`medium`/`high`) | `4096` | **Fail-Closed:** `verdict != "BENIGN"` \|\| `confidence < 0.85` |
+| `RG-SLM-005` | `DIFF_LOGIC_AND_INVARIANT_SCOUT` | `git diff` 변경 함수(`-`/`+` 마커 + 1-hop `[LINKED_CONTEXT]` `owner_state`/`sibling_method`/`sibling_parity`/`callee_body`/`caller_site` + 충돌 제거 시그니처 + `[PAIRED_TESTS]`, 기본 최대 `120`줄 + 연결 `200`줄) 적대적 사이드이펙트·파급 스카우트 | Harmony `--reasoning-format auto --reasoning-effort low` (설정 가능 `low`/`medium`/`high`) | `4096` | `(VIOLATION && confidence >= 0.70)` \|\| `(UNCERTAIN && confidence >= 0.75)` |
+| `RG-SLM-006` | `TEST_ORACLE_QUALITY` | diff 변경 `#[test]` 본문 + 호출 프로덕션 타입의 공개 `prod_api` 목록 대상 약한/불완전 오라클(카운터·플래그 전용, 잘못된 id/경로, 복구 누락) 검출 | Harmony `--reasoning-format auto --reasoning-effort low` (설정 가능 `low`/`medium`/`high`) | `4096` | `(VIOLATION && confidence >= 0.70)` \|\| `(UNCERTAIN && confidence >= 0.75)` |
 
 4. **비용 역전(오탐 폭주) 및 6GB VRAM 보호 규칙:**
-   - 샘플링 파라미터 고정: `temperature = 0.0`, `top_p = 1.0`, `seed = 42`, `repeat_penalty = 1.05`.
-   - 강제 JSON 출력: OpenAI `response_format: { "type": "json_schema", "json_schema": { "strict": true, ... } }` (GBNF 문법 제약 디코딩).
-   - 서버·요청 상한: `n_ctx = 8192` (설정 가능 `512..=524288`), `n_parallel = 1`, 입력 상한 `<= 6,144` 토큰, `audit` 1회당 최대 SLM 호출 슬라이스 `<= 8`건(초과 시 정적 위험도 상위 8건만 트리아지하고 잔여 건은 Tier 2 정적 규칙으로 즉시 차단).
+   - 샘플링 파라미터 고정: `temperature = 0.0`, `top_p = 1.0`, `seed = 42`, `repeat_penalty = 1.05` (`gpt-oss-20b` 반복 루프 방지).
+   - 사이드이펙트 Fail-Closed 하한 & 컨텍스트 보존: `DiffLogicAndInvariantScout`에서 `sibling_parity` 비대칭(`BTreeMap`/`HashMap`/`HashSet`/`.extension(`/`.to_ascii_lowercase(`/`eq_ignore_ascii_case`) 또는 `owner_state`+`caller_site`+상태 변이+조기 반환/fallible 경로가 확인되면 SLM의 `BENIGN` 판정에도 `escalated = true` + `[HARNESS FAIL-CLOSED: ...]` 접두사로 프런티어 패킷에 강제 전달하며, 미에스컬레이션 `BusinessLogicReviewUnit`에도 `linked_context_refs` 좌표를 보존한다(토큰 예산 초과 시 스니펫 본문만 선제 제거).
+   - 강제 JSON 출력: `response_format: json_schema` (`strict: true`) 우선 사용, Harmony + GBNF 충돌(HTTP 500 / 파싱 실패) 시 `json_object` + 엄격 클라이언트 스키마 검증으로 1회 자동 재시도.
+   - 서버·요청 상한: `n_ctx = 16384` (설정 가능 `512..=524288`), `n_parallel = 1`, 입력 상한 `<= 6,144` 토큰 (`[LINKED_CONTEXT]` 저우선 스니펫 선축약으로 주 diff 본문 보존), `audit` 1회당 기본 상한 `max_slices_per_audit = 8` + `max_diff_scout_slices = 6` + `max_test_scout_slices = 2`.
    - 과업 1~3에서 `confidence < 0.78` 또는 `verdict == "UNCERTAIN"`인 모호 건은 프런티어 오탐 헛호출에 의한 비용 역전을 막기 위해 Tier 4 패킷으로 올리지 않고 로컬 감사 로그(`.rattle-gate/slm_audit.jsonl`)에만 기록한다.
 
 ### 9.2 프런티어 토큰 절감용 이중 출력 포맷 (Tier 4)
@@ -735,7 +737,7 @@ JSON 정식 출력(`.rattle-gate/frontier_packet.json`)과 1:1 동형 Markdown �
 | 비즈니스 도메인 수식 및 기획 의도 정답성 | 할인율 부호·세율·물리 계수 오기입과 동일 오해를 반영한 테스트는 구문·변이 테스트를 모두 통과함 | 프런티어 LLM 1회 리뷰 + 인간 도메인 승인 |
 | 일반 루프·재귀 정지 문제(Halting) 및 분산 Liveness | `specs/*.mmd` 유한 상태 기계 외부의 동적 입력 의존 종료성·네트워크 파티션 합의 진행성은 결정 불가능 | 프런티어 리뷰 / 필요 시 Kani·TLA+ 외부 확장 |
 | `[tcb]` 외부 C/C++/GPU 바이너리, 비-Rust 셰이더(`.wgsl`) 및 외부 DB 런타임 드리프트 | ArchGate는 Rust 소스 전용 게이트이며 `.wgsl` 색공간 파이프라인·링크된 바이너리 메모리 오염·외부 인프라 실제 스키마 상태는 정적 관측 불가 | 런타임 통합 검증·새니타이저(ASan/MSan)·시각 E2E 테스트 |
-| 타 크레이트 피호출 함수 본문 구현 증명 | `FrontierReviewPacket`의 단일 샷 토큰 방화벽 유지를 위해 피호출 *시그니처*만 포함하며 외부 구현 본문은 미포함(의심 지목 후 프런티어 확인 이관) | `RG-SLM-005` 에스컬레이션 기반 프런티어 LLM 검증·수정 |
+| 2+ 홉 간접 파급 및 타 크레이트 깊숙한 본문 구현 증명 | 로컬 SLM은 토큰 방화벽(`<= 6,144` tok) 유지를 위해 **1-hop `[LINKED_CONTEXT]`** (`owner_state`, `sibling_method`, `sibling_parity`, 같은 크레이트 `callee_body`, `caller_site`)와 `FrontierReviewPacket`의 피호출 *시그니처*만 포함하며, 2홉 이상 간접 본문은 미포함 | `RG-SLM-005`/`006` 에스컬레이션(`linked_context_refs`) 기반 프런티어 LLM 검증·수정 |
 | 초기 신뢰 기판 오염 및 인간 승인권자 공모 | `trust-lock` 이전 이미 약화된 레거시 테스트 또는 잘못 승인된 `[[mutant_exceptions]]` | 인간 코드오너(CODEOWNERS) 감사 |
 
 ---

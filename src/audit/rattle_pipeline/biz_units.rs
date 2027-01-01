@@ -27,17 +27,14 @@ const SIG_CONCURRENCY: &str = "concurrency:lock_or_epoch";
 const SIG_SHORTCIRCUIT_TAKE: &str = "state:shortcircuit_or_take";
 const SIG_CLONED_WRAPPER: &str = "ownership:cloned_wrapper";
 const SIG_MUT_UPDATE: &str = "state:mut_update";
+const SIG_FALLIBLE_AFTER_MUT: &str = "state:fallible_after_mut";
+const SIG_EARLY_RETURN_CACHE: &str = "state:early_return_cache";
+const SIG_PATH_FS_POLICY: &str = "io:path_or_fs_policy";
 const DEFAULT_SCOUT_MAX_LINES: usize = 120;
 
-const CONCURRENCY_KEYWORDS: [&str; 7] = [
-    "lock",
-    "mutex",
-    "rwlock",
-    "borrow_mut",
-    "epoch",
-    "atomic",
-    "fence",
-];
+const CONCURRENCY_KEYWORDS: &str = "lock mutex rwlock borrow_mut epoch atomic fence";
+const CACHE_KEYWORDS: &str = "hash cache unchanged banner dirty tracked";
+const PATH_POLICY_KEYWORDS: &str = "extension is_file metadata btreemap hashset normalize";
 
 pub(super) struct CollectedBizUnit {
     unit: BusinessLogicUnit,
@@ -73,6 +70,24 @@ impl CollectedBizUnit {
     pub(super) fn set_callee_signatures(&mut self, sigs: Vec<String>) {
         if !sigs.is_empty() {
             self.facts.callee_signatures = sigs;
+        }
+    }
+
+    pub(super) fn set_scout_slice(&mut self, slice: NumberedCodeSlice) {
+        self.scout_slice = slice;
+    }
+
+    pub(super) fn set_linked_context(
+        &mut self,
+        links: Vec<crate::graph::slice_facts::LinkedContextSnippet>,
+    ) {
+        self.facts.linked_context = links;
+    }
+
+    pub(super) fn owner_and_fn(&self) -> (Option<&str>, &str) {
+        match self.facts.enclosing_fn.rsplit_once("::") {
+            Some((owner, func)) => (Some(owner.rsplit("::").next().unwrap_or(owner)), func),
+            None => (None, self.facts.enclosing_fn.as_str()),
         }
     }
 
@@ -143,19 +158,49 @@ struct RiskVisitor {
     signals: BTreeSet<&'static str>,
     take_or_swap_count: usize,
     shortcircuit_depth: usize,
+    saw_self_assign: bool,
 }
 
 impl RiskVisitor {
     fn check_ident(&mut self, ident: &str) {
         let lower = ident.to_ascii_lowercase();
-        if CONCURRENCY_KEYWORDS.iter().any(|k| lower.contains(k)) {
+        if CONCURRENCY_KEYWORDS.split(' ').any(|k| lower.contains(k)) {
             self.signals.insert(SIG_CONCURRENCY);
+        }
+        if CACHE_KEYWORDS.split(' ').any(|k| lower.contains(k)) {
+            self.signals.insert(SIG_EARLY_RETURN_CACHE);
+        }
+        if PATH_POLICY_KEYWORDS.split(' ').any(|k| lower.contains(k)) {
+            self.signals.insert(SIG_PATH_FS_POLICY);
         }
     }
 }
 
 impl<'ast> Visit<'ast> for RiskVisitor {
     fn visit_item(&mut self, _: &'ast Item) {}
+
+    fn visit_expr_assign(&mut self, n: &'ast syn::ExprAssign) {
+        if let syn::Expr::Field(ef) = n.left.as_ref()
+            && matches!(ef.base.as_ref(), syn::Expr::Path(p) if p.path.is_ident("self"))
+        {
+            self.saw_self_assign = true;
+        }
+        visit::visit_expr_assign(self, n);
+    }
+
+    fn visit_expr_try(&mut self, n: &'ast syn::ExprTry) {
+        if self.saw_self_assign {
+            self.signals.insert(SIG_FALLIBLE_AFTER_MUT);
+        }
+        visit::visit_expr_try(self, n);
+    }
+
+    fn visit_expr_match(&mut self, n: &'ast syn::ExprMatch) {
+        if self.saw_self_assign {
+            self.signals.insert(SIG_FALLIBLE_AFTER_MUT);
+        }
+        visit::visit_expr_match(self, n);
+    }
 
     fn visit_expr_path(&mut self, n: &'ast ExprPath) {
         for seg in &n.path.segments {
@@ -568,6 +613,18 @@ fn detect_focus_and_risk(
     }
     if rv.signals.contains(SIG_CLONED_WRAPPER) {
         reasons.push(SIG_CLONED_WRAPPER.to_owned());
+        score = score.saturating_add(2);
+    }
+    if rv.signals.contains(SIG_FALLIBLE_AFTER_MUT) {
+        reasons.push(SIG_FALLIBLE_AFTER_MUT.to_owned());
+        score = score.saturating_add(3);
+    }
+    if rv.signals.contains(SIG_EARLY_RETURN_CACHE) && !facts.early_return_lines.is_empty() {
+        reasons.push(SIG_EARLY_RETURN_CACHE.to_owned());
+        score = score.saturating_add(2);
+    }
+    if rv.signals.contains(SIG_PATH_FS_POLICY) {
+        reasons.push(SIG_PATH_FS_POLICY.to_owned());
         score = score.saturating_add(2);
     }
     if !facts.mutated_places.is_empty() {

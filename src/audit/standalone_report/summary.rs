@@ -6,7 +6,7 @@ use serde::Serialize;
 use crate::audit::frontier_packet::ArchitectureWarning;
 use crate::audit::rattle_pipeline::{
     ArchGovernanceBundle, PacketCollectInput, SlmRunPolicy, collect_arch_governance_for_packet,
-    collect_slm_candidates_and_context,
+    collect_slm_candidates_and_context, collect_slm_candidates_and_context_with_vcs,
 };
 use crate::audit::slm_sidecar::{self, SlmTriageRecord, SlmVerdict};
 use crate::audit::{AuditReport, HygieneFinding, SignalFinding};
@@ -241,12 +241,24 @@ pub(super) fn run_optional_slm_pass(
         };
     }
     let prod_files = collect_prod_rs_files(input.graph);
+    let diff_scope: BTreeSet<String> = input
+        .graph
+        .files
+        .iter()
+        .filter(|(rel, meta)| {
+            matches!(meta.role, FileRole::Prod | FileRole::Test)
+                && Path::new(rel.as_str())
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        })
+        .map(|(rel, _)| rel.clone())
+        .collect();
     let diff_lines = input
         .ctx
         .vcs
-        .changed_lines_by_file_since(input.paths, "HEAD", &prod_files)
+        .changed_lines_by_file_since(input.paths, "HEAD", &diff_scope)
         .unwrap_or_default();
-    let bundle = collect_slm_candidates_and_context(&PacketCollectInput {
+    let pkt_in = PacketCollectInput {
         paths: input.paths,
         cfg: input.cfg,
         graph: input.graph,
@@ -254,12 +266,19 @@ pub(super) fn run_optional_slm_pass(
         target_files: &prod_files,
         diff_lines_by_file: &diff_lines,
         scip_lookup: input.scip_lookup,
-    });
+    };
+    let bundle = if diff_lines.is_empty() {
+        collect_slm_candidates_and_context(&pkt_in)
+    } else {
+        collect_slm_candidates_and_context_with_vcs(&pkt_in, Some(&input.ctx.vcs), "HEAD")
+    };
     let max_total = input.opts.max_slm_slices.max(1);
-    let scout_take = input
+    let scout_budget = input
         .cfg
         .slm_sidecar()
         .max_diff_scout_slices
+        .saturating_add(input.cfg.slm_sidecar().max_test_scout_slices);
+    let scout_take = scout_budget
         .min(max_total)
         .min(bundle.diff_scout_candidates.len());
     let rest_take = max_total

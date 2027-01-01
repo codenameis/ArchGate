@@ -26,6 +26,7 @@ pub enum SlmTaskKind {
     BorrowEvasionCloneOrParseViolation,
     SemanticHollowStub,
     DiffLogicAndInvariantScout,
+    TestOracleQuality,
 }
 
 impl SlmTaskKind {
@@ -37,6 +38,7 @@ impl SlmTaskKind {
             Self::SemanticHollowStub => "RG-SLM-003",
             Self::UnsafeSafetyCommentAlignment => "RG-SLM-004",
             Self::DiffLogicAndInvariantScout => "RG-SLM-005",
+            Self::TestOracleQuality => "RG-SLM-006",
         }
     }
 
@@ -48,6 +50,7 @@ impl SlmTaskKind {
             Self::BorrowEvasionCloneOrParseViolation => "BORROW_EVASION_CLONE_OR_PARSE_VIOLATION",
             Self::SemanticHollowStub => "SEMANTIC_HOLLOW_STUB",
             Self::DiffLogicAndInvariantScout => "DIFF_LOGIC_AND_INVARIANT_SCOUT",
+            Self::TestOracleQuality => "TEST_ORACLE_QUALITY",
         }
     }
 
@@ -59,8 +62,19 @@ impl SlmTaskKind {
             Self::ErrSwallowVsFallback => 2,
             Self::BorrowEvasionCloneOrParseViolation => 3,
             Self::DiffLogicAndInvariantScout => 4,
+            Self::TestOracleQuality => 5,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedContextSnippet {
+    pub relation: String,
+    pub symbol: String,
+    pub file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub code: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +90,8 @@ pub struct StaticFacts {
     pub pointer_width_facts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paired_test_assertions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_context: Vec<LinkedContextSnippet>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +270,7 @@ fn build_one_fn_facts(
         callee_signatures: callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts,
         paired_test_assertions: Vec::new(),
+        linked_context: Vec::new(),
     };
     (enclosing_fn, facts, callee_names)
 }
@@ -434,6 +451,7 @@ fn emit_fn_candidates(
         callee_signatures: visitor.callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts.clone(),
         paired_test_assertions: Vec::new(),
+        linked_context: Vec::new(),
     };
     let mut push_kind = |task_kind: SlmTaskKind, target_line: usize, fact_line: usize| {
         let slice = build_dominator_folded_slice(

@@ -2,12 +2,14 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::WorkspaceGraph;
+use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use crate::graph::slice_facts::{
-    SlmExtractOptions, SlmSliceCandidate, SlmTaskKind, StaticFacts,
-    extract_slm_candidates_with_opts,
+    LinkedContextSnippet, NumberedCodeSlice, SlmExtractOptions, SlmSliceCandidate, SlmTaskKind,
+    StaticFacts, extract_slm_candidates_with_opts,
 };
 use crate::policy::{FileRole, RattleGateConfig};
 use crate::scip::ScipSymbolLookup;
+use crate::vcs::VcsBackend;
 use crate::workspace::WorkspacePaths;
 
 use super::super::frontier_packet::{BusinessLogicUnit, ResolvedSignature};
@@ -15,6 +17,11 @@ use super::biz_units::{
     CollectedBizUnit, FileBizUnitsReq, TestAssertionEntry, collect_file_biz_units,
     collect_file_biz_units_rich, extract_file_test_entries,
 };
+use super::context_links::{
+    LinkAttachCtx, WorkspaceSigIndex, attach_linked_context, imp_owner_name, is_trivial_name,
+};
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
 
 pub(crate) struct PacketCollectInput<'a> {
     pub(crate) paths: &'a WorkspacePaths,
@@ -37,9 +44,16 @@ pub(crate) struct PacketContextBundle {
 pub(crate) fn collect_slm_candidates_and_context(
     input: &PacketCollectInput<'_>,
 ) -> PacketContextBundle {
+    collect_slm_candidates_and_context_with_vcs(input, None, "HEAD")
+}
+
+pub(crate) fn collect_slm_candidates_and_context_with_vcs(
+    input: &PacketCollectInput<'_>,
+    vcs: Option<&VcsBackend>,
+    base_ref: &str,
+) -> PacketContextBundle {
     let pkg_map = input.pkg_map;
-    let (sig_by_short, result_returning_fns) =
-        index_workspace_sigs(input.paths, input.graph, pkg_map);
+    let sig_index = WorkspaceSigIndex::build(input.paths, input.graph, pkg_map);
     let workspace_test_entries = collect_workspace_test_entries(input.paths, input.graph);
     let mut all_candidates = Vec::new();
     let mut rich_units: Vec<(String, CollectedBizUnit)> = Vec::new();
@@ -47,7 +61,7 @@ pub(crate) fn collect_slm_candidates_and_context(
     let mut plain_meta: Vec<(StaticFacts, Vec<String>)> = Vec::new();
     let mut scip_sigs_seen = BTreeSet::new();
     let mut scip_sigs = Vec::new();
-    let mut referenced_short_names = BTreeSet::new();
+    let mut referenced_sigs: BTreeMap<String, ResolvedSignature> = BTreeMap::new();
     let mut seq = 0usize;
     let include_sigs = input.cfg.frontier_packet().include_callee_signatures;
     let scout_max_lines = input.cfg.slm_sidecar().diff_scout_max_lines;
@@ -77,12 +91,17 @@ pub(crate) fn collect_slm_candidates_and_context(
                 start_seq: seq,
                 scip_result_lines: file_scip.as_ref(),
                 diff_lines: input.diff_lines_by_file.get(rel),
-                result_returning_fns: Some(&result_returning_fns),
+                result_returning_fns: Some(&sig_index.result_returning_fns),
             },
         );
         seq += cands.len();
         if include_sigs {
-            enrich_candidate_signatures(&mut cands, &sig_by_short, &mut referenced_short_names);
+            enrich_candidate_signatures(
+                &mut cands,
+                &sig_index,
+                (rel, pkg_name),
+                &mut referenced_sigs,
+            );
             collect_scip_sigs_for_cands(
                 input.scip_lookup,
                 rel,
@@ -116,14 +135,21 @@ pub(crate) fn collect_slm_candidates_and_context(
     if include_sigs {
         enrich_biz_unit_signatures(
             &mut rich_units,
-            &sig_by_short,
-            &mut referenced_short_names,
+            &sig_index,
+            pkg_map,
+            &mut referenced_sigs,
             input.scip_lookup,
             (&mut scip_sigs_seen, &mut scip_sigs),
         );
     }
-    let diff_scout_candidates =
-        build_diff_scout_candidates(&rich_units, &all_candidates, max_scouts);
+    let diff_scout_candidates = finalize_scouts_and_tests(
+        input,
+        vcs,
+        base_ref,
+        &sig_index,
+        &mut rich_units,
+        &all_candidates,
+    );
     for (_, item) in rich_units {
         let (unit, meta) = item.into_unit_and_meta();
         biz_units.push(unit);
@@ -133,8 +159,7 @@ pub(crate) fn collect_slm_candidates_and_context(
     all_candidates.sort_by_key(|c| (!c.in_diff, c.task_kind.priority(), c.target_line));
     let resolved_sigs = finalize_resolved_sigs(
         include_sigs,
-        &referenced_short_names,
-        &sig_by_short,
+        &referenced_sigs,
         &mut scip_sigs_seen,
         scip_sigs,
     );
@@ -145,6 +170,386 @@ pub(crate) fn collect_slm_candidates_and_context(
         biz_units,
         biz_meta,
     }
+}
+
+fn finalize_scouts_and_tests(
+    input: &PacketCollectInput<'_>,
+    vcs: Option<&VcsBackend>,
+    base_ref: &str,
+    sig_index: &WorkspaceSigIndex,
+    rich_units: &mut [(String, CollectedBizUnit)],
+    all_candidates: &[SlmSliceCandidate],
+) -> Vec<SlmSliceCandidate> {
+    if let Some(vcs_backend) = vcs {
+        attach_base_removed_lines(
+            input.paths,
+            vcs_backend,
+            base_ref,
+            sig_index,
+            input.diff_lines_by_file,
+            rich_units,
+        );
+    }
+    let mut scouts = build_diff_scout_candidates(
+        rich_units,
+        all_candidates,
+        input.cfg.slm_sidecar().max_diff_scout_slices,
+    );
+    let link_ctx = LinkAttachCtx {
+        sig_index,
+        pkg_map: input.pkg_map,
+        max_lines: input.cfg.slm_sidecar().max_linked_context_lines,
+    };
+    for scout in &mut scouts {
+        attach_linked_context(&link_ctx, scout);
+        if !scout.static_facts.linked_context.is_empty()
+            && let Some((_, unit)) = rich_units.iter_mut().find(|(rel, u)| {
+                rel == &scout.code_slice.file
+                    && u.enclosing_fn() == scout.static_facts.enclosing_fn
+                    && u.target_line() == scout.target_line
+            })
+        {
+            unit.set_linked_context(scout.static_facts.linked_context.clone());
+        }
+    }
+    scouts.extend(collect_test_oracle_candidates(
+        input,
+        sig_index,
+        input.cfg.slm_sidecar().max_test_scout_slices,
+        input.cfg.slm_sidecar().diff_scout_max_lines,
+    ));
+    scouts
+}
+
+struct DiffTestHit {
+    rel: String,
+    fn_name: String,
+    span: (usize, usize),
+    target_line: usize,
+    idents: Vec<String>,
+}
+
+fn collect_test_oracle_candidates(
+    input: &PacketCollectInput<'_>,
+    sig_index: &WorkspaceSigIndex,
+    max_scouts: usize,
+    max_lines: usize,
+) -> Vec<SlmSliceCandidate> {
+    if max_scouts == 0 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (rel, analyzed) in &input.graph.files {
+        if !matches!(analyzed.role, FileRole::Test | FileRole::Prod) {
+            continue;
+        }
+        let Some(diff_lines) = input.diff_lines_by_file.get(rel).filter(|d| !d.is_empty()) else {
+            continue;
+        };
+        let Ok(src) = std::fs::read_to_string(input.paths.root.join(rel)) else {
+            continue;
+        };
+        let Ok(ast) = syn::parse_file(&src) else {
+            continue;
+        };
+        collect_diff_tests_in_items(rel, &ast.items, diff_lines, &mut hits);
+    }
+    let empty = BTreeSet::new();
+    hits.into_iter()
+        .take(max_scouts)
+        .enumerate()
+        .filter_map(|(idx, hit)| {
+            let src = std::fs::read_to_string(input.paths.root.join(&hit.rel)).ok()?;
+            let lines: Vec<&str> = src.lines().collect();
+            let dref = input.diff_lines_by_file.get(&hit.rel).unwrap_or(&empty);
+            let cap_end = hit
+                .span
+                .1
+                .min(lines.len())
+                .min(hit.span.0 + max_lines.saturating_sub(1));
+            let slice = build_unified_marked_slice(&SliceBuildReq {
+                rel: &hit.rel,
+                lines: &lines,
+                span: (hit.span.0, cap_end),
+                diff_lines: dref,
+                before_src: None,
+                owner: None,
+                fn_name: &hit.fn_name,
+            });
+            let paired = slice
+                .numbered_code
+                .lines()
+                .filter(|l| l.contains("assert"))
+                .take(8)
+                .map(|l| l.trim().to_owned())
+                .collect();
+            Some(SlmSliceCandidate {
+                request_id: format!("test-scout-{:04}", idx + 1),
+                task_kind: SlmTaskKind::TestOracleQuality,
+                candidate_rule_id: SlmTaskKind::TestOracleQuality
+                    .candidate_rule_id()
+                    .to_owned(),
+                target_line: hit.target_line,
+                static_facts: StaticFacts {
+                    enclosing_fn: hit.fn_name.clone(),
+                    layer_role: "test".to_owned(),
+                    fn_signature: format!("fn {}()", hit.fn_name),
+                    paired_test_assertions: paired,
+                    linked_context: build_prod_api_snippets(sig_index, &hit.idents),
+                    ..StaticFacts::default()
+                },
+                code_slice: slice,
+                referenced_callees: hit.idents,
+                in_diff: true,
+            })
+        })
+        .collect()
+}
+
+fn build_prod_api_snippets(
+    sig_index: &WorkspaceSigIndex,
+    referenced_idents: &[String],
+) -> Vec<LinkedContextSnippet> {
+    let mut owners = BTreeSet::new();
+    for id in referenced_idents {
+        if sig_index.by_owner.contains_key(id) {
+            owners.insert(id.clone());
+        } else if let Some(defs) = sig_index.by_short.get(id)
+            && defs.len() == 1
+            && let Some(owner) = defs.first().and_then(|d| d.owner_type.as_ref())
+        {
+            owners.insert(owner.clone());
+        }
+    }
+    let mut lines = Vec::new();
+    for owner in owners {
+        let Some(methods) = sig_index.by_owner.get(&owner) else {
+            continue;
+        };
+        for m in methods.iter().filter(|m| m.is_pub) {
+            if lines.len() >= 14 {
+                break;
+            }
+            lines.push(format!(
+                "{owner}::{}  // {}:{}",
+                m.sig.rendered_signature, m.rel, m.start_line
+            ));
+        }
+    }
+    if lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![LinkedContextSnippet {
+            relation: "prod_api".to_owned(),
+            symbol: "available observable production APIs".to_owned(),
+            file: "workspace".to_owned(),
+            start_line: 1,
+            end_line: lines.len(),
+            code: lines.join("\n"),
+        }]
+    }
+}
+
+fn collect_diff_tests_in_items(
+    rel: &str,
+    items: &[syn::Item],
+    diff_lines: &BTreeSet<usize>,
+    out: &mut Vec<DiffTestHit>,
+) {
+    struct TestRefVisitor {
+        idents: BTreeSet<String>,
+    }
+    impl<'ast> Visit<'ast> for TestRefVisitor {
+        fn visit_expr_path(&mut self, n: &'ast syn::ExprPath) {
+            if let Some(last) = n.path.segments.last()
+                && !is_trivial_name(&last.ident.to_string())
+            {
+                self.idents.insert(last.ident.to_string());
+            }
+            visit::visit_expr_path(self, n);
+        }
+        fn visit_expr_method_call(&mut self, n: &'ast syn::ExprMethodCall) {
+            let s = n.method.to_string();
+            if !is_trivial_name(&s) {
+                self.idents.insert(s);
+            }
+            visit::visit_expr_method_call(self, n);
+        }
+    }
+    for item in items {
+        match item {
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_diff_tests_in_items(rel, inner, diff_lines, out);
+                }
+            }
+            syn::Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
+                let s = f.sig.span().start().line.max(1);
+                let e = f.block.span().end().line.max(s);
+                if let Some(&target_line) = diff_lines.range(s..=e).next() {
+                    let mut v = TestRefVisitor {
+                        idents: BTreeSet::new(),
+                    };
+                    v.visit_block(&f.block);
+                    out.push(DiffTestHit {
+                        rel: rel.to_owned(),
+                        fn_name: f.sig.ident.to_string(),
+                        span: (s, e),
+                        target_line,
+                        idents: v.idents.into_iter().collect(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn attach_base_removed_lines(
+    paths: &WorkspacePaths,
+    vcs: &VcsBackend,
+    base_ref: &str,
+    sig_index: &WorkspaceSigIndex,
+    diff_lines_by_file: &BTreeMap<String, BTreeSet<usize>>,
+    rich_units: &mut [(String, CollectedBizUnit)],
+) {
+    let mut before_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let empty = BTreeSet::new();
+    for (rel, item) in rich_units.iter_mut() {
+        let before = before_cache
+            .entry(rel.clone())
+            .or_insert_with(|| vcs.ref_file_contents(paths, base_ref, rel).ok().flatten());
+        let Some(before_src) = before.as_deref() else {
+            continue;
+        };
+        let Some(cur_lines_owned) = sig_index.file_lines(rel) else {
+            continue;
+        };
+        let cur_lines: Vec<&str> = cur_lines_owned.iter().map(String::as_str).collect();
+        let diff_lines = diff_lines_by_file.get(rel).unwrap_or(&empty);
+        let (owner, fn_name) = item.owner_and_fn();
+        let updated = build_unified_marked_slice(&SliceBuildReq {
+            rel,
+            lines: &cur_lines,
+            span: item.scout_span(),
+            diff_lines,
+            before_src: Some(before_src),
+            owner,
+            fn_name,
+        });
+        item.set_scout_slice(updated);
+    }
+}
+
+struct SliceBuildReq<'a> {
+    rel: &'a str,
+    lines: &'a [&'a str],
+    span: (usize, usize),
+    diff_lines: &'a BTreeSet<usize>,
+    before_src: Option<&'a str>,
+    owner: Option<&'a str>,
+    fn_name: &'a str,
+}
+
+fn build_unified_marked_slice(req: &SliceBuildReq<'_>) -> NumberedCodeSlice {
+    let start_line = req.span.0.max(1);
+    let end_line = req.span.1.min(req.lines.len()).max(start_line);
+    let cur = req
+        .lines
+        .get(start_line.saturating_sub(1)..end_line)
+        .unwrap_or(&[]);
+    let mut out = Vec::with_capacity(cur.len() + 4);
+    if let Some(prev) = req.before_src {
+        let removed = collect_removed_fn_lines(prev, req.owner, req.fn_name, cur);
+        if !removed.is_empty() {
+            out.push("   - | // [removed from base ref]".to_owned());
+            out.extend(removed.into_iter().map(|old| format!("   - | {old}")));
+        }
+    }
+    for (idx, text) in cur.iter().enumerate() {
+        let ln = start_line + idx;
+        let mark = if req.diff_lines.contains(&ln) {
+            '+'
+        } else {
+            ' '
+        };
+        out.push(format!("{ln:>4}{mark} | {text}"));
+    }
+    let line_count = out.len();
+    NumberedCodeSlice {
+        file: req.rel.to_owned(),
+        start_line,
+        end_line,
+        line_count,
+        numbered_code: out.join("\n"),
+    }
+}
+
+fn collect_removed_fn_lines(
+    before_src: &str,
+    owner: Option<&str>,
+    short_fn: &str,
+    cur_lines: &[&str],
+) -> Vec<String> {
+    let Ok(ast) = syn::parse_file(before_src) else {
+        return Vec::new();
+    };
+    let old_lines: Vec<&str> = before_src.lines().collect();
+    let Some((s, e)) = find_fn_span_in_items(&ast.items, owner, short_fn) else {
+        return Vec::new();
+    };
+    let cur_set: BTreeSet<&str> = cur_lines.iter().map(|l| l.trim()).collect();
+    old_lines
+        .get(s.saturating_sub(1)..e.min(old_lines.len()))
+        .unwrap_or(&[])
+        .iter()
+        .filter(|l| {
+            let t = l.trim();
+            !t.is_empty() && !matches!(t, "{" | "}") && !cur_set.contains(t)
+        })
+        .take(16)
+        .map(|l| (*l).to_owned())
+        .collect()
+}
+
+fn find_fn_span_in_items(
+    items: &[syn::Item],
+    owner: Option<&str>,
+    short_fn: &str,
+) -> Option<(usize, usize)> {
+    for item in items {
+        match item {
+            syn::Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
+                if let Some((_, inner)) = &m.content
+                    && let Some(hit) = find_fn_span_in_items(inner, owner, short_fn)
+                {
+                    return Some(hit);
+                }
+            }
+            syn::Item::Fn(f) if owner.is_none() && f.sig.ident == short_fn => {
+                return Some((
+                    f.sig.span().start().line.max(1),
+                    f.block.span().end().line.max(1),
+                ));
+            }
+            syn::Item::Impl(imp)
+                if !attrs_have_cfg_test(&imp.attrs)
+                    && imp_owner_name(&imp.self_ty).as_deref() == owner =>
+            {
+                if let Some(hit) = imp.items.iter().find_map(|ii| match ii {
+                    syn::ImplItem::Fn(f) if f.sig.ident == short_fn => Some((
+                        f.sig.span().start().line.max(1),
+                        f.block.span().end().line.max(1),
+                    )),
+                    _ => None,
+                }) {
+                    return Some(hit);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 struct DiffUnitMode {
@@ -194,28 +599,34 @@ fn collect_prod_diff_units(
 
 fn enrich_biz_unit_signatures(
     rich_units: &mut [(String, CollectedBizUnit)],
-    sig_by_short: &BTreeMap<String, ResolvedSignature>,
-    referenced: &mut BTreeSet<String>,
+    sig_index: &WorkspaceSigIndex,
+    pkg_map: &BTreeMap<String, (String, String)>,
+    referenced: &mut BTreeMap<String, ResolvedSignature>,
     scip_lookup: Option<&ScipSymbolLookup<'_>>,
     scip_out: (&mut BTreeSet<String>, &mut Vec<ResolvedSignature>),
 ) {
     let (seen, out) = scip_out;
     for (rel, item) in rich_units.iter_mut() {
+        let pkg = pkg_map.get(rel).map_or("workspace", |(p, _)| p.as_str());
         let mut enriched = Vec::new();
         for callee in item.referenced_callees() {
             let short = callee.rsplit("::").next().unwrap_or(callee.as_str());
-            if let Some(sig) = sig_by_short.get(short) {
-                referenced.insert(short.to_owned());
-                if !enriched.contains(&sig.rendered_signature) {
-                    enriched.push(sig.rendered_signature.clone());
+            if let Some(def) = sig_index.resolve_for_caller(rel, pkg, short) {
+                referenced
+                    .entry(def.sig.symbol_path.clone())
+                    .or_insert_with(|| def.sig.clone());
+                if !enriched.contains(&def.sig.rendered_signature) {
+                    enriched.push(def.sig.rendered_signature.clone());
                 }
             }
             if let Some(base) = short.strip_suffix("_cloned")
-                && let Some(sig) = sig_by_short.get(base)
+                && let Some(def) = sig_index.resolve_for_caller(rel, pkg, base)
             {
-                referenced.insert(base.to_owned());
-                if !enriched.contains(&sig.rendered_signature) {
-                    enriched.push(sig.rendered_signature.clone());
+                referenced
+                    .entry(def.sig.symbol_path.clone())
+                    .or_insert_with(|| def.sig.clone());
+                if !enriched.contains(&def.sig.rendered_signature) {
+                    enriched.push(def.sig.rendered_signature.clone());
                 }
             }
         }
@@ -322,69 +733,36 @@ fn collect_scip_sigs_for_cands(
 
 fn finalize_resolved_sigs(
     include_sigs: bool,
-    referenced: &BTreeSet<String>,
-    sig_by_short: &BTreeMap<String, ResolvedSignature>,
+    referenced: &BTreeMap<String, ResolvedSignature>,
     seen: &mut BTreeSet<String>,
     mut sigs: Vec<ResolvedSignature>,
 ) -> Vec<ResolvedSignature> {
     if !include_sigs {
         return Vec::new();
     }
-    for short in referenced {
-        if let Some(sig) = sig_by_short.get(short)
-            && seen.insert(sig.symbol_path.clone())
-        {
+    for (sym, sig) in referenced {
+        if seen.insert(sym.clone()) {
             sigs.push(sig.clone());
         }
     }
     sigs.into_iter().take(40).collect()
 }
 
-fn index_workspace_sigs(
-    paths: &WorkspacePaths,
-    graph: &WorkspaceGraph,
-    pkg_map: &BTreeMap<String, (String, String)>,
-) -> (BTreeMap<String, ResolvedSignature>, BTreeSet<String>) {
-    let mut sig_by_short: BTreeMap<String, ResolvedSignature> = BTreeMap::new();
-    let mut result_returning_fns: BTreeSet<String> = BTreeSet::new();
-    for (rel, analyzed) in &graph.files {
-        if analyzed.role != FileRole::Prod {
-            continue;
-        }
-        let Ok(src) = std::fs::read_to_string(paths.root.join(rel)) else {
-            continue;
-        };
-        let Ok(ast) = syn::parse_file(&src) else {
-            continue;
-        };
-        let mod_path = pkg_map
-            .get(rel)
-            .map_or_else(|| rel.replace('/', "::"), |(_, m)| m.clone());
-        collect_sigs_from_items(
-            rel,
-            &mod_path,
-            &ast.items,
-            &mut SigCollectOut {
-                sig_by_short: &mut sig_by_short,
-                result_returning_fns: &mut result_returning_fns,
-            },
-        );
-    }
-    (sig_by_short, result_returning_fns)
-}
-
 fn enrich_candidate_signatures(
     cands: &mut [SlmSliceCandidate],
-    sig_by_short: &BTreeMap<String, ResolvedSignature>,
-    referenced: &mut BTreeSet<String>,
+    sig_index: &WorkspaceSigIndex,
+    caller: (&str, &str),
+    referenced: &mut BTreeMap<String, ResolvedSignature>,
 ) {
     for cand in cands {
         let mut enriched = Vec::new();
         for callee in &cand.referenced_callees {
             let short = callee.rsplit("::").next().unwrap_or(callee.as_str());
-            if let Some(sig) = sig_by_short.get(short) {
-                referenced.insert(short.to_owned());
-                enriched.push(sig.rendered_signature.clone());
+            if let Some(def) = sig_index.resolve_for_caller(caller.0, caller.1, short) {
+                referenced
+                    .entry(def.sig.symbol_path.clone())
+                    .or_insert_with(|| def.sig.clone());
+                enriched.push(def.sig.rendered_signature.clone());
             }
         }
         if !enriched.is_empty() {
@@ -408,129 +786,6 @@ pub(super) fn build_scip_result_map(
         }
     }
     map
-}
-
-struct SigCollectOut<'a> {
-    sig_by_short: &'a mut BTreeMap<String, ResolvedSignature>,
-    result_returning_fns: &'a mut BTreeSet<String>,
-}
-
-fn collect_sigs_from_items(
-    rel: &str,
-    mod_path: &str,
-    items: &[syn::Item],
-    out: &mut SigCollectOut<'_>,
-) {
-    let sig_by_short = &mut *out.sig_by_short;
-    let result_returning_fns = &mut *out.result_returning_fns;
-    for item in items {
-        match item {
-            syn::Item::Fn(f) => {
-                let name = f.sig.ident.to_string();
-                if returns_result(&f.sig.output) {
-                    result_returning_fns.insert(name.clone());
-                }
-                let sig = ResolvedSignature {
-                    symbol_path: format!("{mod_path}::{name}"),
-                    defined_at: rel.to_owned(),
-                    rendered_signature: render_fn_sig_from_ast(&f.sig),
-                };
-                sig_by_short.entry(name).or_insert(sig);
-            }
-            syn::Item::Impl(imp) => {
-                for ii in &imp.items {
-                    if let syn::ImplItem::Fn(f) = ii {
-                        let name = f.sig.ident.to_string();
-                        if returns_result(&f.sig.output) {
-                            result_returning_fns.insert(name.clone());
-                        }
-                        let sig = ResolvedSignature {
-                            symbol_path: format!("{mod_path}::{name}"),
-                            defined_at: rel.to_owned(),
-                            rendered_signature: render_fn_sig_from_ast(&f.sig),
-                        };
-                        sig_by_short.entry(name).or_insert(sig);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn returns_result(output: &syn::ReturnType) -> bool {
-    let syn::ReturnType::Type(_, ty) = output else {
-        return false;
-    };
-    matches!(
-        ty.as_ref(),
-        syn::Type::Path(p)
-            if p.path
-                .segments
-                .last()
-                .is_some_and(|s| s.ident == "Result" || s.ident == "IOResult")
-    )
-}
-
-fn render_fn_sig_from_ast(sig: &syn::Signature) -> String {
-    let inputs: Vec<String> = sig
-        .inputs
-        .iter()
-        .map(|arg| match arg {
-            syn::FnArg::Receiver(r) => {
-                if r.mutability.is_some() {
-                    "&mut self".to_owned()
-                } else {
-                    "&self".to_owned()
-                }
-            }
-            syn::FnArg::Typed(pt) => syn_type_compact(pt.ty.as_ref()),
-        })
-        .collect();
-    let ret = match &sig.output {
-        syn::ReturnType::Default => String::new(),
-        syn::ReturnType::Type(_, ty) => format!(" -> {}", syn_type_compact(ty)),
-    };
-    format!("fn {}({}){ret}", sig.ident, inputs.join(", "))
-}
-
-fn syn_type_compact(ty: &syn::Type) -> String {
-    match ty {
-        syn::Type::Reference(r) => {
-            if r.mutability.is_some() {
-                format!("&mut {}", syn_type_compact(&r.elem))
-            } else {
-                format!("&{}", syn_type_compact(&r.elem))
-            }
-        }
-        syn::Type::Path(p) => p
-            .path
-            .segments
-            .iter()
-            .map(|s| match &s.arguments {
-                syn::PathArguments::AngleBracketed(ab) => {
-                    let args = ab
-                        .args
-                        .iter()
-                        .filter_map(|a| match a {
-                            syn::GenericArgument::Type(t) => Some(syn_type_compact(t)),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    if args.is_empty() {
-                        s.ident.to_string()
-                    } else {
-                        format!("{}<{args}>", s.ident)
-                    }
-                }
-                _ => s.ident.to_string(),
-            })
-            .collect::<Vec<_>>()
-            .join("::"),
-        syn::Type::Slice(s) => format!("[{}]", syn_type_compact(&s.elem)),
-        _ => "T".to_owned(),
-    }
 }
 
 #[cfg(test)]
@@ -641,6 +896,60 @@ mod tests {
                 .callee_signatures
                 .iter()
                 .any(|s| s.contains("fn window_cloned(&self)"))
+        );
+    }
+
+    #[test]
+    fn collects_diff_touched_test_oracle_scout_with_prod_apis() {
+        use super::{PacketCollectInput, collect_slm_candidates_and_context};
+        use crate::graph::{self, slice_facts::SlmTaskKind};
+        use crate::policy::RattleGateConfig;
+        use crate::workspace::WorkspacePaths;
+        use std::collections::{BTreeMap, BTreeSet};
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Session;\nimpl Session {\n pub fn reload(&mut self) -> usize { 1 }\n pub fn build_paint_scene(&self) -> usize { 42 }\n}\n").unwrap();
+        std::fs::write(root.join("tests/e2e.rs"), "use demo::Session;\n#[test]\nfn checks_counter_only() {\n let mut s = Session;\n assert_eq!(s.reload(), 1);\n}\n").unwrap();
+        let paths = WorkspacePaths::new(root, None).unwrap();
+        let graph = graph::analyze_workspace(&paths).unwrap();
+        let pkg_map = BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            ("demo".to_owned(), "demo".to_owned()),
+        )]);
+        let diffs = BTreeMap::from([("tests/e2e.rs".to_owned(), BTreeSet::from([5_usize]))]);
+        let bundle = collect_slm_candidates_and_context(&PacketCollectInput {
+            paths: &paths,
+            cfg: &RattleGateConfig::default(),
+            graph: &graph,
+            pkg_map: &pkg_map,
+            target_files: &BTreeSet::new(),
+            diff_lines_by_file: &diffs,
+            scip_lookup: None,
+        });
+        assert_eq!(bundle.diff_scout_candidates.len(), 1);
+        assert_eq!(
+            bundle.diff_scout_candidates[0].task_kind,
+            SlmTaskKind::TestOracleQuality
+        );
+        assert_eq!(
+            bundle.diff_scout_candidates[0].request_id,
+            "test-scout-0001"
+        );
+        assert!(
+            bundle.diff_scout_candidates[0]
+                .static_facts
+                .linked_context
+                .iter()
+                .any(|s| s.relation == "prod_api" && s.code.contains("build_paint_scene"))
         );
     }
 }

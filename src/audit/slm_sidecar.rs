@@ -85,7 +85,7 @@ pub fn should_escalate(
             response.verdict == SlmVerdict::Violation
                 && response.confidence >= cfg.escalation_confidence_threshold
         }
-        SlmTaskKind::DiffLogicAndInvariantScout => {
+        SlmTaskKind::DiffLogicAndInvariantScout | SlmTaskKind::TestOracleQuality => {
             (response.verdict == SlmVerdict::Violation
                 && response.confidence >= cfg.diff_scout_confidence_threshold)
                 || (response.verdict == SlmVerdict::Uncertain
@@ -128,10 +128,11 @@ pub fn triage_candidates_optional_log(
     audit_log_rel: Option<&str>,
 ) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
     let endpoint = LoopbackEndpoint::parse(&cfg.endpoint)?;
-    let _session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
+    let session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
     let cap = cfg
         .max_slices_per_audit
         .saturating_add(cfg.max_diff_scout_slices)
+        .saturating_add(cfg.max_test_scout_slices)
         .min(candidates.len());
     let mut records = Vec::with_capacity(cap);
     for cand in candidates.get(..cap).unwrap_or(&[]) {
@@ -141,8 +142,18 @@ pub fn triage_candidates_optional_log(
         } else {
             cfg.timeout_ms
         });
-        let response = call_single(&endpoint, cfg, cand, timeout)?;
-        let escalated = should_escalate(cand.task_kind, &response, cfg);
+        let mut response =
+            call_single(&endpoint, cfg, cand, timeout, session.is_gpt_oss_harmony())?;
+        let mut escalated = should_escalate(cand.task_kind, &response, cfg);
+        if !escalated && let Some(reason) = high_risk_side_effect_override(cand) {
+            escalated = true;
+            response.rationale = format!(
+                "[HARNESS FAIL-CLOSED: {reason}] (SLM={}, conf={:.2}: {})",
+                response.verdict.as_str(),
+                response.confidence,
+                response.rationale
+            );
+        }
         records.push(SlmTriageRecord {
             candidate: cand.clone(),
             response,
@@ -155,15 +166,76 @@ pub fn triage_candidates_optional_log(
     Ok(records)
 }
 
+fn high_risk_side_effect_override(cand: &SlmSliceCandidate) -> Option<&'static str> {
+    if cand.task_kind != SlmTaskKind::DiffLogicAndInvariantScout {
+        return None;
+    }
+    let primary = cand.code_slice.numbered_code.as_str();
+    let linked = &cand.static_facts.linked_context;
+    for snip in linked.iter().filter(|s| s.relation == "sibling_parity") {
+        let map_asym = ["BTreeMap", "HashMap", "HashSet"]
+            .iter()
+            .any(|tok| primary.contains(tok) != snip.code.contains(tok));
+        let policy_asym = [
+            ".extension(",
+            ".to_ascii_lowercase(",
+            "eq_ignore_ascii_case",
+        ]
+        .iter()
+        .any(|tok| primary.contains(tok) && !snip.code.contains(tok));
+        if map_asym || policy_asym {
+            return Some("dual-path sibling_parity ordering/filter/case asymmetry");
+        }
+    }
+    let has_owner = linked.iter().any(|s| s.relation == "owner_state");
+    let has_caller = linked.iter().any(|s| s.relation == "caller_site");
+    let fallible = !cand.static_facts.early_return_lines.is_empty()
+        || primary.contains('?')
+        || primary.contains("Err(");
+    if has_owner && has_caller && !cand.static_facts.mutated_places.is_empty() && fallible {
+        return Some(
+            "mutated owner_state with early-return/fallible path and external caller_site",
+        );
+    }
+    None
+}
+
 fn call_single(
     endpoint: &LoopbackEndpoint,
     cfg: &SlmSidecarCfg,
     cand: &SlmSliceCandidate,
     timeout: Duration,
+    is_gpt_oss_harmony: bool,
 ) -> Result<SlmTriageResponse, SlmClientError> {
-    let body = prompt_rubric::build_chat_request_json(cfg, cand)?;
-    let raw_http = endpoint.post_chat_completions(&body, timeout)?;
-    prompt_rubric::parse_chat_completion_response(&raw_http, cand)
+    let body = if is_gpt_oss_harmony {
+        prompt_rubric::build_chat_request_json_with_mode(
+            cfg,
+            cand,
+            prompt_rubric::ReasoningFlavor::GptOssHarmony,
+            prompt_rubric::ResponseFormatMode::JsonSchema,
+        )?
+    } else {
+        prompt_rubric::build_chat_request_json(cfg, cand)?
+    };
+    let first = endpoint
+        .post_chat_completions(&body, timeout)
+        .and_then(|raw| prompt_rubric::parse_chat_completion_response(&raw, cand));
+    match first {
+        Ok(parsed) => Ok(parsed),
+        Err(SlmClientError::HttpStatus { status: 500, .. } | SlmClientError::Protocol(_))
+            if is_gpt_oss_harmony =>
+        {
+            let fallback_body = prompt_rubric::build_chat_request_json_with_mode(
+                cfg,
+                cand,
+                prompt_rubric::ReasoningFlavor::GptOssHarmony,
+                prompt_rubric::ResponseFormatMode::JsonObject,
+            )?;
+            let raw_http = endpoint.post_chat_completions(&fallback_body, timeout)?;
+            prompt_rubric::parse_chat_completion_response(&raw_http, cand)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn append_slm_audit_log(
@@ -431,5 +503,210 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].response.verdict, SlmVerdict::Violation);
         assert!(records[0].escalated);
+    }
+
+    #[test]
+    fn test_oracle_escalation_and_cap_accounting() {
+        use super::{SlmTriageResponse, SlmVerdict, should_escalate, triage_candidates};
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        use crate::policy::SlmSidecarCfg;
+        use std::io::{Read, Write};
+        let cfg = SlmSidecarCfg::default();
+        let resp = |v, c| SlmTriageResponse {
+            request_id: "test-scout-0001".to_owned(),
+            task_kind: SlmTaskKind::TestOracleQuality,
+            cited_lines: vec![1],
+            rationale: "r".to_owned(),
+            verdict: v,
+            confidence: c,
+        };
+        assert!(should_escalate(
+            SlmTaskKind::TestOracleQuality,
+            &resp(SlmVerdict::Violation, 0.70),
+            &cfg
+        ));
+        assert!(!should_escalate(
+            SlmTaskKind::TestOracleQuality,
+            &resp(SlmVerdict::Uncertain, 0.74),
+            &cfg
+        ));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut replies = [
+                ("triage-0001", "ERR_SWALLOW_VS_FALLBACK"),
+                ("scout-0001", "DIFF_LOGIC_AND_INVARIANT_SCOUT"),
+                ("test-scout-0001", "TEST_ORACLE_QUALITY"),
+            ]
+            .into_iter();
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 8192];
+                let n = s.read(&mut buf).unwrap();
+                let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /health") {
+                    r#"{"status":"ok"}"#.to_owned()
+                } else {
+                    let (id, kind) = replies.next().unwrap();
+                    let inner = serde_json::json!({"request_id": id, "task_kind": kind, "cited_lines": [1], "rationale": "ok", "verdict": "BENIGN", "confidence": 0.9}).to_string();
+                    serde_json::json!({ "choices": [{ "message": { "content": inner } }] })
+                        .to_string()
+                };
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            }
+        });
+        let mk = |id: &str, k: SlmTaskKind, r: &str| SlmSliceCandidate {
+            request_id: id.to_owned(),
+            task_kind: k,
+            candidate_rule_id: r.to_owned(),
+            target_line: 1,
+            static_facts: StaticFacts::default(),
+            code_slice: NumberedCodeSlice {
+                file: "tests/a.rs".to_owned(),
+                start_line: 1,
+                end_line: 1,
+                line_count: 1,
+                numbered_code: "1+ | assert!(true);".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let cands = vec![
+            mk(
+                "triage-0001",
+                SlmTaskKind::ErrSwallowVsFallback,
+                "RG-SLM-001",
+            ),
+            mk(
+                "scout-0001",
+                SlmTaskKind::DiffLogicAndInvariantScout,
+                "RG-SLM-005",
+            ),
+            mk(
+                "test-scout-0001",
+                SlmTaskKind::TestOracleQuality,
+                "RG-SLM-006",
+            ),
+        ];
+        let tmp = tempfile::TempDir::new().unwrap();
+        let records = triage_candidates(
+            tmp.path(),
+            &SlmSidecarCfg {
+                endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                max_slices_per_audit: 1,
+                max_diff_scout_slices: 1,
+                max_test_scout_slices: 1,
+                ..SlmSidecarCfg::default()
+            },
+            &cands,
+            false,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[2].candidate.request_id, "test-scout-0001");
+    }
+
+    #[test]
+    fn side_effect_fail_closed_escalates_parity_asymmetry_but_keeps_pure_fn_benign() {
+        use super::{SlmVerdict, triage_candidates};
+        use crate::graph::slice_facts::{
+            LinkedContextSnippet, NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        use crate::policy::SlmSidecarCfg;
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut ids = ["scout-0001", "scout-0002"].into_iter();
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 8192];
+                let n = s.read(&mut buf).unwrap();
+                let body = if String::from_utf8_lossy(&buf[..n]).starts_with("GET /health") {
+                    r#"{"status":"ok"}"#.to_owned()
+                } else {
+                    let id = ids.next().unwrap();
+                    let inner = serde_json::json!({
+                        "request_id": id,
+                        "task_kind": "DIFF_LOGIC_AND_INVARIANT_SCOUT",
+                        "cited_lines": [1],
+                        "rationale": "looks fine",
+                        "verdict": "BENIGN",
+                        "confidence": 0.99
+                    })
+                    .to_string();
+                    serde_json::json!({ "choices": [{ "message": { "content": inner } }] })
+                        .to_string()
+                };
+                s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            }
+        });
+        let parity_cand = SlmSliceCandidate {
+            request_id: "scout-0001".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 1,
+            static_facts: StaticFacts {
+                linked_context: vec![LinkedContextSnippet {
+                    relation: "sibling_parity".to_owned(),
+                    symbol: "mount".to_owned(),
+                    file: "src/mounter.rs".to_owned(),
+                    start_line: 1,
+                    end_line: 5,
+                    code: "let mut scoped: Vec<String> = Vec::new();".to_owned(),
+                }],
+                ..StaticFacts::default()
+            },
+            code_slice: NumberedCodeSlice {
+                file: "src/styles.rs".to_owned(),
+                start_line: 1,
+                end_line: 1,
+                line_count: 1,
+                numbered_code: "1+ | let mut map = BTreeMap::new();".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let pure_cand = SlmSliceCandidate {
+            request_id: "scout-0002".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 1,
+            static_facts: StaticFacts::default(),
+            code_slice: NumberedCodeSlice {
+                file: "src/math.rs".to_owned(),
+                start_line: 1,
+                end_line: 1,
+                line_count: 1,
+                numbered_code: "1+ | a.checked_add(b)".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let tmp = tempfile::TempDir::new().unwrap();
+        let records = triage_candidates(
+            tmp.path(),
+            &SlmSidecarCfg {
+                endpoint: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                ..SlmSidecarCfg::default()
+            },
+            &[parity_cand, pure_cand],
+            false,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        assert_eq!(records[0].response.verdict, SlmVerdict::Benign);
+        assert!(records[0].escalated);
+        assert!(
+            records[0]
+                .response
+                .rationale
+                .starts_with("[HARNESS FAIL-CLOSED:")
+        );
+        assert_eq!(records[1].response.verdict, SlmVerdict::Benign);
+        assert!(!records[1].escalated);
     }
 }

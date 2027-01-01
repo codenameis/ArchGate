@@ -75,6 +75,8 @@ pub struct EscalatedSlice {
     pub slm_confidence: f64,
     pub slm_rationale: String,
     pub cited_lines: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_context_refs: Vec<String>,
     pub static_facts: StaticFacts,
     pub code_slice: NumberedCodeSlice,
 }
@@ -94,6 +96,8 @@ pub struct BusinessLogicReviewUnit {
     pub static_facts: StaticFacts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_context_refs: Vec<String>,
     pub unified_diff_or_slice: String,
     pub paired_test_assertions: Vec<String>,
 }
@@ -199,15 +203,19 @@ pub(crate) fn build_frontier_packet_for_review(
         .slm_records
         .into_iter()
         .filter(|r| r.escalated)
-        .map(|r| EscalatedSlice {
-            request_id: r.candidate.request_id,
-            task_kind: r.candidate.task_kind.as_str().to_owned(),
-            slm_verdict: r.response.verdict.as_str().to_owned(),
-            slm_confidence: r.response.confidence,
-            slm_rationale: r.response.rationale,
-            cited_lines: r.response.cited_lines,
-            static_facts: r.candidate.static_facts,
-            code_slice: r.candidate.code_slice,
+        .map(|r| {
+            let linked_context_refs = format_linked_context_refs(&r.candidate.static_facts);
+            EscalatedSlice {
+                request_id: r.candidate.request_id,
+                task_kind: r.candidate.task_kind.as_str().to_owned(),
+                slm_verdict: r.response.verdict.as_str().to_owned(),
+                slm_confidence: r.response.confidence,
+                slm_rationale: r.response.rationale,
+                cited_lines: r.response.cited_lines,
+                linked_context_refs,
+                static_facts: r.candidate.static_facts,
+                code_slice: r.candidate.code_slice,
+            }
         })
         .collect();
     let mut meta_iter = biz_meta.into_iter();
@@ -216,11 +224,13 @@ pub(crate) fn build_frontier_packet_for_review(
         .into_iter()
         .map(|u| {
             let (static_facts, focus_reasons) = meta_iter.next().unwrap_or_default();
+            let linked_context_refs = format_linked_context_refs(&static_facts);
             BusinessLogicReviewUnit {
                 symbol_path: u.symbol_path,
                 file_range: u.file_range,
                 static_facts,
                 focus_reasons,
+                linked_context_refs,
                 unified_diff_or_slice: u.unified_diff_or_slice,
                 paired_test_assertions: u.paired_test_assertions,
             }
@@ -266,12 +276,36 @@ pub(crate) fn build_frontier_packet_for_review(
     packet
 }
 
+fn format_linked_context_refs(sf: &StaticFacts) -> Vec<String> {
+    sf.linked_context
+        .iter()
+        .map(|s| {
+            format!(
+                "{} {} ({}:{}..{})",
+                s.relation, s.symbol, s.file, s.start_line, s.end_line
+            )
+        })
+        .collect()
+}
+
 fn enforce_token_budget(packet: &mut FrontierReviewPacket, max_tokens: usize) {
     packet
         .business_logic_review_units
         .sort_by_key(|u| u.focus_reasons.is_empty());
     let measure =
         |p: &FrontierReviewPacket| serde_json::to_string(p).map_or(0, |s| s.len()).div_ceil(4);
+    while measure(packet) > max_tokens {
+        if let Some(u) = packet
+            .business_logic_review_units
+            .iter_mut()
+            .rev()
+            .find(|u| !u.static_facts.linked_context.is_empty())
+        {
+            u.static_facts.linked_context.clear();
+            continue;
+        }
+        break;
+    }
     while measure(packet) > max_tokens
         && packet
             .business_logic_review_units
@@ -359,8 +393,16 @@ fn append_md_slices_and_questions(out: &mut Vec<String>, packet: &FrontierReview
         out.push("- None".to_owned());
     }
     for e in &packet.escalated_suspicious_slices {
+        let linked_line = if e.linked_context_refs.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n- linked_context: `{}`",
+                e.linked_context_refs.join("`, `")
+            )
+        };
         out.push(format!(
-            "\n## {} — `{}` ({}, conf={:.2})\n- rationale: {}\n- cited_lines: `{:?}`\n```rust\n{}\n```",
+            "\n## {} — `{}` ({}, conf={:.2})\n- rationale: {}\n- cited_lines: `{:?}`{linked_line}\n```rust\n{}\n```",
             e.request_id, e.task_kind, e.slm_verdict, e.slm_confidence,
             e.slm_rationale, e.cited_lines, e.code_slice.numbered_code
         ));
@@ -376,6 +418,12 @@ fn append_md_slices_and_questions(out: &mut Vec<String>, packet: &FrontierReview
         out.push(format!("\n## `{}` ({}){tag}", u.symbol_path, u.file_range));
         if !u.focus_reasons.is_empty() {
             out.push(format!("- focus_reasons: `{}`", u.focus_reasons.join(", ")));
+        }
+        if !u.linked_context_refs.is_empty() {
+            out.push(format!(
+                "- linked_context: `{}`",
+                u.linked_context_refs.join("`, `")
+            ));
         }
         out.push(format!(
             "- signature: `{}` | early_returns: `{:?}` | mutated: `{:?}` | param_to_return: `{}`",
@@ -553,5 +601,74 @@ mod tests {
             "{md}"
         );
         assert!(md.contains("assert_eq!(got, 1200);"), "{md}");
+    }
+
+    #[test]
+    fn business_logic_unit_preserves_linked_context_refs_without_escalation() {
+        use super::{
+            ArchitectureSummary, BusinessLogicUnit, MutationSummary, PacketBuildInput,
+            build_frontier_packet_for_review, render_packet_markdown,
+        };
+        use crate::graph::slice_facts::{LinkedContextSnippet, StaticFacts};
+
+        let sf = StaticFacts {
+            enclosing_fn: "collect_stylesheets_only".to_owned(),
+            linked_context: vec![LinkedContextSnippet {
+                relation: "sibling_parity".to_owned(),
+                symbol: "mounter::compile_and_mount".to_owned(),
+                file: "crates/preview/src/mounter.rs".to_owned(),
+                start_line: 9,
+                end_line: 43,
+                code: "x".repeat(4_000),
+            }],
+            ..StaticFacts::default()
+        };
+        let pkt = build_frontier_packet_for_review(
+            PacketBuildInput {
+                base_oid: "a".to_owned(),
+                head_oid: "b".to_owned(),
+                trust_lock_sha256: "c".to_owned(),
+                touched_files: vec!["crates/preview/src/mounter/styles.rs".to_owned()],
+                slm_status: "PASSED".to_owned(),
+                mutation_summary: MutationSummary {
+                    total_mutants: 0,
+                    caught: 0,
+                    excepted: 0,
+                    survived: 0,
+                    redundant_new_tests: 0,
+                },
+                mermaid_specs_checked: Vec::new(),
+                resolved_signatures: Vec::new(),
+                slm_records: Vec::new(),
+                business_logic_review_units: vec![BusinessLogicUnit {
+                    symbol_path: "styles::collect_stylesheets_only".to_owned(),
+                    file_range: "crates/preview/src/mounter/styles.rs:15..69".to_owned(),
+                    unified_diff_or_slice: "15+ | pub fn collect_stylesheets_only() {}".to_owned(),
+                    paired_test_assertions: Vec::new(),
+                }],
+            },
+            vec![(sf, vec!["io:path_or_fs_policy".to_owned()])],
+            700,
+            ArchitectureSummary {
+                layer_edges_added: Vec::new(),
+                mermaid_specs_checked: Vec::new(),
+                spec_minus_code: Vec::new(),
+                code_minus_spec: Vec::new(),
+            },
+            ("PASSED", "PASSED", "PASSED"),
+        );
+        assert_eq!(pkt.escalated_suspicious_slices.len(), 0);
+        assert_eq!(pkt.business_logic_review_units.len(), 1);
+        let unit = &pkt.business_logic_review_units[0];
+        assert_eq!(unit.static_facts.linked_context.len(), 0);
+        assert_eq!(
+            unit.linked_context_refs,
+            vec!["sibling_parity mounter::compile_and_mount (crates/preview/src/mounter.rs:9..43)"]
+        );
+        let md = render_packet_markdown(&pkt);
+        assert!(
+            md.contains("linked_context: `sibling_parity mounter::compile_and_mount"),
+            "{md}"
+        );
     }
 }

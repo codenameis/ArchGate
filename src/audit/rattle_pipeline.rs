@@ -1,5 +1,6 @@
 mod biz_units;
 mod collectors;
+mod context_links;
 mod gates;
 mod mermaid_facts;
 mod mermaid_transitions;
@@ -18,7 +19,10 @@ use crate::workspace::{AgentEnv, TerminalMode, WorkspacePaths, summarize_package
 pub(crate) use collectors::{Tier2RunInput, run_mermaid_diff_checks, run_tier2_static};
 use collectors::{format_failure_output, resolve_spec_list};
 use gates::{run_check_gates_with_ctx, run_review_mutants};
-pub(crate) use packet_collect::{PacketCollectInput, collect_slm_candidates_and_context};
+pub(crate) use packet_collect::{
+    PacketCollectInput, collect_slm_candidates_and_context,
+    collect_slm_candidates_and_context_with_vcs,
+};
 pub(crate) use slm_stage::{ArchGovernanceBundle, collect_arch_governance_for_packet};
 use slm_stage::{
     ReviewPacketInput, assemble_review_packet, empty_mutation_summary, finalize_review_output,
@@ -218,15 +222,19 @@ fn execute_review_after_gates(
     let deferred_swallows = &gate_res.deferred_swallow_diags;
     let target_files = select_review_target_files(graph, &gate_res.target_files);
     let scip_lookup = gate_res.scip_idx.as_ref().map(ScipSymbolLookup::new);
-    let bundle = collect_slm_candidates_and_context(&PacketCollectInput {
-        paths,
-        cfg,
-        graph,
-        pkg_map: &gate_res.pkg_map,
-        target_files: &target_files,
-        diff_lines_by_file: &gate_res.diff_lines_by_file,
-        scip_lookup: scip_lookup.as_ref(),
-    });
+    let bundle = collect_slm_candidates_and_context_with_vcs(
+        &PacketCollectInput {
+            paths,
+            cfg,
+            graph,
+            pkg_map: &gate_res.pkg_map,
+            target_files: &target_files,
+            diff_lines_by_file: &gate_res.diff_lines_by_file,
+            scip_lookup: scip_lookup.as_ref(),
+        },
+        Some(&ctx.vcs),
+        effective_base,
+    );
     let gov = slm_stage::collect_arch_governance_for_packet(
         paths,
         cfg,

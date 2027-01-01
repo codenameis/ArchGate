@@ -53,6 +53,7 @@ pub(super) fn run_slm_stage(
     let scout_cap = cfg
         .slm_sidecar()
         .max_diff_scout_slices
+        .saturating_add(cfg.slm_sidecar().max_test_scout_slices)
         .min(diff_scout_candidates.len());
     let scout_batch = diff_scout_candidates.get(..scout_cap).unwrap_or(&[]);
     let mut combined = Vec::with_capacity(triaged.len() + scout_batch.len());

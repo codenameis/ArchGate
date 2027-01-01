@@ -66,12 +66,19 @@ impl LoopbackEndpoint {
     }
 
     pub fn get_health(&self, timeout: Duration) -> Result<u16, SlmClientError> {
+        self.get_health_with_server_hint(timeout).map(|(s, _)| s)
+    }
+
+    pub fn get_health_with_server_hint(
+        &self,
+        timeout: Duration,
+    ) -> Result<(u16, bool), SlmClientError> {
         let req = format!(
             "GET /health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             self.host_header
         );
-        let (status, _) = self.exchange(&req, timeout)?;
-        Ok(status)
+        let (status, is_llama_cpp, _) = self.exchange_parts(&req, timeout)?;
+        Ok((status, is_llama_cpp))
     }
 
     pub fn post_chat_completions(
@@ -86,18 +93,18 @@ impl LoopbackEndpoint {
             body_json.len(),
             body_json
         );
-        let (status, body) = self.exchange(&req, timeout)?;
+        let (status, _, body) = self.exchange_parts(&req, timeout)?;
         if !(200..300).contains(&status) {
             return Err(SlmClientError::HttpStatus { status, body });
         }
         Ok(body)
     }
 
-    fn exchange(
+    fn exchange_parts(
         &self,
         raw_request: &str,
         timeout: Duration,
-    ) -> Result<(u16, String), SlmClientError> {
+    ) -> Result<(u16, bool, String), SlmClientError> {
         let mut stream = TcpStream::connect_timeout(&self.addr, timeout)
             .map_err(|err| SlmClientError::Unreachable(err.to_string()))?;
         stream
@@ -126,7 +133,7 @@ impl LoopbackEndpoint {
     }
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<(u16, String), SlmClientError> {
+fn parse_http_response(raw: &[u8]) -> Result<(u16, bool, String), SlmClientError> {
     let (head_bytes, body_bytes) = split_header_body(raw)
         .ok_or_else(|| SlmClientError::Protocol("missing HTTP header terminator".to_owned()))?;
     let head = String::from_utf8_lossy(head_bytes);
@@ -139,6 +146,10 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), SlmClientError> {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| SlmClientError::Protocol(format!("invalid status line: {status_line}")))?;
+    let is_llama_cpp = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("server:") && lower.contains("llama.cpp")
+    });
     let is_chunked = head.lines().any(|line| {
         let lower = line.to_ascii_lowercase();
         lower.starts_with("transfer-encoding:") && lower.contains("chunked")
@@ -148,7 +159,11 @@ fn parse_http_response(raw: &[u8]) -> Result<(u16, String), SlmClientError> {
     } else {
         body_bytes.to_vec()
     };
-    Ok((status, String::from_utf8_lossy(&decoded).into_owned()))
+    Ok((
+        status,
+        is_llama_cpp,
+        String::from_utf8_lossy(&decoded).into_owned(),
+    ))
 }
 
 fn split_header_body(raw: &[u8]) -> Option<(&[u8], &[u8])> {

@@ -11,15 +11,15 @@ use defaults::{
     default_fan_out, default_fit_target_mib, default_fn_args, default_fn_bools, default_fn_lines,
     default_generic_loc, default_generic_stmts, default_lock_file, default_max_comp_tok,
     default_max_deg_delta, default_max_diff_scout_slices, default_max_inline,
-    default_max_input_tok, default_max_new_edges, default_max_slice_lines, default_max_slices,
-    default_min_chars, default_min_slice_lines, default_min_str, default_mutex_fields,
-    default_nesting, default_output_formats, default_packet_tokens, default_prod_loc,
-    default_protected_globs, default_reasoning_budget, default_reasoning_effort,
-    default_repeat_penalty, default_schema, default_seed, default_slm_audit_log,
-    default_slm_endpoint, default_slm_model, default_spec_dir, default_struct_bools,
-    default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms, default_thin_wrapper,
-    default_timeout_ms, default_timeout_multiplier, default_top_p, default_total_loc,
-    default_tramp_depth, default_true,
+    default_max_input_tok, default_max_linked_context_lines, default_max_new_edges,
+    default_max_slice_lines, default_max_slices, default_max_test_scout_slices, default_min_chars,
+    default_min_slice_lines, default_min_str, default_mutex_fields, default_nesting,
+    default_output_formats, default_packet_tokens, default_prod_loc, default_protected_globs,
+    default_reasoning_budget, default_reasoning_effort, default_repeat_penalty, default_schema,
+    default_seed, default_slm_audit_log, default_slm_endpoint, default_slm_model, default_spec_dir,
+    default_struct_bools, default_tcb_comp_tok, default_tcb_conf, default_tcb_timeout_ms,
+    default_thin_wrapper, default_timeout_ms, default_timeout_multiplier, default_top_p,
+    default_total_loc, default_tramp_depth, default_true,
 };
 pub use loader::{load_rattle_config, parse_rattle_gate_toml};
 
@@ -28,7 +28,9 @@ pub const DEFAULT_LOCK_FILE: &str = ".rattle-gate/trust.lock";
 pub const DEFAULT_FAIL_LOG: &str = ".rattle-gate/last_fail.log";
 pub const DEFAULT_SLM_AUDIT_LOG: &str = ".rattle-gate/slm_audit.jsonl";
 pub const DEFAULT_SLM_ENDPOINT: &str = "http://127.0.0.1:8091/v1/chat/completions";
-pub const DEFAULT_SLM_MODEL: &str = "qwen4-35b-a3b-opencode";
+pub const DEFAULT_SLM_MODEL: &str = "gpt-oss-20b-coding-distill";
+pub const DEFAULT_GPT_OSS_MODEL_FILENAME: &str =
+    "gpt-oss-20b/gpt-oss-20b-Coding-Distill.MXFP4.gguf";
 pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";
 pub const DEFAULT_QWEN4_MODEL_FILENAME: &str =
     "qwen4-opencode/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf";
@@ -428,6 +430,10 @@ pub struct SlmSidecarCfg {
     pub diff_scout_max_lines: usize,
     #[serde(default = "default_diff_scout_conf")]
     pub diff_scout_confidence_threshold: f64,
+    #[serde(default = "default_max_linked_context_lines")]
+    pub max_linked_context_lines: usize,
+    #[serde(default = "default_max_test_scout_slices")]
+    pub max_test_scout_slices: usize,
     #[serde(default = "default_context_size")]
     pub context_size: usize,
     #[serde(default = "default_max_input_tok")]
@@ -649,6 +655,52 @@ max_slice_lines = 80
             "[slm_sidecar]\ndiff_scout_max_lines = 241\n",
             "[slm_sidecar]\ndiff_scout_confidence_threshold = 0.0\n",
             "[slm_sidecar]\ndiff_scout_confidence_threshold = 1.1\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_rattle_gate_toml(bad).unwrap_err(),
+                    PolicyError::InvalidPolicy(_)
+                ),
+                "case={bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn gpt_oss_linked_context_and_test_scout_defaults_and_bounds() {
+        use super::{
+            DEFAULT_GPT_OSS_MODEL_FILENAME, DEFAULT_SLM_MODEL, SlmSidecarCfg,
+            parse_rattle_gate_toml,
+        };
+        use crate::policy::PolicyError;
+
+        let defaults = SlmSidecarCfg::default();
+        assert_eq!(DEFAULT_SLM_MODEL, "gpt-oss-20b-coding-distill");
+        assert_eq!(
+            DEFAULT_GPT_OSS_MODEL_FILENAME,
+            "gpt-oss-20b/gpt-oss-20b-Coding-Distill.MXFP4.gguf"
+        );
+        assert_eq!(defaults.max_linked_context_lines, 200);
+        assert_eq!(defaults.max_test_scout_slices, 2);
+        assert!((defaults.repeat_penalty - 1.05).abs() < f64::EPSILON);
+
+        let valid = parse_rattle_gate_toml(
+            "[slm_sidecar]\nmax_linked_context_lines = 400\nmax_test_scout_slices = 16\n",
+        )
+        .unwrap();
+        assert_eq!(valid.slm_sidecar().max_linked_context_lines, 400);
+        assert_eq!(valid.slm_sidecar().max_test_scout_slices, 16);
+
+        let zero = parse_rattle_gate_toml(
+            "[slm_sidecar]\nmax_linked_context_lines = 0\nmax_test_scout_slices = 0\n",
+        )
+        .unwrap();
+        assert_eq!(zero.slm_sidecar().max_linked_context_lines, 0);
+        assert_eq!(zero.slm_sidecar().max_test_scout_slices, 0);
+
+        for bad in [
+            "[slm_sidecar]\nmax_linked_context_lines = 401\n",
+            "[slm_sidecar]\nmax_test_scout_slices = 17\n",
         ] {
             assert!(
                 matches!(
