@@ -25,11 +25,12 @@ pub use governance::{
 pub use rattle_config::{
     ClippyForceCfg, CohesionCfg, DEFAULT_FAIL_LOG, DEFAULT_GPT_OSS_MODEL_FILENAME,
     DEFAULT_LOCK_FILE, DEFAULT_MODEL_FILENAME, DEFAULT_QWEN4_LORA_FILENAME,
-    DEFAULT_QWEN4_MODEL_FILENAME, DEFAULT_SLM_AUDIT_LOG, DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL,
-    FrontierPacketCfg, LayerRole, MermaidCfg, RATTLE_SCHEMA_VERSION, REQUIRED_REASONING_EFFORT,
-    RattleDiagnostic, RattleExitCode, RattleGateConfig, RattleLayerConfig, RattleMutantException,
-    RattleWorkspaceCfg, RewardHackingCfg, RustAntipatternsCfg, SlmSidecarCfg, TcbCfg,
-    TrustBoundaryCfg, load_rattle_config, parse_rattle_gate_toml,
+    DEFAULT_QWEN4_MODEL_FILENAME, DEFAULT_QWEN36_OPUS_MODEL_FILENAME, DEFAULT_SLM_AUDIT_LOG,
+    DEFAULT_SLM_ENDPOINT, DEFAULT_SLM_MODEL, FrontierPacketCfg, LayerRole, MermaidCfg,
+    RATTLE_SCHEMA_VERSION, REQUIRED_REASONING_EFFORT, RattleDiagnostic, RattleExitCode,
+    RattleGateConfig, RattleLayerConfig, RattleMutantException, RattleWorkspaceCfg,
+    RewardHackingCfg, RustAntipatternsCfg, SlmSidecarCfg, TcbCfg, TrustBoundaryCfg,
+    load_rattle_config, parse_rattle_gate_toml,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

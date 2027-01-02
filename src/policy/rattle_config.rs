@@ -29,6 +29,8 @@ pub const DEFAULT_FAIL_LOG: &str = ".rattle-gate/last_fail.log";
 pub const DEFAULT_SLM_AUDIT_LOG: &str = ".rattle-gate/slm_audit.jsonl";
 pub const DEFAULT_SLM_ENDPOINT: &str = "http://127.0.0.1:8091/v1/chat/completions";
 pub const DEFAULT_SLM_MODEL: &str = "gpt-oss-20b-coding-distill";
+pub const DEFAULT_QWEN36_OPUS_MODEL_FILENAME: &str =
+    "qwen36-opus/Qwen3.6-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled.Q4_K_M.gguf";
 pub const DEFAULT_GPT_OSS_MODEL_FILENAME: &str =
     "gpt-oss-20b/gpt-oss-20b-Coding-Distill.MXFP4.gguf";
 pub const DEFAULT_MODEL_FILENAME: &str = "Nanbeige4.3-3B-Q4_K_M.gguf";

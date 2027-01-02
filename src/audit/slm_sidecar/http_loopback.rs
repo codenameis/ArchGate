@@ -81,6 +81,26 @@ impl LoopbackEndpoint {
         Ok((status, is_llama_cpp))
     }
 
+    #[must_use]
+    pub fn get_first_model_id(&self, timeout: Duration) -> Option<String> {
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+            self.host_header
+        );
+        let (status, _, body) = self.exchange_parts(&req, timeout).ok()?;
+        if !(200..300).contains(&status) {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+        val.get("data")?
+            .as_array()?
+            .first()?
+            .get("id")?
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    }
+
     pub fn post_chat_completions(
         &self,
         body_json: &str,

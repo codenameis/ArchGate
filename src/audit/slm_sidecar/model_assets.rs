@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 use crate::policy::{
     DEFAULT_GPT_OSS_MODEL_FILENAME, DEFAULT_MODEL_FILENAME, DEFAULT_QWEN4_LORA_FILENAME,
-    DEFAULT_QWEN4_MODEL_FILENAME, SlmSidecarCfg, normalize_rel_path,
+    DEFAULT_QWEN4_MODEL_FILENAME, DEFAULT_QWEN36_OPUS_MODEL_FILENAME, SlmSidecarCfg,
+    normalize_rel_path,
 };
 use crate::workspace::encode_hex;
 
@@ -25,6 +26,10 @@ pub(super) struct ResolvedSidecarAssets {
 impl ResolvedSidecarAssets {
     pub(super) fn is_gpt_oss(&self) -> bool {
         is_gpt_oss_path(&self.gguf_rel)
+    }
+
+    pub(super) fn is_qwen36_moe(&self) -> bool {
+        is_qwen36_path(&self.gguf_rel)
     }
 }
 
@@ -132,6 +137,7 @@ fn try_resolve_in_dir(
         let extra_shards = discover_sibling_shards(models_dir, &rel)?;
         let lora_rel = resolve_optional_lora(models_dir, cfg, false)?;
         let is_sharded_moe = !extra_shards.is_empty()
+            || is_qwen36_path(&rel)
             || is_gpt_oss_path(&rel)
             || rel.to_ascii_lowercase().contains("qwen4");
         return Ok(Some(ResolvedSidecarAssets {
@@ -141,6 +147,22 @@ fn try_resolve_in_dir(
             extra_shards,
             lora_rel,
             is_sharded_moe,
+        }));
+    }
+
+    if models_dir
+        .join(DEFAULT_QWEN36_OPUS_MODEL_FILENAME)
+        .is_file()
+    {
+        let extra_shards = discover_sibling_shards(models_dir, DEFAULT_QWEN36_OPUS_MODEL_FILENAME)?;
+        let lora_rel = resolve_optional_lora(models_dir, cfg, false)?;
+        return Ok(Some(ResolvedSidecarAssets {
+            models_dir: models_dir.to_path_buf(),
+            exe_path,
+            gguf_rel: DEFAULT_QWEN36_OPUS_MODEL_FILENAME.to_owned(),
+            extra_shards,
+            lora_rel,
+            is_sharded_moe: true,
         }));
     }
 
@@ -187,6 +209,14 @@ fn try_resolve_in_dir(
 
 fn is_gpt_oss_path(rel: &str) -> bool {
     rel.to_ascii_lowercase().contains("gpt-oss")
+}
+
+fn is_qwen36_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.contains("qwen3.6")
+        || lower.contains("qwen36")
+        || lower.contains("qwen3.5")
+        || lower.contains("qwen35")
 }
 
 fn resolve_optional_lora(
