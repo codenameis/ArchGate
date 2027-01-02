@@ -1,3 +1,4 @@
+mod algebra_ir;
 mod biz_units;
 mod collectors;
 mod context_links;
@@ -6,6 +7,7 @@ mod gates;
 mod mermaid_facts;
 mod mermaid_transitions;
 mod packet_collect;
+mod proof_obligations;
 mod slm_stage;
 
 use std::collections::BTreeMap;
@@ -30,6 +32,17 @@ use slm_stage::{
     ReviewPacketInput, assemble_review_packet, empty_mutation_summary, finalize_review_output,
     run_slm_stage, select_review_target_files,
 };
+
+pub fn attach_cross_file_obligations(
+    paths: &WorkspacePaths,
+    graph: &crate::graph::WorkspaceGraph,
+    pkt: &mut crate::audit::slm_sidecar::CrossFileDiffPacket,
+) {
+    let ir = algebra_ir::WorkspaceAlgebraIr::build(paths, graph);
+    for ob in proof_obligations::collect_cross_file_obligations(&ir, &pkt.diff_files) {
+        pkt.push_obligation(&ob);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RattleScopeMode {

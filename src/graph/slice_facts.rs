@@ -4,10 +4,14 @@ mod visitor;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use proc_macro2::Span;
 use serde::{Deserialize, Serialize};
 use syn::spanned::Spanned;
-use syn::visit::Visit;
-use syn::{Block, ImplItem, Item, Signature};
+use syn::visit::{self, Visit};
+use syn::{
+    BinOp, Block, Expr, ExprAssign, ExprBinary, ExprCall, ExprMethodCall, ImplItem, Item, Member,
+    Pat, ReturnType, Signature, Type, UnOp,
+};
 
 use super::rules::{attrs_have_cfg_test, is_test_fn_attr};
 use dominator_fold::{FoldSliceWindow, build_dominator_folded_slice};
@@ -77,6 +81,16 @@ pub struct LinkedContextSnippet {
     pub code: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofObligation {
+    pub id: String,
+    pub axis: String,
+    pub claim: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub witness_sites: Vec<String>,
+    pub falsify_prompt: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaticFacts {
     pub enclosing_fn: String,
@@ -96,6 +110,8 @@ pub struct StaticFacts {
     pub risk_signals: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diff_manifest: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proof_obligations: Vec<ProofObligation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -496,6 +512,283 @@ fn emit_fn_candidates(
     if visitor.decoy_param_touch && !matches!(sig.output, syn::ReturnType::Default) {
         push_kind(SlmTaskKind::SemanticHollowStub, fn_end, fn_end);
     }
+}
+
+pub(crate) fn span_text(lines: &[String], span: Span) -> String {
+    let (s, e) = (span.start(), span.end());
+    if s.line == 0 || e.line < s.line {
+        return String::new();
+    }
+    let mut buf = String::new();
+    for ln in s.line..=e.line {
+        let Some(raw) = lines.get(ln.saturating_sub(1)) else {
+            continue;
+        };
+        let from = if ln == s.line { s.column } else { 0 };
+        let take = if ln == e.line {
+            e.column.saturating_sub(from)
+        } else {
+            usize::MAX
+        };
+        buf.extend(raw.chars().skip(from).take(take));
+        buf.push(' ');
+    }
+    buf.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn text_has_ident(txt: &str, target: &str) -> bool {
+    txt.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|t| t == target)
+}
+
+pub(crate) fn first_self_field_in_text(txt: &str) -> Option<String> {
+    let mut rest = txt;
+    while let Some(idx) = rest.find("self.") {
+        let after = rest.get(idx + 5..)?;
+        let raw: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+            .collect();
+        let is_call = after
+            .get(raw.len()..)
+            .is_some_and(|t| t.trim_start().starts_with('('));
+        let chain = raw.trim_end_matches('.');
+        if is_call {
+            if let Some((owner, _)) = chain.rsplit_once('.') {
+                return Some(owner.to_owned());
+            }
+        } else if !chain.is_empty() {
+            return Some(chain.to_owned());
+        }
+        rest = after;
+    }
+    None
+}
+
+pub(crate) fn first_sync_call_in_text(txt: &str) -> Option<String> {
+    txt.split('(').take(txt.matches('(').count()).find_map(|s| {
+        let id = s
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()?;
+        is_sync_or_set_name(id).then(|| id.to_owned())
+    })
+}
+
+pub(crate) fn extract_len_backing(
+    sig: &Signature,
+    block: &Block,
+    lines: &[String],
+) -> Option<String> {
+    let ReturnType::Type(_, ty) = &sig.output else {
+        return None;
+    };
+    if type_last_ident(ty).as_deref() != Some("usize") {
+        return None;
+    }
+    let txt = span_text(lines, block.span());
+    let (before, _) = txt.split_once(".len()")?;
+    let tail = before.rsplit_once("self.").map_or(before, |(_, r)| r);
+    first_self_field_in_text(&format!("self.{tail}"))
+        .map(|p| p.rsplit('.').next().unwrap_or(&p).to_owned())
+}
+
+pub(crate) fn is_empty_collection_text(txt: &str) -> bool {
+    let c: String = txt.chars().filter(|ch| !ch.is_whitespace()).collect();
+    "Vec::new() HashMap::new() BTreeMap::new() HashSet::new() BTreeSet::new() String::new() Default::default()".split(' ').any(|t| t == c)
+}
+
+pub(crate) fn unwrap_expr(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            Expr::Reference(r) => expr = &r.expr,
+            Expr::Unary(u) if matches!(u.op, UnOp::Deref(_) | UnOp::Not(_)) => expr = &u.expr,
+            _ => return expr,
+        }
+    }
+}
+
+pub(crate) fn expr_ident(expr: &Expr) -> Option<String> {
+    match unwrap_expr(expr) {
+        Expr::Path(ep) => ep.path.get_ident().map(ToString::to_string),
+        _ => None,
+    }
+}
+
+pub(crate) fn type_last_ident(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+        Type::Reference(r) => type_last_ident(&r.elem),
+        _ => None,
+    }
+}
+
+pub(crate) fn pat_first_ident(pat: &Pat) -> Option<String> {
+    match pat {
+        Pat::Ident(pi) => Some(pi.ident.to_string()),
+        Pat::Type(pt) => pat_first_ident(&pt.pat),
+        Pat::Reference(pr) => pat_first_ident(&pr.pat),
+        _ => None,
+    }
+}
+
+pub(crate) fn self_field_path(expr: &Expr) -> Option<String> {
+    let (mut parts, mut cur) = (Vec::new(), unwrap_expr(expr));
+    loop {
+        match cur {
+            Expr::Field(ef) => {
+                let Member::Named(id) = &ef.member else {
+                    return None;
+                };
+                parts.push(id.to_string());
+                cur = unwrap_expr(&ef.base);
+            }
+            Expr::Path(ep) if ep.path.is_ident("self") => break,
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| {
+        parts.reverse();
+        parts.join(".")
+    })
+}
+
+pub(crate) fn self_field_leaf(expr: &Expr) -> Option<String> {
+    let p = self_field_path(expr)?;
+    Some(p.rsplit('.').next().unwrap_or(&p).to_owned())
+}
+
+pub(crate) fn call_leaf_name(func: &Expr) -> Option<String> {
+    match unwrap_expr(func) {
+        Expr::Path(ep) => ep.path.segments.last().map(|s| s.ident.to_string()),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_hash_producing_expr(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::MethodCall(mc) => {
+            let m = mc.method.to_string();
+            m == "finish" || m.starts_with("hash_") || m.contains("crc") || m.contains("fnv")
+        }
+        Expr::Call(c) => call_leaf_name(&c.func).is_some_and(|n| {
+            let l = n.to_ascii_lowercase();
+            l == "finish" || l.starts_with("hash_") || l.contains("crc") || l.contains("fnv")
+        }),
+        _ => false,
+    }
+}
+
+pub(crate) fn positive_num_literal(expr: &Expr) -> Option<f64> {
+    let Expr::Lit(l) = unwrap_expr(expr) else {
+        return None;
+    };
+    let val = match &l.lit {
+        syn::Lit::Int(li) => li.base10_parse::<f64>().ok()?,
+        syn::Lit::Float(lf) => lf.base10_parse::<f64>().ok()?,
+        _ => return None,
+    };
+    (val.is_finite() && val > 0.0).then_some(val)
+}
+
+pub(crate) fn is_int_lit(expr: &Expr, digits: &str) -> bool {
+    matches!(unwrap_expr(expr), Expr::Lit(l) if matches!(&l.lit, syn::Lit::Int(li) if li.base10_digits() == digits))
+}
+
+pub(crate) fn expr_is_simple_literal(expr: &Expr) -> bool {
+    match unwrap_expr(expr) {
+        Expr::Lit(_) => true,
+        Expr::Path(ep) => ep
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| s.ident.to_string().starts_with(|c: char| c.is_uppercase())),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_sync_or_set_name(name: &str) -> bool {
+    "sync_ apply_ update_ set_ refresh_ draw_"
+        .split(' ')
+        .any(|p| name.starts_with(p))
+}
+
+pub(crate) fn fnv1a_hash(s: &str) -> u64 {
+    s.bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'(' && *b != b')')
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3_u64)
+        })
+}
+
+pub(crate) fn scan_linear_loop(body: &Block, lines: &[String]) -> Option<(String, String)> {
+    #[derive(Default)]
+    struct LinearLoopScan {
+        unit_step_var: Option<String>,
+        costly_callee: Option<String>,
+    }
+
+    impl<'ast> Visit<'ast> for LinearLoopScan {
+        fn visit_item(&mut self, _: &'ast Item) {}
+
+        fn visit_expr_binary(&mut self, n: &'ast ExprBinary) {
+            if matches!(n.op, BinOp::SubAssign(_) | BinOp::AddAssign(_))
+                && is_int_lit(&n.right, "1")
+            {
+                self.unit_step_var = expr_ident(&n.left).or(self.unit_step_var.take());
+            }
+            visit::visit_expr_binary(self, n);
+        }
+
+        fn visit_expr_assign(&mut self, n: &'ast ExprAssign) {
+            let rhs = unwrap_expr(&n.right);
+            let unit = matches!(rhs, Expr::Binary(b) if matches!(b.op, BinOp::Sub(_) | BinOp::Add(_)) && is_int_lit(&b.right, "1"))
+                || matches!(rhs, Expr::MethodCall(mc) if matches!(mc.method.to_string().as_str(), "saturating_sub" | "saturating_add") && mc.args.first().is_some_and(|a| is_int_lit(a, "1")));
+            if unit && let Some(id) = expr_ident(&n.left) {
+                self.unit_step_var = Some(id);
+            }
+            visit::visit_expr_assign(self, n);
+        }
+
+        fn visit_expr_call(&mut self, n: &'ast ExprCall) {
+            if n.args.len() >= 2
+                && let Some(name) = call_leaf_name(&n.func)
+                && !["Some", "Ok", "Err"].contains(&name.as_str())
+            {
+                self.costly_callee = Some(name);
+            }
+            visit::visit_expr_call(self, n);
+        }
+
+        fn visit_expr_method_call(&mut self, n: &'ast ExprMethodCall) {
+            let m = n.method.to_string();
+            if n.args.len() >= 2
+                && !"push pop len is_empty iter collect saturating_sub saturating_add"
+                    .split(' ')
+                    .any(|t| t == m)
+            {
+                self.costly_callee = Some(m);
+            }
+            visit::visit_expr_method_call(self, n);
+        }
+    }
+
+    let txt = span_text(lines, body.span());
+    let c: String = txt.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let ok = !c.contains("/2")
+        && !c.contains(">>1")
+        && ["[..", ".take(", ".truncate(", ".get("]
+            .iter()
+            .any(|p| txt.contains(p))
+        && ["<=", ">=", " < ", " > "].iter().any(|p| txt.contains(p));
+    if !ok {
+        return None;
+    }
+    let mut scan = LinearLoopScan::default();
+    scan.visit_block(body);
+    Some((scan.unit_step_var?, scan.costly_callee?))
 }
 
 #[cfg(test)]

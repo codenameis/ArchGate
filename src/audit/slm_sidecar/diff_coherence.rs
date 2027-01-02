@@ -22,6 +22,19 @@ pub struct CrossFileDiffPacket {
     pub diff_files: BTreeSet<String>,
 }
 
+impl CrossFileDiffPacket {
+    pub fn push_obligation(&mut self, ob: &crate::graph::slice_facts::ProofObligation) {
+        self.stage3a_summary.push(format!(
+            "- [{}][{}] {} | witnesses=[{}] | falsify: {}",
+            ob.id,
+            ob.axis,
+            ob.claim,
+            ob.witness_sites.join(", "),
+            ob.falsify_prompt
+        ));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CrossFileFinding {
     pub file: String,
@@ -103,6 +116,7 @@ Audit these 3 defect classes: \
 dependency drift across files in the diff. \
 (3) Cross-File State, Security & Invariant Asymmetry: one file validates a boundary path, cancels a handle, \
 or preserves state atomicity while a sibling file or caller in the diff omits the matching guard. Never flag pure bool predicates (is_*/has_*) as filesystem path-traversal vulnerabilities unless they perform actual filesystem I/O. \
+(4) Cross-File Formal Proof-Obligation Falsification: when [CROSS_FILE_OBLIGATIONS] is present, test EVERY obligation as a concrete falsification check against [UNIFIED_DIFF]. Report a finding ONLY when a concrete failure trace is visibly evidenced in the diff; ignore any obligation refuted by visible guards, bounds, or invariants. \
 Anti-hallucination rules: report ONLY concrete defects visibly evidenced in [DIFF_MANIFEST] and [UNIFIED_DIFF]. \
 Every finding.file MUST exactly match a path in [DIFF_MANIFEST]. Skip issues already listed in [STAGE_3A_ESCALATED]. \
 This code uses Rust Edition 2024; never flag valid syntax such as let-chains, #[unsafe(...)], or + use<..>. \
@@ -195,13 +209,29 @@ fn fit_cross_file_prompt(
     } else {
         packet.manifest.join("\n")
     };
-    let esc_block = if packet.stage3a_summary.is_empty() {
+    let mut escalations = Vec::new();
+    let mut obligations = Vec::new();
+    for entry in &packet.stage3a_summary {
+        if entry.starts_with("- [PO-") {
+            if obligations.len() < 8 {
+                obligations.push(entry.as_str());
+            }
+        } else {
+            escalations.push(entry.as_str());
+        }
+    }
+    let esc_block = if escalations.is_empty() {
         "(none)".to_owned()
     } else {
-        packet.stage3a_summary.join("\n")
+        escalations.join("\n")
+    };
+    let ob_block = if obligations.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n[CROSS_FILE_OBLIGATIONS]\n{}", obligations.join("\n"))
     };
     let header = format!(
-        "[DIFF_MANIFEST]\n{manifest_block}\n\n[STAGE_3A_ESCALATED]\n{esc_block}\n\n[UNIFIED_DIFF]\n"
+        "[DIFF_MANIFEST]\n{manifest_block}\n\n[STAGE_3A_ESCALATED]\n{esc_block}{ob_block}\n\n[UNIFIED_DIFF]\n"
     );
     let max_bytes = max_input_tokens
         .saturating_mul(4)
@@ -380,5 +410,30 @@ mod tests {
         assert_eq!(res.findings.len(), 1);
         assert_eq!(res.findings[0].file, "crates/beta/src/index.rs");
         assert_eq!(res.findings[0].severity, "MAJOR");
+    }
+
+    #[test]
+    fn fit_cross_file_prompt_renders_cross_file_obligations() {
+        use super::{CrossFileDiffPacket, fit_cross_file_prompt};
+        use crate::graph::slice_facts::ProofObligation;
+        use std::collections::BTreeSet;
+        let mut pkt = CrossFileDiffPacket {
+            manifest: vec!["M src/a.rs".to_owned(), "M src/a/sub.rs".to_owned()],
+            diff_hunks: "+ self.sub_step();\n".to_owned(),
+            stage3a_summary: vec!["- src/a.rs:10 [RG-SLM-005] normal escalation".to_owned()],
+            diff_files: BTreeSet::from(["src/a.rs".to_owned(), "src/a/sub.rs".to_owned()]),
+        };
+        pkt.push_obligation(&ProofObligation {
+            id: "PO-COUPLE-001".to_owned(),
+            axis: "COUPLE".to_owned(),
+            claim: "split impl S must avoid mutual call cycle".to_owned(),
+            witness_sites: vec!["src/a.rs:10".to_owned(), "src/a/sub.rs:20".to_owned()],
+            falsify_prompt: "trace self call cycle across files".to_owned(),
+        });
+        let prompt = fit_cross_file_prompt("sys", &pkt, 4_096);
+        assert!(prompt.contains("[STAGE_3A_ESCALATED]\n- src/a.rs:10 [RG-SLM-005]"));
+        assert!(prompt.contains("[CROSS_FILE_OBLIGATIONS]"));
+        assert!(prompt.contains("[PO-COUPLE-001][COUPLE]"));
+        assert!(prompt.contains("src/a.rs:10, src/a/sub.rs:20"));
     }
 }

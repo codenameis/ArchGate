@@ -196,9 +196,11 @@ fn finalize_scouts_and_tests(
             rich_units,
         );
     }
+    let algebra_ir = super::algebra_ir::WorkspaceAlgebraIr::build(input.paths, input.graph);
     let mut scouts = build_diff_scout_candidates(
         rich_units,
         all_candidates,
+        &algebra_ir,
         input.cfg.slm_sidecar().max_diff_scout_slices,
     );
     let manifest: Vec<String> = parsed_diff
@@ -230,6 +232,17 @@ fn finalize_scouts_and_tests(
         input.cfg.slm_sidecar().max_test_scout_slices,
         input.cfg.slm_sidecar().diff_scout_max_lines,
     ));
+    let max_linked = input.cfg.slm_sidecar().max_linked_context_lines;
+    for scout in &mut scouts {
+        let (obs, witnesses) =
+            super::proof_obligations::collect_candidate_obligations(&algebra_ir, scout, max_linked);
+        if !obs.is_empty() {
+            scout.static_facts.proof_obligations = obs;
+        }
+        if !witnesses.is_empty() {
+            scout.static_facts.linked_context.extend(witnesses);
+        }
+    }
     scouts
 }
 
@@ -558,6 +571,7 @@ fn enrich_biz_unit_signatures(
 fn build_diff_scout_candidates(
     rich_units: &[(String, CollectedBizUnit)],
     base_candidates: &[SlmSliceCandidate],
+    algebra_ir: &super::algebra_ir::WorkspaceAlgebraIr,
     max_scouts: usize,
 ) -> Vec<SlmSliceCandidate> {
     if max_scouts == 0 {
@@ -582,19 +596,27 @@ fn build_diff_scout_candidates(
             )
         })
         .collect();
-    let mut ranked: Vec<&(String, CollectedBizUnit)> = rich_units
+    let mut ranked: Vec<(u8, &(String, CollectedBizUnit))> = rich_units
         .iter()
-        .filter(|(rel, u)| {
+        .filter_map(|item @ (rel, u)| {
             let key = (rel.as_str(), u.enclosing_fn());
-            !(unsafe_fns.contains(&key) || (u.risk_score() == 0 && covered_fns.contains(&key)))
+            let boost =
+                super::proof_obligations::fn_obligation_score(algebra_ir, rel, u.enclosing_fn());
+            if unsafe_fns.contains(&key)
+                || (u.risk_score() == 0 && boost == 0 && covered_fns.contains(&key))
+            {
+                None
+            } else {
+                Some((u.risk_score().saturating_add(boost), item))
+            }
         })
         .collect();
-    ranked.sort_by_key(|(rel, u)| (Reverse(u.risk_score()), rel.as_str(), u.target_line()));
+    ranked.sort_by_key(|(score, (rel, u))| (Reverse(*score), rel.as_str(), u.target_line()));
     ranked
         .into_iter()
         .take(max_scouts)
         .enumerate()
-        .map(|(idx, (_, u))| u.to_scout_candidate(format!("scout-{:04}", idx + 1)))
+        .map(|(idx, (_, (_, u)))| u.to_scout_candidate(format!("scout-{:04}", idx + 1)))
         .collect()
 }
 

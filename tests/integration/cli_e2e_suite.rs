@@ -1777,3 +1777,119 @@ fn v68_scan_diff_with_local_slm_runs_stage3a_and_stage3b_zero_footprint() {
     assert!(!findings.iter().any(|f| f["file"] == "src/ghost.rs"));
     assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".rattle-gate").exists());
 }
+
+#[test]
+fn v70_scan_diff_emits_algebraic_proof_obligations_to_stage3a_and_stage3b() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let repo = TempDir::new().unwrap();
+    write_file(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"po_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "mod sub;\npub enum Outcome { Ok, Failed }\npub struct Out { pub scale: f32 }\npub struct App { pub scale: f32, pub has_frame: bool }\nimpl App {\n    pub fn reload(&mut self) -> Outcome { Outcome::Ok }\n    pub fn snapshot(&self) -> Out { Out { scale: self.scale } }\n    pub fn run(&mut self) -> f32 { self.scale }\n}\n",
+    );
+    write_file(
+        repo.path(),
+        "src/sub.rs",
+        "use super::App;\nimpl App { pub fn helper(&mut self) {} }\n",
+    );
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "t"],
+        &["add", "."],
+        &["commit", "-m", "base"],
+    ] {
+        let out = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr_str(&out));
+    }
+    write_file(
+        repo.path(),
+        "src/lib.rs",
+        "mod sub;\npub enum Outcome { Ok, Failed }\npub struct Out { pub scale: f32 }\npub struct App { pub scale: f32, pub has_frame: bool }\nimpl App {\n    pub fn reload(&mut self) -> Outcome { Outcome::Ok }\n    pub fn snapshot(&self) -> Out { Out { scale: self.scale } }\n    pub fn run(&mut self) -> f32 {\n        drop(self.reload());\n        self.helper();\n        let _bw = (self.scale - 24.0).max(200.0);\n        if self.has_frame { 1.0 } else { self.scale }\n    }\n}\n",
+    );
+    write_file(
+        repo.path(),
+        "src/sub.rs",
+        "use super::App;\nimpl App { pub fn helper(&mut self) { let _ = self.run(); } }\n",
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut got_scout_po, mut got_cross_po) = (false, false);
+        for _ in 0..8 {
+            let Ok((mut s, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = vec![0_u8; 65536];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let is_cross = req.contains("CrossFileAuditResult");
+            let body = if req.starts_with("GET /health") {
+                r#"{"status":"ok"}"#.to_owned()
+            } else if is_cross {
+                got_cross_po = req.contains("[CROSS_FILE_OBLIGATIONS]")
+                    && req.contains("PO-COUPLE-001")
+                    && req.contains("PO-DERIVED-001");
+                let inner = serde_json::json!({"summary":"split impl cycle and derived drift","findings":[{"file":"src/lib.rs","line":8,"bug_class":"couple","rationale":"mutual cycle","fix":"break edge","severity":"MAJOR"}]}).to_string();
+                serde_json::json!({ "choices": [{ "message": { "content": inner } }] }).to_string()
+            } else {
+                got_scout_po |= req.contains("[PROOF_OBLIGATIONS]")
+                    && req.contains("PO-CONSERVE-001")
+                    && req.contains("PO-BOUND-001");
+                let id = if req.contains("scout-0002") {
+                    "scout-0002"
+                } else {
+                    "scout-0001"
+                };
+                let inner = serde_json::json!({"request_id":id,"task_kind":"DIFF_LOGIC_AND_INVARIANT_SCOUT","cited_lines":[9],"rationale":"PO-CONSERVE-001 violated","verdict":"VIOLATION","confidence":0.91}).to_string();
+                serde_json::json!({ "choices": [{ "message": { "content": inner } }] }).to_string()
+            };
+            s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).unwrap();
+            if is_cross {
+                break;
+            }
+        }
+        (got_scout_po, got_cross_po)
+    });
+
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let ep = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .env("ARCHGATE_SLM_ENDPOINT", &ep)
+        .args([
+            "scan",
+            &repo_arg,
+            "--diff",
+            "--no-cache",
+            "--with-local-slm",
+            "--no-autostart-slm",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let (got_scout_po, got_cross_po) = server.join().unwrap();
+    assert!(
+        got_scout_po && got_cross_po,
+        "scout_po={got_scout_po} cross_po={got_cross_po}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_str(&out));
+    let val: serde_json::Value = serde_json::from_str(stdout_str(&out).trim()).unwrap();
+    assert_eq!(val["slm"]["status"].as_str(), Some("ESCALATED"));
+    assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".rattle-gate").exists());
+}

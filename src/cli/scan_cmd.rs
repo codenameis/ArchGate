@@ -446,7 +446,13 @@ fn collect_scan_slm_candidates(
     ctx: &vcs::WorkspaceContext,
     base_ref: &str,
     dirty: Option<&BTreeSet<String>>,
-) -> Result<Vec<crate::graph::slice_facts::SlmSliceCandidate>, String> {
+) -> Result<
+    (
+        Vec<crate::graph::slice_facts::SlmSliceCandidate>,
+        Option<graph::WorkspaceGraph>,
+    ),
+    String,
+> {
     let rs_targets: BTreeSet<String> = dirty.map_or_else(BTreeSet::new, |files| {
         files
             .iter()
@@ -459,7 +465,7 @@ fn collect_scan_slm_candidates(
             .collect()
     });
     if scope_mode != BoundaryMode::Full && rs_targets.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)
         .map_err(|err| format!("error: {err}"))?;
@@ -525,7 +531,7 @@ fn collect_scan_slm_candidates(
     combined.extend(bundle.diff_scout_candidates);
     combined.extend(rest);
     let max_total = cfg.slm_sidecar().max_diff_scout_slices;
-    Ok(combined.into_iter().take(max_total).collect())
+    Ok((combined.into_iter().take(max_total).collect(), Some(graph)))
 }
 
 fn run_scan_slm(
@@ -571,13 +577,16 @@ fn run_scan_slm(
         None
     };
 
-    let combined =
+    let (combined, graph_opt) =
         collect_scan_slm_candidates(paths, &cfg, scope_mode, ctx, &base_ref, dirty.as_ref())?;
-    let diff_packet = if scope_mode == BoundaryMode::Diff {
+    let mut diff_packet = if scope_mode == BoundaryMode::Diff {
         build_cross_file_diff_packet(paths, &ctx.vcs, &base_ref, Vec::new(), 28_000)
     } else {
         None
     };
+    if let (Some(pkt), Some(g)) = (diff_packet.as_mut(), graph_opt.as_ref()) {
+        crate::audit::rattle_pipeline::attach_cross_file_obligations(paths, g, pkt);
+    }
     if combined.is_empty() && diff_packet.is_none() {
         return Ok((
             Some(empty_scan_slm_report("PASSED (0 diff candidates)")),

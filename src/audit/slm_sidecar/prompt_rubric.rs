@@ -230,6 +230,7 @@ Execute this 5-step analysis before deciding: \
 (4) Concurrency, Ownership & Self-Kill Gate: check TOCTOU epoch/lock reads after release, RefCell borrow_mut across callbacks/dispose, Drop unwind double-borrows, *_cloned()/.clone() when a borrow accessor exists, and read-only is_*/has_* taking &mut self. \
 (5) Boundary Path & Input Trust: ONLY when security:untrusted_path_io is in [STATIC_FACTS].risk_signals or wire/JSON/IPC/command inputs (file, path, dir, uri) visibly flow into actual filesystem/loader/mount I/O sinks (fs::*, File::*, read_to_string, open, write, mount_*), verify whether an allowlist or canonicalize+starts_with jail guards against arbitrary host file read/write; flag VIOLATION if unvalidated. NEVER demand canonicalize() or path-traversal jails on pure in-memory boolean predicates (is_*/has_* returning bool) or workspace path-matching helpers that perform no filesystem I/O. \
 (6) Rename, Prefix & Segment Matching (Concrete Counterexample Trace): when logic:string_or_prefix_match appears in [STATIC_FACTS].risk_signals or the diff edits path/import/segment matching (position, contains, find, starts_with, strip_prefix, slice match), execute a 2-input concrete trace using the exact crate and module names from [DIFF_MANIFEST] and [LINKED_CONTEXT] file_header imports: trace (a) an imported crate path from file_header (e.g. use foo_bar::... -> ['foo_bar', 'sub', 'Type']) and (b) an unrelated local module collision (['crate', 'bar', 'Local'] or '/other/bar/src/x.rs'). If position(|s| *s == 'bar') or unanchored contains('/bar/src/') misses 'foo_bar' or falsely matches 'crate::bar::...', verdict MUST be VIOLATION with the concrete failing input. Anti-FP rule: if the diff replaces an unanchored position/contains on a deleted or renamed name with an anchored prefix/slice match (e.g. match segs { ['foo_bar', ..] | ['foo', 'bar', ..] => ... } or contains('/crates/bar/src/')) matching the new crate/path in file_header or [DIFF_MANIFEST], verdict MUST be BENIGN — do NOT treat dropping the old renamed name or anchoring to the crate prefix as a regression. \
+Formal Proof-Obligation Falsification Protocol: when [PROOF_OBLIGATIONS] is present, treat EVERY entry as a formal falsification test (exists x. !P(x)) using [CODE_SLICE] and [LINKED_CONTEXT]. Attempt to construct a concrete failing input, state transition, or call trace violating the claim. If ANY obligation has a concrete violation not refuted by visible guards, bounds, or types, verdict MUST be VIOLATION with confidence >= 0.82 citing the obligation ID and exact counterexample. If EVERY obligation is provably refuted by visible guards or invariants (e.g. clamped upper bound, monotone counter, per-item discriminator branching, handled enum variants), verdict MUST be BENIGN — never rubber-stamp refuted obligations into false positives. \
 Return BENIGN ONLY if every concrete failure scenario is refuted by visible guards or type invariants: before returning BENIGN, explicitly refute every [STATIC_FACTS].risk_signals entry and every [LINKED_CONTEXT] snippet (state fields skipped on early return, mutations before fallible or error-enum calls, parity order/filter/case mismatches, and caller_site helpers missing newly created or removed entries). \
 When [CODE_SLICE] and [LINKED_CONTEXT] visibly demonstrate the bug, verdict MUST be VIOLATION with confidence >= 0.80 (do not downgrade visible defects to UNCERTAIN). Use UNCERTAIN (with confidence >= 0.75 to escalate) ONLY when a concrete suspected defect depends on an unseen function body absent from [LINKED_CONTEXT]. \
 This code already passed rustc + clippy (Rust Edition 2024); never flag modern Rust syntax (e.g. let-chains, #[unsafe(...)], + use<..>) as a syntax error. \
@@ -239,6 +240,7 @@ Keep internal reasoning concise (<= 250 words). In rationale (<= 110 words, sing
             "You are an adversarial Rust test-oracle auditor. Do NOT just check whether assertions exist; check whether the assertions in this changed #[test] would actually FAIL if the behavior implied by its name, comments, and test inputs broke. \
 Cross-check the test body against [LINKED_CONTEXT] prod_api to spot observable state/geometry/scene/output APIs the test ignored. \
 Flag VIOLATION (or UNCERTAIN if a helper body must be checked) if the test: (1) asserts only counters, patch counts, booleans, or .is_ok()/.is_some() without checking the actual mutated layout/style/data/side effect; (2) passes the wrong id/path/arg so it tests a fallback unintentionally; or (3) omits recovery/order-parity assertions for the regression it claims to guard. \
+Formal Proof-Obligation Falsification Protocol: when [PROOF_OBLIGATIONS] is present, test each obligation (exists x. !P(x)) against the test body and [LINKED_CONTEXT] prod_api. If a broken implementation or bypassed branch passes every assertion in the test, verdict MUST be VIOLATION (confidence >= 0.82) citing the obligation ID and exact counterexample; return BENIGN only when assertions refute every listed obligation. \
 Return BENIGN if assertions directly verify the real observable postconditions. \
 In rationale (<= 95 words, single quotes or backticks only; NEVER use double-quote characters), state what broken implementation would falsely pass and which prod_api/assertion is missing. Output ONLY strict JSON."
         }
@@ -314,6 +316,25 @@ fn format_user_prompt(cand: &SlmSliceCandidate) -> String {
     } else {
         format!("\n[DIFF_MANIFEST]\n{}", f.diff_manifest.join("\n"))
     };
+    let obligations_section = if f.proof_obligations.is_empty() {
+        String::new()
+    } else {
+        let lines: Vec<String> = f
+            .proof_obligations
+            .iter()
+            .map(|o| {
+                format!(
+                    "- [{}][{}] {} | witnesses=[{}] | falsify: {}",
+                    o.id,
+                    o.axis,
+                    o.claim,
+                    o.witness_sites.join(", "),
+                    o.falsify_prompt
+                )
+            })
+            .collect();
+        format!("\n[PROOF_OBLIGATIONS]\n{}", lines.join("\n"))
+    };
     let linked_section = if f.linked_context.is_empty() {
         String::new()
     } else {
@@ -353,7 +374,7 @@ risk_signals: {:?}\n\
 param_to_return_connected: {}\n\
 preceding_guards: {:?}\n\
 pointer_width_facts: {:?}\n\
-callee_signatures: {:?}{paired_section}{linked_section}{manifest_section}\n\
+callee_signatures: {:?}{paired_section}{linked_section}{manifest_section}{obligations_section}\n\
 [CODE_SLICE {}:{}..{} ({} lines)]\n\
 {}",
         cand.request_id,
@@ -681,5 +702,42 @@ mod tests {
         let prompt = format_user_prompt(&cand);
         assert!(prompt.contains("risk_signals: [\"logic:string_or_prefix_match\"]"));
         assert!(prompt.contains("[DIFF_MANIFEST]\nR old.rs => new.rs"));
+    }
+
+    #[test]
+    fn format_user_prompt_renders_proof_obligations() {
+        use super::format_user_prompt;
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, ProofObligation, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        let cand = SlmSliceCandidate {
+            request_id: "scout-0002".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 4,
+            static_facts: StaticFacts {
+                proof_obligations: vec![ProofObligation {
+                    id: "PO-BOUND-001".to_owned(),
+                    axis: "BOUND".to_owned(),
+                    claim: "clamped width must not exceed viewport width".to_owned(),
+                    witness_sites: vec!["src/view.rs:4".to_owned()],
+                    falsify_prompt: "test width=120 against max(200.0)".to_owned(),
+                }],
+                ..StaticFacts::default()
+            },
+            code_slice: NumberedCodeSlice {
+                file: "src/view.rs".to_owned(),
+                start_line: 1,
+                end_line: 5,
+                line_count: 5,
+                numbered_code: "   4+ | let bw = (w - 24.0).max(200.0);".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let prompt = format_user_prompt(&cand);
+        assert!(prompt.contains("[PROOF_OBLIGATIONS]"));
+        assert!(prompt.contains("[PO-BOUND-001][BOUND]"));
+        assert!(prompt.contains("test width=120 against max(200.0)"));
     }
 }
