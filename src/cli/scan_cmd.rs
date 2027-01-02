@@ -1,9 +1,14 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 use serde::Serialize;
 
+use crate::audit::rattle_pipeline::{
+    PacketCollectInput, build_cross_file_diff_packet, collect_slm_candidates_and_context_with_vcs,
+};
+use crate::audit::slm_sidecar::{self, CrossFileAuditResult, SlmTriageRecord, SlmVerdict};
 use crate::audit::{
     self, AuditBaselineMode, AuditFormat, AuditOptions, AuditReport, AuditScopeMode,
 };
@@ -11,9 +16,10 @@ use crate::boundary::{
     self, BoundaryBaselineAction, BoundaryMode, BoundaryOptions, ConfigLockRequest, ScopeEnforce,
     SnapshotAction, ToolStrictness,
 };
-use crate::policy::Diagnostic;
+use crate::graph;
+use crate::policy::{Diagnostic, FileRole, RattleExitCode, load_rattle_config};
 use crate::vcs;
-use crate::workspace::{AgentEnv, WorkspacePaths};
+use crate::workspace::{AgentEnv, WorkspacePaths, summarize_packages};
 
 use super::analysis_args::{CliGitMode, CliScipMode, network_mode};
 
@@ -42,6 +48,22 @@ pub(super) enum ScanClippyMode {
 }
 
 #[derive(Debug, Args)]
+struct ScanSlmFlags {
+    #[arg(long)]
+    with_local_slm: bool,
+    #[arg(long)]
+    require_slm: bool,
+}
+
+#[derive(Debug, Args)]
+struct ScanSlmOpts {
+    #[arg(long)]
+    no_autostart_slm: bool,
+    #[arg(long, default_value_t = 8)]
+    max_slm_slices: usize,
+}
+
+#[derive(Debug, Args)]
 pub(super) struct ScanArgs {
     #[arg(value_name = "PATH")]
     pub(super) path: Option<PathBuf>,
@@ -63,6 +85,37 @@ pub(super) struct ScanArgs {
         num_args = 0..=1
     )]
     clippy: ScanClippyMode,
+    #[command(flatten)]
+    slm: ScanSlmFlags,
+    #[command(flatten)]
+    slm_opts: ScanSlmOpts,
+}
+
+#[derive(Serialize)]
+struct ScanSlmFinding {
+    rule_id: String,
+    file: String,
+    line: usize,
+    severity: String,
+    verdict: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<f64>,
+    rationale: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fix: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ScanSlmReport {
+    status: String,
+    candidates_evaluated: usize,
+    escalated_count: usize,
+    cross_file_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cross_file_summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    findings: Vec<ScanSlmFinding>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +132,8 @@ struct ScanJsonReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     clippy: Option<String>,
     clippy_errors: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slm: Option<ScanSlmReport>,
 }
 
 pub(super) fn run_scan(
@@ -126,11 +181,20 @@ pub(super) fn run_scan(
         (None, 0)
     };
 
+    let (slm, slm_exit_override) = if args.slm.with_local_slm || args.slm.require_slm {
+        run_scan_slm(paths, args, scope_mode, &ctx)?
+    } else {
+        (None, None)
+    };
+
     let boundary_errors = boundary.len();
     let hard_failed = boundary_errors > 0 || clippy_errors > 0;
     let has_audit_issues = audit.as_ref().is_some_and(|rep| rep.status == "issues");
+    let has_slm_issues = slm.as_ref().is_some_and(|s| {
+        s.escalated_count > 0 || s.cross_file_count > 0 || s.status == "UNREACHABLE"
+    });
     let report = ScanJsonReport {
-        status: if hard_failed || has_audit_issues {
+        status: if hard_failed || has_audit_issues || has_slm_issues {
             "issues"
         } else {
             "ok"
@@ -147,6 +211,7 @@ pub(super) fn run_scan(
         audit,
         clippy,
         clippy_errors,
+        slm,
     };
 
     let stdout = match args.format {
@@ -159,7 +224,7 @@ pub(super) fn run_scan(
     };
 
     Ok(ScanOutput {
-        exit_code: u8::from(hard_failed),
+        exit_code: slm_exit_override.unwrap_or_else(|| u8::from(hard_failed)),
         stdout,
     })
 }
@@ -312,7 +377,7 @@ fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error
     let mut out = String::new();
     writeln!(
         out,
-        "archgate scan: status={} root={} scope={} boundary={} cohesion={} shotgun={} hygiene={} signals={} unsafe={}",
+        "archgate scan: status={} root={} scope={} boundary={} cohesion={} shotgun={} hygiene={} signals={} unsafe={}{}",
         report.status,
         report.root,
         report.scope,
@@ -322,6 +387,10 @@ fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error
         hyg_label,
         sig_n,
         unsafe_n,
+        report
+            .slm
+            .as_ref()
+            .map_or_else(String::new, |s| format!(" slm={}", s.status)),
     )?;
 
     if !report.boundary.is_empty() {
@@ -351,8 +420,285 @@ fn render_text_report(report: &ScanJsonReport) -> Result<String, std::fmt::Error
             writeln!(out, "  {line}")?;
         }
     }
+    if let Some(slm) = &report.slm {
+        render_slm_section(&mut out, slm)?;
+    }
 
     Ok(out)
+}
+
+fn empty_scan_slm_report(status: &str) -> ScanSlmReport {
+    ScanSlmReport {
+        status: status.to_owned(),
+        candidates_evaluated: 0,
+        escalated_count: 0,
+        cross_file_count: 0,
+        cross_file_summary: None,
+        error: None,
+        findings: Vec::new(),
+    }
+}
+
+fn collect_scan_slm_candidates(
+    paths: &WorkspacePaths,
+    cfg: &crate::policy::RattleGateConfig,
+    scope_mode: BoundaryMode,
+    ctx: &vcs::WorkspaceContext,
+    base_ref: &str,
+    dirty: Option<&BTreeSet<String>>,
+) -> Result<Vec<crate::graph::slice_facts::SlmSliceCandidate>, String> {
+    let rs_targets: BTreeSet<String> = dirty.map_or_else(BTreeSet::new, |files| {
+        files
+            .iter()
+            .filter(|f| {
+                std::path::Path::new(f.as_str())
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+            })
+            .cloned()
+            .collect()
+    });
+    if scope_mode != BoundaryMode::Full && rs_targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let graph = graph::analyze_workspace_with_metadata(paths, &ctx.metadata)
+        .map_err(|err| format!("error: {err}"))?;
+    let pkg_map = boundary::resolve_file_packages(&paths.root, &ctx.metadata, &graph);
+    let targets = if scope_mode == BoundaryMode::Full {
+        graph
+            .files
+            .iter()
+            .filter(|(_, a)| a.role == FileRole::Prod)
+            .map(|(k, _)| k.clone())
+            .collect()
+    } else {
+        rs_targets
+    };
+    let diff_lines_by_file = if scope_mode == BoundaryMode::Diff {
+        ctx.vcs
+            .changed_lines_by_file_since(paths, base_ref, &targets)
+            .map_err(|err| format!("error: {err}"))?
+    } else {
+        BTreeMap::new()
+    };
+    let bundle = collect_slm_candidates_and_context_with_vcs(
+        &PacketCollectInput {
+            paths,
+            cfg,
+            graph: &graph,
+            pkg_map: &pkg_map,
+            target_files: &targets,
+            diff_lines_by_file: &diff_lines_by_file,
+            scip_lookup: None,
+        },
+        Some(&ctx.vcs),
+        base_ref,
+    );
+    let scout_fns: BTreeSet<(String, String)> = bundle
+        .diff_scout_candidates
+        .iter()
+        .map(|c| {
+            (
+                c.code_slice.file.clone(),
+                c.static_facts.enclosing_fn.clone(),
+            )
+        })
+        .collect();
+    let mut combined = Vec::new();
+    let mut rest = Vec::new();
+    for c in bundle
+        .candidates
+        .into_iter()
+        .filter(|c| scope_mode != BoundaryMode::Diff || c.in_diff)
+    {
+        if c.task_kind == crate::graph::slice_facts::SlmTaskKind::UnsafeSafetyCommentAlignment {
+            combined.push(c);
+        } else if !(c.task_kind == crate::graph::slice_facts::SlmTaskKind::SemanticHollowStub
+            && scout_fns.contains(&(
+                c.code_slice.file.clone(),
+                c.static_facts.enclosing_fn.clone(),
+            )))
+        {
+            rest.push(c);
+        }
+    }
+    combined.extend(bundle.diff_scout_candidates);
+    combined.extend(rest);
+    let max_total = cfg.slm_sidecar().max_diff_scout_slices;
+    Ok(combined.into_iter().take(max_total).collect())
+}
+
+fn run_scan_slm(
+    paths: &WorkspacePaths,
+    args: &ScanArgs,
+    scope_mode: BoundaryMode,
+    ctx: &vcs::WorkspaceContext,
+) -> Result<(Option<ScanSlmReport>, Option<u8>), String> {
+    let pkgs = summarize_packages(&ctx.metadata);
+    let mut cfg = load_rattle_config(&paths.root, None, &pkgs).unwrap_or_default();
+    let base_ref = cfg.workspace().base_ref.clone();
+    {
+        let slm_cfg = cfg.slm_sidecar_mut();
+        let total_budget = args.slm_opts.max_slm_slices.clamp(1, 64);
+        slm_cfg.max_diff_scout_slices = total_budget;
+        slm_cfg.max_slices_per_audit = total_budget;
+        slm_cfg.max_test_scout_slices = (total_budget / 3).min(2);
+        slm_cfg.max_linked_context_lines = slm_cfg.max_linked_context_lines.max(280);
+        slm_cfg.max_input_tokens = slm_cfg.max_input_tokens.max(10_240);
+        if let Ok(ep) = std::env::var("ARCHGATE_SLM_ENDPOINT")
+            && !ep.trim().is_empty()
+        {
+            ep.trim().clone_into(&mut slm_cfg.endpoint);
+        }
+    }
+
+    let dirty = if scope_mode == BoundaryMode::Diff {
+        let files = ctx
+            .vcs
+            .dirty_files(paths)
+            .map_err(|err| format!("error: {err}"))?;
+        if !files
+            .iter()
+            .any(|f| crate::audit::rattle_pipeline::is_rust_or_manifest_path(f))
+        {
+            return Ok((
+                Some(empty_scan_slm_report("PASSED (0 diff candidates)")),
+                None,
+            ));
+        }
+        Some(files)
+    } else {
+        None
+    };
+
+    let combined =
+        collect_scan_slm_candidates(paths, &cfg, scope_mode, ctx, &base_ref, dirty.as_ref())?;
+    let diff_packet = if scope_mode == BoundaryMode::Diff {
+        build_cross_file_diff_packet(paths, &ctx.vcs, &base_ref, Vec::new(), 28_000)
+    } else {
+        None
+    };
+    if combined.is_empty() && diff_packet.is_none() {
+        return Ok((
+            Some(empty_scan_slm_report("PASSED (0 diff candidates)")),
+            None,
+        ));
+    }
+
+    let autostart = !args.slm_opts.no_autostart_slm;
+    match slm_sidecar::triage_and_audit_diff(
+        &paths.root,
+        cfg.slm_sidecar(),
+        &combined,
+        diff_packet.as_ref(),
+        autostart,
+        None,
+    ) {
+        Ok((records, cross)) => Ok((Some(build_slm_report(&records, cross.as_ref())), None)),
+        Err(err) if args.slm.require_slm => {
+            let mut rep = empty_scan_slm_report("UNREACHABLE");
+            rep.candidates_evaluated = combined.len();
+            rep.error = Some(err.to_string());
+            Ok((Some(rep), Some(RattleExitCode::SlmUnreachable.code())))
+        }
+        Err(err) => {
+            let mut rep = empty_scan_slm_report("DEGRADED");
+            rep.candidates_evaluated = combined.len();
+            rep.error = Some(err.to_string());
+            Ok((Some(rep), None))
+        }
+    }
+}
+
+fn build_slm_report(
+    records: &[SlmTriageRecord],
+    cross: Option<&CrossFileAuditResult>,
+) -> ScanSlmReport {
+    let mut findings = Vec::new();
+    let mut escalated_count = 0usize;
+    for rec in records.iter().filter(|r| r.escalated) {
+        escalated_count += 1;
+        let severity = if rec.response.verdict == SlmVerdict::Violation {
+            "MAJOR"
+        } else {
+            "MINOR"
+        };
+        findings.push(ScanSlmFinding {
+            rule_id: rec.candidate.candidate_rule_id.clone(),
+            file: rec.candidate.code_slice.file.clone(),
+            line: rec.candidate.target_line,
+            severity: severity.to_owned(),
+            verdict: rec.response.verdict.as_str().to_owned(),
+            confidence: Some(rec.response.confidence),
+            rationale: rec.response.rationale.clone(),
+            fix: None,
+        });
+    }
+    let mut cross_file_count = 0usize;
+    let cross_file_summary = cross.map(|c| {
+        for f in &c.findings {
+            cross_file_count += 1;
+            findings.push(ScanSlmFinding {
+                rule_id: c.rule_id.clone(),
+                file: f.file.clone(),
+                line: f.line,
+                severity: f.severity.clone(),
+                verdict: "VIOLATION".to_owned(),
+                confidence: None,
+                rationale: format!("[{}] {}", f.bug_class, f.rationale),
+                fix: Some(f.fix.clone()),
+            });
+        }
+        c.summary.clone()
+    });
+    let status = if escalated_count > 0 || cross_file_count > 0 {
+        "ESCALATED"
+    } else {
+        "PASSED"
+    };
+    ScanSlmReport {
+        status: status.to_owned(),
+        candidates_evaluated: records.len(),
+        escalated_count,
+        cross_file_count,
+        cross_file_summary,
+        error: None,
+        findings,
+    }
+}
+
+fn render_slm_section(out: &mut String, slm: &ScanSlmReport) -> Result<(), std::fmt::Error> {
+    writeln!(out, "[slm]")?;
+    if let Some(err) = &slm.error {
+        writeln!(out, "  - status={} error={err}", slm.status)?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  - status={} evaluated={} escalated={} cross_file={}",
+        slm.status, slm.candidates_evaluated, slm.escalated_count, slm.cross_file_count
+    )?;
+    if let Some(summary) = &slm.cross_file_summary
+        && !summary.trim().is_empty()
+    {
+        writeln!(out, "  - summary: {summary}")?;
+    }
+    for f in &slm.findings {
+        let conf = f
+            .confidence
+            .map_or_else(String::new, |c| format!(" conf={c:.2}"));
+        let fix_sfx = f
+            .fix
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(String::new, |s| format!(" | fix: {s}"));
+        writeln!(
+            out,
+            "  - [{}][{}] {}:{} ({}{conf}) - {}{fix_sfx}",
+            f.severity, f.rule_id, f.file, f.line, f.verdict, f.rationale
+        )?;
+    }
+    Ok(())
 }
 
 fn severity_tag(severity: crate::policy::Severity) -> &'static str {

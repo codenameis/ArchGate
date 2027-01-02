@@ -2,10 +2,10 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::graph::WorkspaceGraph;
-use crate::graph::rules::{attrs_have_cfg_test, is_test_fn_attr};
+use crate::graph::rules::is_test_fn_attr;
 use crate::graph::slice_facts::{
-    LinkedContextSnippet, NumberedCodeSlice, SlmExtractOptions, SlmSliceCandidate, SlmTaskKind,
-    StaticFacts, extract_slm_candidates_with_opts,
+    LinkedContextSnippet, SlmExtractOptions, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+    extract_slm_candidates_with_opts,
 };
 use crate::policy::{FileRole, RattleGateConfig};
 use crate::scip::ScipSymbolLookup;
@@ -18,7 +18,10 @@ use super::biz_units::{
     collect_file_biz_units_rich, extract_file_test_entries,
 };
 use super::context_links::{
-    LinkAttachCtx, WorkspaceSigIndex, attach_linked_context, imp_owner_name, is_trivial_name,
+    LinkAttachCtx, WorkspaceSigIndex, attach_linked_context, is_trivial_name,
+};
+use super::cross_file_diff::{
+    ParsedUnifiedDiff, SliceBuildReq, build_unified_marked_slice, parse_unified_diff,
 };
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -180,11 +183,14 @@ fn finalize_scouts_and_tests(
     rich_units: &mut [(String, CollectedBizUnit)],
     all_candidates: &[SlmSliceCandidate],
 ) -> Vec<SlmSliceCandidate> {
+    let parsed_diff = vcs
+        .and_then(|v| v.unified_diff_since(input.paths, base_ref).ok())
+        .map(|raw| parse_unified_diff(&raw));
     if let Some(vcs_backend) = vcs {
         attach_base_removed_lines(
             input.paths,
-            vcs_backend,
-            base_ref,
+            (vcs_backend, base_ref),
+            parsed_diff.as_ref(),
             sig_index,
             input.diff_lines_by_file,
             rich_units,
@@ -195,12 +201,18 @@ fn finalize_scouts_and_tests(
         all_candidates,
         input.cfg.slm_sidecar().max_diff_scout_slices,
     );
+    let manifest: Vec<String> = parsed_diff
+        .as_ref()
+        .map_or_else(Vec::new, |d| d.rust_manifest(15));
     let link_ctx = LinkAttachCtx {
         sig_index,
         pkg_map: input.pkg_map,
         max_lines: input.cfg.slm_sidecar().max_linked_context_lines,
     };
     for scout in &mut scouts {
+        if !manifest.is_empty() {
+            scout.static_facts.diff_manifest.clone_from(&manifest);
+        }
         attach_linked_context(&link_ctx, scout);
         if !scout.static_facts.linked_context.is_empty()
             && let Some((_, unit)) = rich_units.iter_mut().find(|(rel, u)| {
@@ -407,8 +419,8 @@ fn collect_diff_tests_in_items(
 
 fn attach_base_removed_lines(
     paths: &WorkspacePaths,
-    vcs: &VcsBackend,
-    base_ref: &str,
+    (vcs, base_ref): (&VcsBackend, &str),
+    parsed_diff: Option<&ParsedUnifiedDiff>,
     sig_index: &WorkspaceSigIndex,
     diff_lines_by_file: &BTreeMap<String, BTreeSet<usize>>,
     rich_units: &mut [(String, CollectedBizUnit)],
@@ -416,17 +428,23 @@ fn attach_base_removed_lines(
     let mut before_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
     let empty = BTreeSet::new();
     for (rel, item) in rich_units.iter_mut() {
+        let Some(cur_lines_owned) = sig_index.file_lines(rel) else {
+            continue;
+        };
+        let diff_lines = diff_lines_by_file.get(rel).unwrap_or(&empty);
+        if let Some(inline) = parsed_diff
+            .and_then(|d| d.inline_slice_for(rel, cur_lines_owned, item.scout_span(), diff_lines))
+        {
+            item.set_scout_slice(inline);
+            continue;
+        }
         let before = before_cache
             .entry(rel.clone())
             .or_insert_with(|| vcs.ref_file_contents(paths, base_ref, rel).ok().flatten());
         let Some(before_src) = before.as_deref() else {
             continue;
         };
-        let Some(cur_lines_owned) = sig_index.file_lines(rel) else {
-            continue;
-        };
         let cur_lines: Vec<&str> = cur_lines_owned.iter().map(String::as_str).collect();
-        let diff_lines = diff_lines_by_file.get(rel).unwrap_or(&empty);
         let (owner, fn_name) = item.owner_and_fn();
         let updated = build_unified_marked_slice(&SliceBuildReq {
             rel,
@@ -439,117 +457,6 @@ fn attach_base_removed_lines(
         });
         item.set_scout_slice(updated);
     }
-}
-
-struct SliceBuildReq<'a> {
-    rel: &'a str,
-    lines: &'a [&'a str],
-    span: (usize, usize),
-    diff_lines: &'a BTreeSet<usize>,
-    before_src: Option<&'a str>,
-    owner: Option<&'a str>,
-    fn_name: &'a str,
-}
-
-fn build_unified_marked_slice(req: &SliceBuildReq<'_>) -> NumberedCodeSlice {
-    let start_line = req.span.0.max(1);
-    let end_line = req.span.1.min(req.lines.len()).max(start_line);
-    let cur = req
-        .lines
-        .get(start_line.saturating_sub(1)..end_line)
-        .unwrap_or(&[]);
-    let mut out = Vec::with_capacity(cur.len() + 4);
-    if let Some(prev) = req.before_src {
-        let removed = collect_removed_fn_lines(prev, req.owner, req.fn_name, cur);
-        if !removed.is_empty() {
-            out.push("   - | // [removed from base ref]".to_owned());
-            out.extend(removed.into_iter().map(|old| format!("   - | {old}")));
-        }
-    }
-    for (idx, text) in cur.iter().enumerate() {
-        let ln = start_line + idx;
-        let mark = if req.diff_lines.contains(&ln) {
-            '+'
-        } else {
-            ' '
-        };
-        out.push(format!("{ln:>4}{mark} | {text}"));
-    }
-    let line_count = out.len();
-    NumberedCodeSlice {
-        file: req.rel.to_owned(),
-        start_line,
-        end_line,
-        line_count,
-        numbered_code: out.join("\n"),
-    }
-}
-
-fn collect_removed_fn_lines(
-    before_src: &str,
-    owner: Option<&str>,
-    short_fn: &str,
-    cur_lines: &[&str],
-) -> Vec<String> {
-    let Ok(ast) = syn::parse_file(before_src) else {
-        return Vec::new();
-    };
-    let old_lines: Vec<&str> = before_src.lines().collect();
-    let Some((s, e)) = find_fn_span_in_items(&ast.items, owner, short_fn) else {
-        return Vec::new();
-    };
-    let cur_set: BTreeSet<&str> = cur_lines.iter().map(|l| l.trim()).collect();
-    old_lines
-        .get(s.saturating_sub(1)..e.min(old_lines.len()))
-        .unwrap_or(&[])
-        .iter()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty() && !matches!(t, "{" | "}") && !cur_set.contains(t)
-        })
-        .take(16)
-        .map(|l| (*l).to_owned())
-        .collect()
-}
-
-fn find_fn_span_in_items(
-    items: &[syn::Item],
-    owner: Option<&str>,
-    short_fn: &str,
-) -> Option<(usize, usize)> {
-    for item in items {
-        match item {
-            syn::Item::Mod(m) if !attrs_have_cfg_test(&m.attrs) => {
-                if let Some((_, inner)) = &m.content
-                    && let Some(hit) = find_fn_span_in_items(inner, owner, short_fn)
-                {
-                    return Some(hit);
-                }
-            }
-            syn::Item::Fn(f) if owner.is_none() && f.sig.ident == short_fn => {
-                return Some((
-                    f.sig.span().start().line.max(1),
-                    f.block.span().end().line.max(1),
-                ));
-            }
-            syn::Item::Impl(imp)
-                if !attrs_have_cfg_test(&imp.attrs)
-                    && imp_owner_name(&imp.self_ty).as_deref() == owner =>
-            {
-                if let Some(hit) = imp.items.iter().find_map(|ii| match ii {
-                    syn::ImplItem::Fn(f) if f.sig.ident == short_fn => Some((
-                        f.sig.span().start().line.max(1),
-                        f.block.span().end().line.max(1),
-                    )),
-                    _ => None,
-                }) {
-                    return Some(hit);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 struct DiffUnitMode {

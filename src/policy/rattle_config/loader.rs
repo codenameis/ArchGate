@@ -51,6 +51,9 @@ impl RattleGateConfig {
     pub const fn slm_sidecar(&self) -> &SlmSidecarCfg {
         &self.slm_sidecar
     }
+    pub const fn slm_sidecar_mut(&mut self) -> &mut SlmSidecarCfg {
+        &mut self.slm_sidecar
+    }
     #[must_use]
     pub const fn frontier_packet(&self) -> &FrontierPacketCfg {
         &self.frontier_packet

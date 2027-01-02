@@ -1,6 +1,7 @@
 mod biz_units;
 mod collectors;
 mod context_links;
+mod cross_file_diff;
 mod gates;
 mod mermaid_facts;
 mod mermaid_transitions;
@@ -18,6 +19,7 @@ use crate::workspace::{AgentEnv, TerminalMode, WorkspacePaths, summarize_package
 
 pub(crate) use collectors::{Tier2RunInput, run_mermaid_diff_checks, run_tier2_static};
 use collectors::{format_failure_output, resolve_spec_list};
+pub(crate) use cross_file_diff::{build_cross_file_diff_packet, is_rust_or_manifest_path};
 use gates::{run_check_gates_with_ctx, run_review_mutants};
 pub(crate) use packet_collect::{
     PacketCollectInput, collect_slm_candidates_and_context,

@@ -92,6 +92,10 @@ pub struct StaticFacts {
     pub paired_test_assertions: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_context: Vec<LinkedContextSnippet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk_signals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diff_manifest: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -269,8 +273,7 @@ fn build_one_fn_facts(
         preceding_guards: visitor.guards.into_iter().map(|(_, g)| g).collect(),
         callee_signatures: callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts,
-        paired_test_assertions: Vec::new(),
-        linked_context: Vec::new(),
+        ..StaticFacts::default()
     };
     (enclosing_fn, facts, callee_names)
 }
@@ -450,8 +453,7 @@ fn emit_fn_candidates(
             .collect(),
         callee_signatures: visitor.callee_names.clone(),
         pointer_width_facts: visitor.pointer_width_facts.clone(),
-        paired_test_assertions: Vec::new(),
-        linked_context: Vec::new(),
+        ..StaticFacts::default()
     };
     let mut push_kind = |task_kind: SlmTaskKind, target_line: usize, fact_line: usize| {
         let slice = build_dominator_folded_slice(

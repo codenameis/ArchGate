@@ -1,3 +1,4 @@
+mod diff_coherence;
 mod http_loopback;
 mod model_assets;
 mod prompt_rubric;
@@ -13,6 +14,10 @@ use thiserror::Error;
 use crate::graph::slice_facts::{SlmSliceCandidate, SlmTaskKind};
 use crate::policy::SlmSidecarCfg;
 
+pub use diff_coherence::{
+    CROSS_FILE_RULE_ID, CrossFileAuditResult, CrossFileDiffPacket, CrossFileFinding,
+    audit_cross_file_diff,
+};
 pub use http_loopback::LoopbackEndpoint;
 pub use server_guard::SidecarSession;
 
@@ -129,23 +134,85 @@ pub fn triage_candidates_optional_log(
 ) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
     let endpoint = LoopbackEndpoint::parse(&cfg.endpoint)?;
     let session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
+    let records = triage_with_session(&endpoint, &session, cfg, candidates)?;
+    if let Some(rel) = audit_log_rel {
+        append_slm_audit_log(root, rel, &records)?;
+    }
+    Ok(records)
+}
+
+pub fn triage_and_audit_diff(
+    root: &Path,
+    cfg: &SlmSidecarCfg,
+    candidates: &[SlmSliceCandidate],
+    diff_packet: Option<&CrossFileDiffPacket>,
+    autostart: bool,
+    audit_log_rel: Option<&str>,
+) -> Result<(Vec<SlmTriageRecord>, Option<CrossFileAuditResult>), SlmClientError> {
+    let endpoint = LoopbackEndpoint::parse(&cfg.endpoint)?;
+    let session = server_guard::ensure_sidecar_session(root, &endpoint, cfg, autostart)?;
+    let records = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        triage_with_session(&endpoint, &session, cfg, candidates)?
+    };
+    if let Some(rel) = audit_log_rel {
+        append_slm_audit_log(root, rel, &records)?;
+    }
+    let cross = if let Some(pkt) = diff_packet {
+        let mut enriched = pkt.clone();
+        for rec in records.iter().filter(|r| r.escalated) {
+            enriched.stage3a_summary.push(format!(
+                "{}:{} [{}] {}",
+                rec.candidate.code_slice.file,
+                rec.candidate.target_line,
+                rec.candidate.candidate_rule_id,
+                rec.response.rationale
+            ));
+        }
+        Some(diff_coherence::audit_cross_file_diff_with_endpoint(
+            &endpoint,
+            session.is_gpt_oss_harmony(),
+            cfg,
+            &enriched,
+        )?)
+    } else {
+        None
+    };
+    Ok((records, cross))
+}
+
+fn triage_with_session(
+    endpoint: &LoopbackEndpoint,
+    session: &SidecarSession,
+    cfg: &SlmSidecarCfg,
+    candidates: &[SlmSliceCandidate],
+) -> Result<Vec<SlmTriageRecord>, SlmClientError> {
     let cap = cfg
         .max_slices_per_audit
         .saturating_add(cfg.max_diff_scout_slices)
         .saturating_add(cfg.max_test_scout_slices)
         .min(candidates.len());
-    let mut records = Vec::with_capacity(cap);
-    for cand in candidates.get(..cap).unwrap_or(&[]) {
+    let slice = candidates.get(..cap).unwrap_or(&[]);
+    // Group by task_kind for llama-server KV-cache system-prompt prefix reuse.
+    let mut order: Vec<usize> = (0..slice.len()).collect();
+    order.sort_by_key(|&i| (slice.get(i).map_or(u8::MAX, |c| c.task_kind.priority()), i));
+    let mut slots: Vec<Option<SlmTriageRecord>> = vec![None; slice.len()];
+    for idx in order {
+        let Some(cand) = slice.get(idx) else {
+            continue;
+        };
         let is_tcb = cand.task_kind == SlmTaskKind::UnsafeSafetyCommentAlignment;
         let timeout = Duration::from_millis(if is_tcb {
             cfg.tcb_timeout_ms
         } else {
             cfg.timeout_ms
         });
-        let mut response =
-            call_single(&endpoint, cfg, cand, timeout, session.is_gpt_oss_harmony())?;
+        let mut response = call_single(endpoint, cfg, cand, timeout, session.is_gpt_oss_harmony())?;
         let mut escalated = should_escalate(cand.task_kind, &response, cfg);
-        if !escalated && let Some(reason) = high_risk_side_effect_override(cand) {
+        if !escalated
+            && let Some(reason) = high_risk_side_effect_override(cand, response.confidence)
+        {
             escalated = true;
             response.rationale = format!(
                 "[HARNESS FAIL-CLOSED: {reason}] (SLM={}, conf={:.2}: {})",
@@ -154,19 +221,21 @@ pub fn triage_candidates_optional_log(
                 response.rationale
             );
         }
-        records.push(SlmTriageRecord {
-            candidate: cand.clone(),
-            response,
-            escalated,
-        });
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = Some(SlmTriageRecord {
+                candidate: cand.clone(),
+                response,
+                escalated,
+            });
+        }
     }
-    if let Some(rel) = audit_log_rel {
-        append_slm_audit_log(root, rel, &records)?;
-    }
-    Ok(records)
+    Ok(slots.into_iter().flatten().collect())
 }
 
-fn high_risk_side_effect_override(cand: &SlmSliceCandidate) -> Option<&'static str> {
+fn high_risk_side_effect_override(
+    cand: &SlmSliceCandidate,
+    confidence: f64,
+) -> Option<&'static str> {
     if cand.task_kind != SlmTaskKind::DiffLogicAndInvariantScout {
         return None;
     }
@@ -192,7 +261,12 @@ fn high_risk_side_effect_override(cand: &SlmSliceCandidate) -> Option<&'static s
     let fallible = !cand.static_facts.early_return_lines.is_empty()
         || primary.contains('?')
         || primary.contains("Err(");
-    if has_owner && has_caller && !cand.static_facts.mutated_places.is_empty() && fallible {
+    if has_owner
+        && has_caller
+        && !cand.static_facts.mutated_places.is_empty()
+        && fallible
+        && confidence < 0.85
+    {
         return Some(
             "mutated owner_state with early-return/fallible path and external caller_site",
         );

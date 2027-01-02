@@ -1658,3 +1658,122 @@ fn v64_uninitialized_repo_never_creates_archgate_artifacts_on_any_readonly_subcm
         );
     }
 }
+
+#[test]
+fn v68_scan_diff_with_local_slm_runs_stage3a_and_stage3b_zero_footprint() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let repo = TempDir::new().unwrap();
+    write_file(
+        repo.path(),
+        "Cargo.toml",
+        "[package]\nname = \"slm_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(repo.path(), "src/lib.rs", "pub mod index;\n");
+    write_file(
+        repo.path(),
+        "src/index.rs",
+        "pub fn resolve_pkg(segs: &[&str], norm: &str) -> Option<&str> {\n    if norm.contains(\"/alpha/src/\") {\n        return segs.first().copied();\n    }\n    None\n}\n",
+    );
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(repo.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr_str(&out));
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "t"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "base"]);
+
+    write_file(
+        repo.path(),
+        "src/index.rs",
+        "pub fn resolve_pkg(segs: &[&str], norm: &str) -> Option<&str> {\n    if norm.contains(\"/beta/src/\") {\n        return segs.iter().position(|s| *s == \"beta\").and_then(|i| segs.get(i + 1).copied());\n    }\n    None\n}\n",
+    );
+    write_file(repo.path(), "web/app.js", "export const x = 1;\n");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut saw_scout, mut saw_cross) = (false, false);
+        for _ in 0..3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = vec![0_u8; 32768];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /health") {
+                r#"{"status":"ok"}"#.to_owned()
+            } else if req.contains("CrossFileAuditResult") {
+                saw_cross = true;
+                assert!(req.contains("src/index.rs") && !req.contains("web/app.js"));
+                let inner = serde_json::json!({
+                    "summary": "unanchored segment match",
+                    "findings": [
+                        {"file": "src/ghost.rs", "line": 1, "bug_class": "fake", "rationale": "drop", "fix": "none", "severity": "BLOCKER"},
+                        {"file": "src/index.rs", "line": 3, "bug_class": "rename_collision", "rationale": "matches internal segment", "fix": "anchor prefix", "severity": "MAJOR"}
+                    ]
+                }).to_string();
+                serde_json::json!({ "choices": [{ "message": { "content": inner } }] }).to_string()
+            } else {
+                saw_scout = true;
+                assert!(
+                    req.contains("logic:string_or_prefix_match") && req.contains("[DIFF_MANIFEST]")
+                );
+                let inner = serde_json::json!({
+                    "request_id": "scout-0001", "task_kind": "DIFF_LOGIC_AND_INVARIANT_SCOUT",
+                    "cited_lines": [3], "rationale": "unanchored position match", "verdict": "VIOLATION", "confidence": 0.92
+                }).to_string();
+                serde_json::json!({ "choices": [{ "message": { "content": inner } }] }).to_string()
+            };
+            s.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes(),
+            ).unwrap();
+        }
+        (saw_scout, saw_cross)
+    });
+
+    let outside = TempDir::new().unwrap();
+    let repo_arg = repo.path().to_string_lossy().into_owned();
+    let ep = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let out = Command::new(env!("CARGO_BIN_EXE_archgate"))
+        .current_dir(outside.path())
+        .env("ARCHGATE_SLM_ENDPOINT", &ep)
+        .args([
+            "scan",
+            &repo_arg,
+            "--diff",
+            "--no-cache",
+            "--with-local-slm",
+            "--no-autostart-slm",
+            "--format",
+            "json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let (saw_scout, saw_cross) = server.join().unwrap();
+    assert!(
+        saw_scout && saw_cross,
+        "scout={saw_scout} cross={saw_cross}"
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr={}", stderr_str(&out));
+    let val: serde_json::Value = serde_json::from_str(stdout_str(&out).trim()).unwrap();
+    assert_eq!(val["slm"]["status"].as_str(), Some("ESCALATED"));
+    let findings = val["slm"]["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["rule_id"] == "RG-SLM-005"));
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["rule_id"] == "RG-SLM-007" && f["file"] == "src/index.rs")
+    );
+    assert!(!findings.iter().any(|f| f["file"] == "src/ghost.rs"));
+    assert!(!repo.path().join(".archgate").exists() && !repo.path().join(".rattle-gate").exists());
+}

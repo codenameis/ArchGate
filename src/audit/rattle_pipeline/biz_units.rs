@@ -32,6 +32,7 @@ const SIG_FALLIBLE_AFTER_MUT: &str = "state:fallible_after_mut";
 const SIG_EARLY_RETURN_CACHE: &str = "state:early_return_cache";
 const SIG_PATH_FS_POLICY: &str = "io:path_or_fs_policy";
 const SIG_UNTRUSTED_PATH_IO: &str = "security:untrusted_path_io";
+const SIG_STRING_PATH_MATCH: &str = "logic:string_or_prefix_match";
 const DEFAULT_SCOUT_MAX_LINES: usize = 120;
 
 const CONCURRENCY_KEYWORDS: &str = "lock mutex rwlock borrow_mut epoch atomic fence";
@@ -41,6 +42,10 @@ const PATH_INPUT_EXACT: &str = "file path dir uri filepath";
 const PATH_SINK_WORDS: &str =
     "pathbuf read_to_string read_dir open write remove_file copy rename load_ read_ mount_ remount";
 const PATH_GUARD_WORDS: &str = "canonicalize starts_with jailed allowlist allowed";
+const STRING_MATCH_METHODS: &str =
+    "position contains find rfind strip_prefix strip_suffix starts_with ends_with split rsplit";
+const STRING_MATCH_CONTEXT: &str =
+    "path segs segment crate import mod_path norm uri prefix root dir file module";
 
 pub(super) struct CollectedBizUnit {
     unit: BusinessLogicUnit,
@@ -102,12 +107,14 @@ impl CollectedBizUnit {
         request_id: String,
     ) -> crate::graph::slice_facts::SlmSliceCandidate {
         let kind = crate::graph::slice_facts::SlmTaskKind::DiffLogicAndInvariantScout;
+        let mut static_facts = self.facts.clone();
+        static_facts.risk_signals.clone_from(&self.focus_reasons);
         crate::graph::slice_facts::SlmSliceCandidate {
             request_id,
             task_kind: kind,
             candidate_rule_id: kind.candidate_rule_id().to_owned(),
             target_line: self.target_line,
-            static_facts: self.facts.clone(),
+            static_facts,
             code_slice: self.scout_slice.clone(),
             referenced_callees: self.referenced_callees.clone(),
             in_diff: true,
@@ -161,6 +168,7 @@ struct RiskVisitor {
     shortcircuit_depth: usize,
     saw_self_assign: bool,
     path_trust: u8,
+    str_match_flags: u8,
 }
 
 impl RiskVisitor {
@@ -190,6 +198,14 @@ impl RiskVisitor {
         }
         if PATH_GUARD_WORDS.split(' ').any(|k| lower.contains(k)) {
             self.path_trust |= 4;
+        }
+        if STRING_MATCH_CONTEXT
+            .split(' ')
+            .any(|k| lower == k || (k.len() >= 4 && lower.contains(k)))
+            || lower.ends_with("_dir")
+            || lower.ends_with("_uri")
+        {
+            self.str_match_flags |= 2;
         }
     }
 }
@@ -280,6 +296,9 @@ impl<'ast> Visit<'ast> for RiskVisitor {
         }
         if m == "clone" || m.ends_with("_cloned") {
             self.signals.insert(SIG_CLONED_WRAPPER);
+        }
+        if STRING_MATCH_METHODS.split(' ').any(|k| m == k) {
+            self.str_match_flags |= 1;
         }
         visit::visit_expr_method_call(self, n);
     }
@@ -688,6 +707,7 @@ fn detect_focus_and_risk(
         2,
     );
     push(rv.path_trust == 3, SIG_UNTRUSTED_PATH_IO, 3);
+    push(rv.str_match_flags == 3, SIG_STRING_PATH_MATCH, 2);
     push(!facts.mutated_places.is_empty(), SIG_MUT_UPDATE, 1);
     (reasons, score)
 }
@@ -842,6 +862,42 @@ mod tests {
                 .any(|r| r == "security:untrusted_path_io"),
             "guarded handler must not flag security:untrusted_path_io: {:?}",
             meta[g_idx].1
+        );
+    }
+
+    #[test]
+    fn flags_string_prefix_match_and_wires_risk_signals_into_scout_candidate() {
+        use super::{FileBizUnitsReq, collect_file_biz_units_rich};
+        use std::collections::BTreeSet;
+
+        let src = concat!(
+            "pub fn map_crate_dir(segs: &[&str], norm: &str) -> Option<&str> {\n",
+            "    if norm.contains(\"/alpha/src/\") {\n",
+            "        return segs.iter().position(|s| *s == \"alpha\").and_then(|i| segs.get(i + 1).copied());\n",
+            "    }\n",
+            "    None\n",
+            "}\n",
+        );
+        let diff_lines = BTreeSet::from([2_usize, 3_usize]);
+        let units = collect_file_biz_units_rich(
+            &FileBizUnitsReq {
+                rel: "src/index.rs",
+                src,
+                layer_role: "domain",
+                diff_lines: &diff_lines,
+                workspace_test_entries: &[],
+            },
+            120,
+        );
+        assert_eq!(units.len(), 1);
+        let cand = units[0].to_scout_candidate("scout-0001".to_owned());
+        assert!(
+            cand.static_facts
+                .risk_signals
+                .iter()
+                .any(|s| s == "logic:string_or_prefix_match"),
+            "expected logic:string_or_prefix_match: {:?}",
+            cand.static_facts.risk_signals
         );
     }
 }

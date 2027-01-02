@@ -388,7 +388,7 @@ pub(super) const fn default_context_size() -> usize {
     16_384
 }
 pub(super) const fn default_max_input_tok() -> usize {
-    6_144
+    10_240
 }
 pub(super) const fn default_max_comp_tok() -> usize {
     4_096

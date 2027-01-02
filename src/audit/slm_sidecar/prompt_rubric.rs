@@ -228,7 +228,9 @@ Execute this 5-step analysis before deciding: \
 (2) Dual-Path & Callee Contract Parity: compare against sibling_parity and callee_body for ordering/cascade/hash divergence (e.g. BTreeMap/HashMap vs DFS order), inconsistent filtering (dual-role items skipped in one path), case-sensitivity mismatch (e.g. lowercased keys vs exact extension equality), or redundant expensive work before cheap guards. \
 (3) Caller Ripple & Missed Events: check caller_site (and any helper it calls) for polling/watching/invalidation code that misses newly created, deleted, or renamed entries produced or dropped by this function. \
 (4) Concurrency, Ownership & Self-Kill Gate: check TOCTOU epoch/lock reads after release, RefCell borrow_mut across callbacks/dispose, Drop unwind double-borrows, *_cloned()/.clone() when a borrow accessor exists, and read-only is_*/has_* taking &mut self. \
-(5) Boundary Path & Input Trust: when wire/JSON/IPC/command inputs (file, path, dir, uri) flow into Path/PathBuf construction, fs I/O, or a loader/mount callee, verify whether an allowlist or canonicalize+starts_with jail guards against arbitrary host file read/write; flag VIOLATION if unvalidated. Return BENIGN ONLY if every concrete failure scenario is refuted by visible guards or type invariants: before returning BENIGN, explicitly refute every [STATIC_FACTS].risk_signals entry and every [LINKED_CONTEXT] snippet (state fields skipped on early return, mutations before fallible or error-enum calls, parity order/filter/case mismatches, and caller_site helpers missing newly created or removed entries). \
+(5) Boundary Path & Input Trust: ONLY when security:untrusted_path_io is in [STATIC_FACTS].risk_signals or wire/JSON/IPC/command inputs (file, path, dir, uri) visibly flow into actual filesystem/loader/mount I/O sinks (fs::*, File::*, read_to_string, open, write, mount_*), verify whether an allowlist or canonicalize+starts_with jail guards against arbitrary host file read/write; flag VIOLATION if unvalidated. NEVER demand canonicalize() or path-traversal jails on pure in-memory boolean predicates (is_*/has_* returning bool) or workspace path-matching helpers that perform no filesystem I/O. \
+(6) Rename, Prefix & Segment Matching (Concrete Counterexample Trace): when logic:string_or_prefix_match appears in [STATIC_FACTS].risk_signals or the diff edits path/import/segment matching (position, contains, find, starts_with, strip_prefix, slice match), execute a 2-input concrete trace using the exact crate and module names from [DIFF_MANIFEST] and [LINKED_CONTEXT] file_header imports: trace (a) an imported crate path from file_header (e.g. use foo_bar::... -> ['foo_bar', 'sub', 'Type']) and (b) an unrelated local module collision (['crate', 'bar', 'Local'] or '/other/bar/src/x.rs'). If position(|s| *s == 'bar') or unanchored contains('/bar/src/') misses 'foo_bar' or falsely matches 'crate::bar::...', verdict MUST be VIOLATION with the concrete failing input. Anti-FP rule: if the diff replaces an unanchored position/contains on a deleted or renamed name with an anchored prefix/slice match (e.g. match segs { ['foo_bar', ..] | ['foo', 'bar', ..] => ... } or contains('/crates/bar/src/')) matching the new crate/path in file_header or [DIFF_MANIFEST], verdict MUST be BENIGN — do NOT treat dropping the old renamed name or anchoring to the crate prefix as a regression. \
+Return BENIGN ONLY if every concrete failure scenario is refuted by visible guards or type invariants: before returning BENIGN, explicitly refute every [STATIC_FACTS].risk_signals entry and every [LINKED_CONTEXT] snippet (state fields skipped on early return, mutations before fallible or error-enum calls, parity order/filter/case mismatches, and caller_site helpers missing newly created or removed entries). \
 When [CODE_SLICE] and [LINKED_CONTEXT] visibly demonstrate the bug, verdict MUST be VIOLATION with confidence >= 0.80 (do not downgrade visible defects to UNCERTAIN). Use UNCERTAIN (with confidence >= 0.75 to escalate) ONLY when a concrete suspected defect depends on an unseen function body absent from [LINKED_CONTEXT]. \
 This code already passed rustc + clippy (Rust Edition 2024); never flag modern Rust syntax (e.g. let-chains, #[unsafe(...)], + use<..>) as a syntax error. \
 Keep internal reasoning concise (<= 250 words). In rationale (<= 110 words, single quotes or backticks only; NEVER use double-quote characters), state: [bug_class], exact trigger and side-effect sequence, and the linked file:line the Frontier reviewer must inspect or fix. Output ONLY strict JSON."
@@ -307,6 +309,11 @@ fn format_user_prompt(cand: &SlmSliceCandidate) -> String {
     } else {
         format!("\n[PAIRED_TESTS]\n{:?}", f.paired_test_assertions)
     };
+    let manifest_section = if f.diff_manifest.is_empty() {
+        String::new()
+    } else {
+        format!("\n[DIFF_MANIFEST]\n{}", f.diff_manifest.join("\n"))
+    };
     let linked_section = if f.linked_context.is_empty() {
         String::new()
     } else {
@@ -342,10 +349,11 @@ layer_role: {}\n\
 fn_signature: {}\n\
 mutated_places: {:?}\n\
 early_return_lines: {:?}\n\
+risk_signals: {:?}\n\
 param_to_return_connected: {}\n\
 preceding_guards: {:?}\n\
 pointer_width_facts: {:?}\n\
-callee_signatures: {:?}{paired_section}{linked_section}\n\
+callee_signatures: {:?}{paired_section}{linked_section}{manifest_section}\n\
 [CODE_SLICE {}:{}..{} ({} lines)]\n\
 {}",
         cand.request_id,
@@ -355,6 +363,7 @@ callee_signatures: {:?}{paired_section}{linked_section}\n\
         f.fn_signature,
         f.mutated_places,
         f.early_return_lines,
+        f.risk_signals,
         f.param_to_return_connected,
         f.preceding_guards,
         f.pointer_width_facts,
@@ -367,7 +376,7 @@ callee_signatures: {:?}{paired_section}{linked_section}\n\
     )
 }
 
-fn strip_thinking_prefix(content: &str) -> &str {
+pub(super) fn strip_thinking_prefix(content: &str) -> &str {
     let after_think = if let Some((_, after)) = content.split_once("</think>") {
         after.trim()
     } else {
@@ -641,5 +650,36 @@ mod tests {
         let parsed = parse_chat_completion_response(&harmony_raw, &cand).unwrap();
         assert_eq!(parsed.request_id, "test-scout-0001");
         assert_eq!(parsed.cited_lines, vec![4]);
+    }
+
+    #[test]
+    fn format_user_prompt_includes_risk_signals_and_diff_manifest() {
+        use super::format_user_prompt;
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        let cand = SlmSliceCandidate {
+            request_id: "scout-0001".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 3,
+            static_facts: StaticFacts {
+                risk_signals: vec!["logic:string_or_prefix_match".to_owned()],
+                diff_manifest: vec!["R old.rs => new.rs".to_owned()],
+                ..StaticFacts::default()
+            },
+            code_slice: NumberedCodeSlice {
+                file: "src/index.rs".to_owned(),
+                start_line: 1,
+                end_line: 3,
+                line_count: 3,
+                numbered_code: "   3+ | segs.iter().position(|s| *s == \"x\")".to_owned(),
+            },
+            referenced_callees: Vec::new(),
+            in_diff: true,
+        };
+        let prompt = format_user_prompt(&cand);
+        assert!(prompt.contains("risk_signals: [\"logic:string_or_prefix_match\"]"));
+        assert!(prompt.contains("[DIFF_MANIFEST]\nR old.rs => new.rs"));
     }
 }

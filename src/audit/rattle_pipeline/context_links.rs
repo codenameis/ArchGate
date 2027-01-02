@@ -15,6 +15,8 @@ use crate::graph::slice_facts::{LinkedContextSnippet, SlmSliceCandidate};
 use crate::policy::FileRole;
 use crate::workspace::WorkspacePaths;
 
+use super::cross_file_diff::push_file_header;
+
 const OWNER_MAX: usize = 25;
 const SUB_MAX: usize = 18;
 const SIB_MAX: usize = 45;
@@ -289,6 +291,14 @@ pub(super) fn attach_linked_context(ctx: &LinkAttachCtx<'_>, cand: &mut SlmSlice
     {
         fields.extend(cur_def.self_fields.iter().cloned());
     }
+    push_file_header(
+        &mut budget.out,
+        &mut budget.used,
+        ctx.sig_index.file_lines(&rel),
+        &rel,
+        cand.code_slice.start_line,
+        ctx.max_lines,
+    );
     if let Some(owner) = owner_opt {
         append_owner_state(ctx.sig_index, owner, (&rel, pkg), &fields, &mut budget);
         append_sibling_methods(
@@ -511,9 +521,7 @@ fn append_callee_bodies(
             continue;
         };
         let tag = ("callee_body", def.sig.rendered_signature.clone());
-        if def.pkg == caller.1
-            && b.try_push(s, tag, &def.rel, (def.start_line, def.end_line), CALLEE_MAX)
-        {
+        if b.try_push(s, tag, &def.rel, (def.start_line, def.end_line), CALLEE_MAX) {
             added += 1;
         }
     }
@@ -717,7 +725,7 @@ fn same_module_family(a: &str, b: &str) -> bool {
     ap == bst || bp == ast || (!ap.is_empty() && ap == bp)
 }
 
-pub(super) fn imp_owner_name(ty: &syn::Type) -> Option<String> {
+fn imp_owner_name(ty: &syn::Type) -> Option<String> {
     match ty {
         syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
         _ => None,
@@ -725,11 +733,8 @@ pub(super) fn imp_owner_name(ty: &syn::Type) -> Option<String> {
 }
 
 fn is_self_base(expr: &syn::Expr) -> bool {
-    match expr {
-        syn::Expr::Path(p) => p.path.is_ident("self"),
-        syn::Expr::Field(f) => is_self_base(&f.base),
-        _ => false,
-    }
+    matches!(expr, syn::Expr::Path(p) if p.path.is_ident("self"))
+        || matches!(expr, syn::Expr::Field(f) if is_self_base(&f.base))
 }
 
 pub(super) fn is_trivial_name(name: &str) -> bool {
@@ -759,11 +764,10 @@ fn render_fn_sig(sig: &syn::Signature) -> String {
 
 fn syn_type_compact(ty: &syn::Type) -> String {
     match ty {
-        syn::Type::Reference(r) => format!(
-            "{}{}",
-            if r.mutability.is_some() { "&mut " } else { "&" },
-            syn_type_compact(&r.elem)
-        ),
+        syn::Type::Reference(r) => {
+            let pfx = if r.mutability.is_some() { "&mut " } else { "&" };
+            format!("{pfx}{}", syn_type_compact(&r.elem))
+        }
         syn::Type::Slice(s) => format!("[{}]", syn_type_compact(&s.elem)),
         syn::Type::Path(p) => p
             .path
@@ -943,6 +947,97 @@ mod tests {
                 .linked_context
                 .iter()
                 .any(|s| s.code.contains("snapshot_disk_meta"))
+        );
+    }
+
+    #[test]
+    fn links_cross_crate_callee_body_and_file_header() {
+        use super::{LinkAttachCtx, WorkspaceSigIndex, attach_linked_context};
+        use crate::graph::slice_facts::{
+            NumberedCodeSlice, SlmSliceCandidate, SlmTaskKind, StaticFacts,
+        };
+        use crate::{graph, workspace::WorkspacePaths};
+        let tmp = tempfile::TempDir::new().unwrap();
+        for (rel, content) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nresolver = \"3\"\nmembers = [\"crates/alpha\", \"crates/beta\"]\n",
+            ),
+            (
+                "crates/alpha/Cargo.toml",
+                "[package]\nname=\"alpha\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+            ),
+            (
+                "crates/alpha/src/lib.rs",
+                "pub fn normalize_key(raw: &str) -> String {\n    raw.to_ascii_lowercase()\n}\n",
+            ),
+            (
+                "crates/beta/Cargo.toml",
+                "[package]\nname=\"beta\"\nversion=\"0.1.0\"\nedition=\"2024\"\n[dependencies]\nalpha = { path = \"../alpha\" }\n",
+            ),
+            (
+                "crates/beta/src/lib.rs",
+                "use alpha::normalize_key;\nconst TAG: &str = \"beta\";\n\npub fn resolve(s: &str) -> String {\n    let _ = TAG;\n    normalize_key(s)\n}\n",
+            ),
+        ] {
+            let p = tmp.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+        let wp = WorkspacePaths::new(tmp.path(), None).unwrap();
+        let g = graph::analyze_workspace(&wp).unwrap();
+        let pkg_map = [
+            (
+                "crates/alpha/src/lib.rs".to_owned(),
+                ("alpha".to_owned(), "lib".to_owned()),
+            ),
+            (
+                "crates/beta/src/lib.rs".to_owned(),
+                ("beta".to_owned(), "lib".to_owned()),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let sig_index = WorkspaceSigIndex::build(&wp, &g, &pkg_map);
+        let mut cand = SlmSliceCandidate {
+            request_id: "scout-0001".to_owned(),
+            task_kind: SlmTaskKind::DiffLogicAndInvariantScout,
+            candidate_rule_id: "RG-SLM-005".to_owned(),
+            target_line: 6,
+            static_facts: StaticFacts {
+                enclosing_fn: "resolve".to_owned(),
+                ..StaticFacts::default()
+            },
+            code_slice: NumberedCodeSlice {
+                file: "crates/beta/src/lib.rs".to_owned(),
+                start_line: 4,
+                end_line: 7,
+                line_count: 4,
+                numbered_code: "   6+ |     normalize_key(s)".to_owned(),
+            },
+            referenced_callees: vec!["normalize_key".to_owned()],
+            in_diff: true,
+        };
+        attach_linked_context(
+            &LinkAttachCtx {
+                sig_index: &sig_index,
+                pkg_map: &pkg_map,
+                max_lines: 180,
+            },
+            &mut cand,
+        );
+        let links = &cand.static_facts.linked_context;
+        assert!(
+            links.iter().any(
+                |s| s.relation == "file_header" && s.code.contains("use alpha::normalize_key;")
+            ),
+            "missing file_header link: {links:?}"
+        );
+        assert!(
+            links
+                .iter()
+                .any(|s| s.relation == "callee_body" && s.file == "crates/alpha/src/lib.rs"),
+            "missing cross-crate callee_body link: {links:?}"
         );
     }
 }
