@@ -605,3 +605,62 @@ fn w2_coh004_handles_cfg_all_with_key_value_predicates() {
             if f.file == "src/gpu.rs" && f.count == 4 && f.condition == "feature = \"gpu\""
     ));
 }
+
+#[test]
+fn v67_coh001_requires_multi_field_partition_and_coh005_exempts_passive_transfer_bundle() {
+    use std::fmt::Write as _;
+
+    let widget_src = concat!(
+        "pub struct Slider {\n",
+        "    pct: String,\n",
+        "    label: String,\n",
+        "    change: Vec<u32>,\n",
+        "    a: u32,\n",
+        "    b: u32,\n",
+        "}\n",
+        "impl Slider {\n",
+        "    pub fn sync_visuals(&mut self) { self.pct.push('1'); self.label.push('1'); }\n",
+        "    pub fn on_input(&mut self, v: u32) { self.change.push(v); }\n",
+        "    pub fn snap(&mut self, v: u32) { self.change.push(v); }\n",
+        "}\n",
+    );
+    let mut sub_fields = String::new();
+    for i in 0..8 {
+        writeln!(sub_fields, "    pub(crate) f{i}: i32,").unwrap();
+    }
+    let bundle_src = format!(
+        "pub(crate) struct SubA {{\n{sub_fields}}}\n\
+         pub(crate) struct SubB {{\n{sub_fields}}}\n\
+         pub(crate) struct SubC {{\n{sub_fields}}}\n\
+         pub(crate) struct RootMountInputs {{\n\
+             pub(crate) a: SubA,\n\
+             pub(crate) b: SubB,\n\
+             pub(crate) c: SubC,\n\
+         }}\n"
+    );
+    let tmp = make_temp_crate(
+        "v67_coh_precision",
+        &[
+            ("src/lib.rs", "pub mod slider;\npub mod bundle;\n"),
+            ("src/slider.rs", widget_src),
+            ("src/bundle.rs", &bundle_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(tmp.path(), None).unwrap();
+    let graph = analyze_workspace(&paths).unwrap();
+    let rep = analyze_cohesion(tmp.path(), &graph, None, None);
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| matches!(f, CohesionFinding::WritePartition(w) if w.struct_name == "Slider")),
+        "single-field Emit partition must not trigger COH-001: {:?}",
+        rep.findings
+    );
+    assert!(
+        !rep.findings.iter().any(
+            |f| matches!(f, CohesionFinding::GodBucket(g) if g.struct_name == "RootMountInputs")
+        ),
+        "passive 0-external-write *Inputs bundle must not trigger COH-005: {:?}",
+        rep.findings
+    );
+}

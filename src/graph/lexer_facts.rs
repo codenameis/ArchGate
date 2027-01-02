@@ -30,23 +30,34 @@ pub(super) fn extract_lexer_facts(ast: &syn::File, summary: &mut LocalAstSummary
     }
     let mut lex_visitor = SecurityLexerVisitor::default();
     lex_visitor.visit_file(ast);
-    if lex_visitor.has_norm_indicator {
-        summary.security_lexer_line = lex_visitor.bs_loop_line;
-    }
+    summary.security_lexer_line = lex_visitor.matched_line;
 }
 
 #[derive(Default)]
 struct SecurityLexerVisitor {
     loop_depth: usize,
-    bs_loop_line: Option<usize>,
-    has_norm_indicator: bool,
+    fn_bs_line: Option<usize>,
+    fn_has_norm: bool,
+    matched_line: Option<usize>,
 }
 
 impl SecurityLexerVisitor {
     fn record_bs_line(&mut self, line: usize) {
-        if self.bs_loop_line.is_none() && line > 0 {
-            self.bs_loop_line = Some(line);
+        if self.fn_bs_line.is_none() && line > 0 {
+            self.fn_bs_line = Some(line);
         }
+    }
+
+    fn visit_fn_body(&mut self, block: &syn::Block) {
+        let prev = (self.loop_depth, self.fn_bs_line, self.fn_has_norm);
+        self.loop_depth = 0;
+        self.fn_bs_line = None;
+        self.fn_has_norm = false;
+        visit::visit_block(self, block);
+        if self.fn_has_norm && self.fn_bs_line.is_some() {
+            self.matched_line = self.matched_line.or(self.fn_bs_line);
+        }
+        (self.loop_depth, self.fn_bs_line, self.fn_has_norm) = prev;
     }
 }
 
@@ -57,6 +68,10 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
         }
     }
 
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        self.visit_fn_body(&node.block);
+    }
+
     fn visit_impl_item(&mut self, node: &'ast ImplItem) {
         let is_test = super::walk::impl_item_attrs(node).is_some_and(attrs_have_cfg_test)
             || matches!(node, ImplItem::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
@@ -65,11 +80,21 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
         }
     }
 
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        self.visit_fn_body(&node.block);
+    }
+
     fn visit_trait_item(&mut self, node: &'ast TraitItem) {
         let is_test = super::walk::trait_item_attrs(node).is_some_and(attrs_have_cfg_test)
             || matches!(node, TraitItem::Fn(f) if f.attrs.iter().any(is_test_fn_attr));
         if !is_test {
             visit::visit_trait_item(self, node);
+        }
+    }
+
+    fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+        if let Some(block) = &node.default {
+            self.visit_fn_body(block);
         }
     }
 
@@ -150,7 +175,7 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = node.method.to_string();
         if method == "components" || (method == "replace" && is_sep_replace_args(&node.args)) {
-            self.has_norm_indicator = true;
+            self.fn_has_norm = true;
         }
         visit::visit_expr_method_call(self, node);
     }
@@ -162,7 +187,7 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
                 n.starts_with("normalize_") && n.contains("path")
             })
         {
-            self.has_norm_indicator = true;
+            self.fn_has_norm = true;
         }
         visit::visit_expr_call(self, node);
     }
@@ -174,7 +199,7 @@ impl<'ast> Visit<'ast> for SecurityLexerVisitor {
             .last()
             .is_some_and(|s| matches!(s.ident.to_string().as_str(), "ParentDir" | "CurDir"))
         {
-            self.has_norm_indicator = true;
+            self.fn_has_norm = true;
         }
         visit::visit_expr_path(self, node);
     }

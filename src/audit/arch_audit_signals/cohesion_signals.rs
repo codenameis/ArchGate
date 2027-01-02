@@ -25,18 +25,8 @@ const MIN_DELEGATION_HOPS: usize = 3;
 const MAX_DELEGATION_DEPTH: usize = 8;
 const MIN_WRAPPER_METHODS: usize = 4;
 const MIN_MIRROR_DTO_FIELDS: usize = 4;
-const SKIP_FORWARDER_NAMES: [&str; 10] = [
-    "new",
-    "default",
-    "from",
-    "try_from",
-    "into",
-    "as_ref",
-    "as_mut",
-    "deref",
-    "deref_mut",
-    "clone",
-];
+const SKIP_FORWARDER_NAMES: &str =
+    "new default from try_from into as_ref as_mut deref deref_mut clone";
 const DTO_DERIVES: [&str; 5] = ["Serialize", "Deserialize", "Parser", "Args", "Subcommand"];
 
 struct RawMethodCount {
@@ -75,6 +65,7 @@ struct WrapperStructFact {
     line: usize,
     in_scope: bool,
     struct_name: String,
+    field_count: usize,
     total_methods: usize,
     field_delegations: BTreeMap<String, usize>,
 }
@@ -96,7 +87,7 @@ struct FileScanCtx<'a> {
     base_mod: &'a ModKey,
     in_scope: bool,
     under_cfg: bool,
-    local_structs: &'a BTreeMap<String, (usize, bool)>,
+    local_structs: &'a BTreeMap<String, (usize, bool, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -251,7 +242,7 @@ impl CohesionSignalCollector {
         let eff_mod = effective_mod_key(ctx.base_mod, inline_mods);
         let owner_segs = type_path_segments(&imp.self_ty);
         let owner_snap = aliases.snapshot();
-        let is_transparent = ctx.local_structs.get(&owner).is_some_and(|(_, tr)| *tr);
+        let is_transparent = ctx.local_structs.get(&owner).is_some_and(|(_, tr, _)| *tr);
         let mut total_methods = 0usize;
         let mut field_delegations: BTreeMap<String, usize> = BTreeMap::new();
         for ii in &imp.items {
@@ -289,10 +280,12 @@ impl CohesionSignalCollector {
             {
                 self.hollow_methods.push((raw_idx, hit));
             }
-            if !is_transparent && !SKIP_FORWARDER_NAMES.contains(&short.as_str()) {
+            if !is_transparent && !SKIP_FORWARDER_NAMES.split(' ').any(|n| n == short) {
                 if !is_simple_field_getter(&f.sig, &f.block) && !is_zero_arg_bool_getter(&f.sig) {
                     total_methods += 1;
-                    if let Some(field) = match_self_field_delegation(&f.sig, &f.block) {
+                    if !is_generic_boundary(&f.sig)
+                        && let Some(field) = match_self_field_delegation(&f.sig, &f.block)
+                    {
                         *field_delegations.entry(field).or_insert(0) += 1;
                     }
                 }
@@ -313,15 +306,17 @@ impl CohesionSignalCollector {
         }
         if !is_transparent && total_methods >= MIN_WRAPPER_METHODS && !field_delegations.is_empty()
         {
-            let line = ctx
-                .local_structs
-                .get(&owner)
-                .map_or_else(|| imp.span().start().line, |(ln, _)| *ln);
+            let (line, _, field_count) = ctx.local_structs.get(&owner).copied().unwrap_or((
+                imp.span().start().line,
+                false,
+                1,
+            ));
             self.wrapper_candidates.push(WrapperStructFact {
                 file: ctx.rel_path.to_owned(),
                 line,
                 in_scope: ctx.in_scope,
                 struct_name: owner,
+                field_count,
                 total_methods,
                 field_delegations,
             });
@@ -348,10 +343,7 @@ impl CohesionSignalCollector {
         block: &Block,
         ctx: &FileScanCtx<'_>,
     ) {
-        if SKIP_FORWARDER_NAMES.contains(&target.short)
-            || sig.generics.type_params().next().is_some()
-            || has_impl_trait_param(sig)
-        {
+        if SKIP_FORWARDER_NAMES.split(' ').any(|n| n == target.short) || is_generic_boundary(sig) {
             return;
         }
         let Some((callee_raw, callee_is_self_field)) = match_one_line_forwarder(sig, block) else {
@@ -466,7 +458,13 @@ impl CohesionSignalCollector {
             else {
                 continue;
             };
-            if delegated.saturating_mul(2) >= cand.total_methods && *delegated >= 2 {
+            let is_shallow = if cand.field_count >= 2 {
+                delegated.saturating_mul(4) >= cand.total_methods.saturating_mul(3)
+                    && *delegated >= 4
+            } else {
+                delegated.saturating_mul(2) >= cand.total_methods && *delegated >= 2
+            };
+            if is_shallow {
                 push_sig(
                     findings,
                     "SIG-SHALLOW-WRAPPER-001",
@@ -514,7 +512,7 @@ impl CohesionSignalCollector {
 fn collect_local_structs(
     items: &[Item],
     crate_key: &str,
-    local: &mut BTreeMap<String, (usize, bool)>,
+    local: &mut BTreeMap<String, (usize, bool, usize)>,
     dtos: &mut BTreeSet<(String, String)>,
 ) {
     for item in items {
@@ -530,7 +528,10 @@ fn collect_local_structs(
                 if has_any_derive(&s.attrs, &DTO_DERIVES) {
                     dtos.insert((crate_key.to_owned(), name.clone()));
                 }
-                local.insert(name, (s.ident.span().start().line, is_transparent));
+                local.insert(
+                    name,
+                    (s.ident.span().start().line, is_transparent, s.fields.len()),
+                );
             }
             _ => {}
         }
@@ -565,11 +566,12 @@ fn has_repr_transparent(attrs: &[Attribute]) -> bool {
     })
 }
 
-fn has_impl_trait_param(sig: &Signature) -> bool {
-    sig.inputs.iter().any(|arg| {
-        matches!(arg, FnArg::Typed(pt) if matches!(pt.ty.as_ref(), Type::ImplTrait(_))
-            || matches!(pt.ty.as_ref(), Type::Reference(r) if matches!(r.elem.as_ref(), Type::ImplTrait(_))))
-    })
+fn is_generic_boundary(sig: &Signature) -> bool {
+    sig.generics.type_params().next().is_some()
+        || sig.inputs.iter().any(|arg| {
+            matches!(arg, FnArg::Typed(pt) if matches!(pt.ty.as_ref(), Type::ImplTrait(_))
+                || matches!(pt.ty.as_ref(), Type::Reference(r) if matches!(r.elem.as_ref(), Type::ImplTrait(_))))
+        })
 }
 
 fn extract_forwarded_ident(expr: &Expr) -> Option<String> {

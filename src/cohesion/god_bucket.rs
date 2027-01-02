@@ -14,6 +14,11 @@ const STD_CONTAINERS: [&str; 12] = [
     "Vec", "Option", "Result", "Box", "Rc", "Arc", "RefCell", "Mutex", "RwLock", "BTreeMap",
     "HashMap", "BTreeSet",
 ];
+const TRANSFER_SUFFIXES: [&str; 14] = [
+    "Input", "Inputs", "Output", "Outputs", "Ctx", "Context", "Bundle", "Report", "Options",
+    "Config", "Args", "Facts", "Result", "Snapshot",
+];
+const DTO_DERIVES: [&str; 5] = ["Serialize", "Deserialize", "Parser", "Args", "Subcommand"];
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Coh005Finding {
@@ -30,6 +35,7 @@ struct StructBucketDef {
     file: String,
     line: usize,
     in_scope: bool,
+    is_transfer_or_dto: bool,
     exposed_fields: Vec<(String, Option<String>)>,
 }
 
@@ -98,7 +104,8 @@ impl GodBucketStream {
             }
             let external_write_files = bucket_files.len();
             let hit_fields = exposed_buckets >= MIN_BUCKETS_WITH_FIELDS
-                && transitive_fields >= MIN_TRANSITIVE_EXPOSED_FIELDS;
+                && transitive_fields >= MIN_TRANSITIVE_EXPOSED_FIELDS
+                && !(def.is_transfer_or_dto && external_write_files == 0);
             let hit_fanout = exposed_buckets >= MIN_BUCKETS_WITH_FANOUT
                 && external_write_files >= MIN_EXTERNAL_WRITE_FILES;
             if hit_fields || hit_fanout {
@@ -156,11 +163,16 @@ fn collect_structs(
                     }
                 }
                 if !exposed.is_empty() {
-                    let key = (crate_key.to_owned(), s.ident.to_string());
+                    let sname = s.ident.to_string();
+                    let is_transfer_or_dto =
+                        TRANSFER_SUFFIXES.iter().any(|suf| sname.ends_with(suf))
+                            || has_dto_derive(&s.attrs);
+                    let key = (crate_key.to_owned(), sname);
                     out.entry(key).or_insert_with(|| StructBucketDef {
                         file: rel_path.to_owned(),
                         line: s.ident.span().start().line,
                         in_scope,
+                        is_transfer_or_dto,
                         exposed_fields: exposed,
                     });
                 }
@@ -168,6 +180,16 @@ fn collect_structs(
             _ => {}
         }
     }
+}
+
+fn has_dto_derive(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("derive")
+            && attr.meta.require_list().is_ok_and(|list| {
+                let text = list.tokens.to_string();
+                DTO_DERIVES.iter().any(|d| text.contains(d))
+            })
+    })
 }
 
 fn type_struct_leaf(ty: &Type) -> Option<String> {

@@ -280,8 +280,9 @@ const ENCAP_SPRAWL_CRATE_FILES_THRESHOLD: usize = 10;
 const ENCAP_SPRAWL_MIN_MUT_METHODS: usize = 3;
 const ENCAP_SPRAWL_MIN_IMPL_FILES: usize = 2;
 const OMNIBUS_TYPES_MIN_COUNT: usize = 5;
-const TRANSFER_STRUCT_SUFFIXES: [&str; 9] = [
-    "Input", "Ctx", "Context", "Bundle", "Report", "Options", "Config", "Args", "Facts",
+const TRANSFER_STRUCT_SUFFIXES: [&str; 14] = [
+    "Input", "Inputs", "Output", "Outputs", "Ctx", "Context", "Bundle", "Report", "Options",
+    "Config", "Args", "Facts", "Result", "Spec",
 ];
 const DTO_DERIVES: [&str; 7] = [
     "Serialize",
@@ -332,6 +333,7 @@ struct RawPendingImpl {
 
 struct EncapLeakHit {
     crate_key: String,
+    struct_key: TypeKey,
     file: String,
     line: usize,
     in_scope: bool,
@@ -439,6 +441,8 @@ impl StructSmellCollector {
         let is_transfer_struct = TRANSFER_STRUCT_SUFFIXES
             .iter()
             .any(|suf| sname.ends_with(suf));
+        let eff_mod = effective_mod_key(ctx.base_mod, &ctx.inline_mods);
+        let struct_key = (eff_mod, sname.clone());
         let mut exposed_field_count = 0usize;
         if let Fields::Named(named) = &s.fields {
             for field in &named.named {
@@ -464,6 +468,7 @@ impl StructSmellCollector {
                 {
                     self.encap_leaks.push(EncapLeakHit {
                         crate_key: ctx.crate_key.to_owned(),
+                        struct_key: struct_key.clone(),
                         file: ctx.rel_path.to_owned(),
                         line: id.span().start().line,
                         in_scope: ctx.in_scope,
@@ -474,9 +479,8 @@ impl StructSmellCollector {
                 }
             }
         }
-        let eff_mod = effective_mod_key(ctx.base_mod, &ctx.inline_mods);
         self.struct_facts
-            .entry((eff_mod, sname))
+            .entry(struct_key)
             .or_insert_with(|| StructSmellFact {
                 crate_key: ctx.crate_key.to_owned(),
                 file: ctx.rel_path.to_owned(),
@@ -561,6 +565,14 @@ impl StructSmellCollector {
         }
     }
 
+    fn is_passive_record(&self, key: &TypeKey) -> bool {
+        self.struct_facts.get(key).is_some_and(|f| {
+            f.exposed_field_count == f.named_field_count
+                && f.mut_self_methods == 0
+                && f.impl_files.is_empty()
+        })
+    }
+
     pub(super) fn finish(
         mut self,
         metadata: &Metadata,
@@ -575,7 +587,8 @@ impl StructSmellCollector {
                 continue;
             }
             let clusters = count_disjoint_write_clusters(&fact.method_writes);
-            let too_many_mut = fact.mut_self_methods >= GOD_STRUCT_MUT_METHODS_THRESHOLD;
+            let too_many_mut = fact.named_field_count >= 2
+                && fact.mut_self_methods >= GOD_STRUCT_MUT_METHODS_THRESHOLD;
             let bloated = fact.kind == StructKind::Domain
                 && fact.named_field_count >= GOD_STRUCT_FIELD_THRESHOLD
                 && clusters >= 2;
@@ -621,7 +634,7 @@ impl StructSmellCollector {
             }
         }
         for leak in &self.encap_leaks {
-            if !leak.in_scope {
+            if !leak.in_scope || self.is_passive_record(&leak.struct_key) {
                 continue;
             }
             let files = self

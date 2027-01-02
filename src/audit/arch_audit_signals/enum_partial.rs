@@ -47,6 +47,7 @@ struct ResolvedSite {
 struct PeerSite {
     fn_id: (String, usize),
     line: usize,
+    has_rest: bool,
     bound: BTreeSet<String>,
 }
 
@@ -75,6 +76,7 @@ impl EnumPartialCollector {
             inline_mods: Vec::new(),
             aliases: ScopedAliases::default(),
             current_owner: None,
+            current_fn_name: String::new(),
             fn_id: (rel_path.to_owned(), 0),
             in_scope,
             handled_matches: BTreeSet::new(),
@@ -126,6 +128,7 @@ impl EnumPartialCollector {
                 .push(PeerSite {
                     fn_id: site.fn_id.clone(),
                     line: site.line,
+                    has_rest: site.has_rest,
                     bound: site.actively_bound.clone(),
                 });
         }
@@ -156,7 +159,8 @@ impl EnumPartialCollector {
                     continue;
                 }
                 if let Some(peer) = peers.iter().find(|p| {
-                    p.fn_id != site.fn_id
+                    !p.has_rest
+                        && p.fn_id != site.fn_id
                         && p.bound.contains(field)
                         && !p.bound.is_disjoint(&site.actively_bound)
                 }) {
@@ -259,6 +263,7 @@ struct MatchArmVisitor<'a> {
     inline_mods: Vec<String>,
     aliases: ScopedAliases,
     current_owner: Option<Vec<String>>,
+    current_fn_name: String,
     fn_id: (String, usize),
     in_scope: bool,
     handled_matches: BTreeSet<(usize, usize)>,
@@ -274,10 +279,12 @@ impl<'ast> Visit<'ast> for MatchArmVisitor<'_> {
             self.inline_mods.push(node.ident.to_string());
             let prev_aliases = std::mem::take(&mut self.aliases);
             let prev_owner = std::mem::take(&mut self.current_owner);
+            let prev_fn = std::mem::take(&mut self.current_fn_name);
             self.aliases.push_item_uses(inner);
             for item in inner {
                 self.visit_item(item);
             }
+            self.current_fn_name = prev_fn;
             self.current_owner = prev_owner;
             self.aliases = prev_aliases;
             drop(self.inline_mods.pop());
@@ -295,7 +302,9 @@ impl<'ast> Visit<'ast> for MatchArmVisitor<'_> {
             &mut self.fn_id,
             (self.rel_path.to_owned(), node.sig.ident.span().start().line),
         );
+        let prev_fn = std::mem::replace(&mut self.current_fn_name, node.sig.ident.to_string());
         self.visit_block(&node.block);
+        self.current_fn_name = prev_fn;
         self.fn_id = prev;
     }
 
@@ -321,7 +330,9 @@ impl<'ast> Visit<'ast> for MatchArmVisitor<'_> {
                     &mut self.fn_id,
                     (self.rel_path.to_owned(), f.sig.ident.span().start().line),
                 );
+                let prev_fn = std::mem::replace(&mut self.current_fn_name, f.sig.ident.to_string());
                 self.visit_block(&f.block);
+                self.current_fn_name = prev_fn;
                 self.fn_id = prev;
             }
         }
@@ -392,6 +403,8 @@ impl MatchArmVisitor<'_> {
                 &ArmSiteCtx {
                     rel_path: self.rel_path,
                     fn_id: &self.fn_id,
+                    current_fn_name: &self.current_fn_name,
+                    arm_body: &arm.body,
                     eff_mod: &eff_mod,
                     owner_segs: self.current_owner.as_deref(),
                     in_scope: self.in_scope,
@@ -409,6 +422,8 @@ impl MatchArmVisitor<'_> {
 struct ArmSiteCtx<'a> {
     rel_path: &'a str,
     fn_id: &'a (String, usize),
+    current_fn_name: &'a str,
+    arm_body: &'a Expr,
     eff_mod: &'a ModKey,
     owner_segs: Option<&'a [String]>,
     in_scope: bool,
@@ -500,16 +515,25 @@ fn collect_struct_arm_sites(pat: &Pat, ctx: &ArmSiteCtx<'_>, out: &mut Vec<Match
             }
             let mut mentioned = BTreeSet::new();
             let mut actively_bound = BTreeSet::new();
+            let mut bound_locals = BTreeSet::new();
             for fp in &ps.fields {
                 if let Member::Named(id) = &fp.member {
                     let name = id.to_string();
                     mentioned.insert(name.clone());
                     if !is_ignored_pat(&fp.pat) {
                         actively_bound.insert(name);
+                        if let Some(local) = pat_binding_ident(&fp.pat) {
+                            bound_locals.insert(local);
+                        }
                     }
                 }
             }
             if !actively_bound.is_empty() || ps.rest.is_none() {
+                if ps.rest.is_some()
+                    && arm_is_pure_recursive_walk(ctx.arm_body, ctx.current_fn_name, &bound_locals)
+                {
+                    return;
+                }
                 out.push(MatchStructArmSite {
                     file: ctx.rel_path.to_owned(),
                     line: ps.span().start().line,
@@ -576,6 +600,82 @@ fn peel_match_expr(mut expr: &Expr) -> Option<&ExprMatch> {
             _ => return None,
         }
     }
+}
+
+fn pat_binding_ident(mut pat: &Pat) -> Option<String> {
+    loop {
+        match pat {
+            Pat::Reference(r) => pat = &r.pat,
+            Pat::Paren(p) => pat = &p.pat,
+            Pat::Ident(pi) => return Some(pi.ident.to_string()),
+            _ => return None,
+        }
+    }
+}
+
+fn arm_is_pure_recursive_walk(body: &Expr, fn_name: &str, bound_locals: &BTreeSet<String>) -> bool {
+    struct RecWalkScan<'a> {
+        fn_name: &'a str,
+        bound_locals: &'a BTreeSet<String>,
+        rec_calls: usize,
+        rec_args: BTreeSet<String>,
+        has_other_call: bool,
+    }
+    impl RecWalkScan<'_> {
+        fn record_args<'a>(&mut self, args: impl Iterator<Item = &'a Expr>) {
+            self.rec_calls += 1;
+            for arg in args {
+                let inner = match arg {
+                    Expr::Try(t) => &t.expr,
+                    other => other,
+                };
+                if let Some(id) = peel_expr_root_ident(inner)
+                    && self.bound_locals.contains(&id)
+                {
+                    self.rec_args.insert(id);
+                }
+                self.visit_expr(arg);
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for RecWalkScan<'_> {
+        fn visit_item(&mut self, _: &'ast Item) {}
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {
+            self.has_other_call = true;
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            let is_rec = matches!(
+                node.func.as_ref(),
+                Expr::Path(ep) if ep.path.segments.last().is_some_and(|s| s.ident == self.fn_name)
+            );
+            if is_rec {
+                self.record_args(node.args.iter());
+            } else {
+                self.has_other_call = true;
+            }
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let is_self_rec = node.method == self.fn_name
+                && matches!(node.receiver.as_ref(), Expr::Path(p) if p.path.is_ident("self"));
+            if is_self_rec {
+                self.record_args(node.args.iter());
+            } else {
+                self.has_other_call = true;
+            }
+        }
+    }
+    if fn_name.is_empty() || bound_locals.is_empty() {
+        return false;
+    }
+    let mut scan = RecWalkScan {
+        fn_name,
+        bound_locals,
+        rec_calls: 0,
+        rec_args: BTreeSet::new(),
+        has_other_call: false,
+    };
+    scan.visit_expr(body);
+    scan.rec_calls >= 2 && !scan.has_other_call && bound_locals.is_subset(&scan.rec_args)
 }
 
 fn pat_binds_ident(pat: &Pat, target: &str) -> bool {

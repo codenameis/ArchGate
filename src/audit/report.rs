@@ -126,11 +126,36 @@ pub(super) fn finalize_audit_report(
 
 fn calibrate_finding_severities(collected: &mut CollectedAuditFindings) {
     if collected.policy_mode == PolicyMode::ZeroConfig {
-        for sig in &mut collected.signals {
+        let mut sans_io_by_file: std::collections::BTreeMap<String, Vec<SignalFinding>> =
+            std::collections::BTreeMap::new();
+        let mut kept = Vec::with_capacity(collected.signals.len());
+        for mut sig in collected.signals.drain(..) {
             if sig.rule_id == "ARCH-SANS-IO-002" {
                 sig.severity = Severity::Info;
+                sans_io_by_file
+                    .entry(sig.file.clone())
+                    .or_default()
+                    .push(sig);
+            } else {
+                kept.push(sig);
             }
         }
+        for (_, mut group) in sans_io_by_file {
+            group.sort_by(|a, b| (a.line, &a.detail).cmp(&(b.line, &b.detail)));
+            let mut iter = group.into_iter();
+            if let Some(mut first) = iter.next() {
+                let extra = iter.len();
+                if extra > 0 {
+                    first.detail = format!("{} (+{extra} more)", first.detail);
+                    first.message = format!(
+                        "{} (+{extra} more in file; configure boundaries.toml app_shell/sans_io to opt out or enforce)",
+                        first.message
+                    );
+                }
+                kept.push(first);
+            }
+        }
+        collected.signals = kept;
         for sh in &mut collected.shotgun {
             sh.severity = Severity::Info;
         }

@@ -507,7 +507,10 @@ fn append_over_slice_hygiene(
                     && !crate::graph::rules::attrs_have_cfg_test(&m.attrs)
                     && m.attrs.iter().any(|a| a.path().is_ident("cfg")))
         });
-        if has_cfg_child {
+        if has_cfg_child
+            || children_have_companion_asset(&paths.root, &children)
+            || is_public_catalog_barrel(&parent_ast, &children, ctx.graph)
+        {
             continue;
         }
         let child_prod: usize = children
@@ -531,6 +534,88 @@ fn append_over_slice_hygiene(
             ));
         }
     }
+}
+
+fn children_have_companion_asset(root: &Path, children: &[(String, String)]) -> bool {
+    let mut dir_cache: std::collections::BTreeMap<PathBuf, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (_, child_rel) in children {
+        let abs = root.join(child_rel);
+        let (Some(dir), Some(stem)) = (abs.parent(), abs.file_stem().and_then(|s| s.to_str()))
+        else {
+            continue;
+        };
+        let stems = dir_cache.entry(dir.to_path_buf()).or_insert_with(|| {
+            let mut found = BTreeSet::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension()
+                            .is_some_and(|ext| !ext.eq_ignore_ascii_case("rs"))
+                        && let Some(s) = p.file_stem().and_then(|s| s.to_str())
+                    {
+                        found.insert(s.to_owned());
+                    }
+                }
+            }
+            found
+        });
+        if stems.contains(stem) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_public_catalog_barrel(
+    parent_ast: &syn::File,
+    children: &[(String, String)],
+    graph: &WorkspaceGraph,
+) -> bool {
+    use syn::{Item, Visibility};
+
+    if children.len() < 4 {
+        return false;
+    }
+    let mut pub_mods = 0usize;
+    for item in &parent_ast.items {
+        if let Some(attrs) = match item {
+            Item::Mod(m) => Some(&m.attrs),
+            Item::Fn(f) => Some(&f.attrs),
+            Item::Struct(s) => Some(&s.attrs),
+            Item::Enum(e) => Some(&e.attrs),
+            Item::Impl(i) => Some(&i.attrs),
+            Item::Trait(t) => Some(&t.attrs),
+            Item::Static(s) => Some(&s.attrs),
+            Item::Const(c) => Some(&c.attrs),
+            Item::Union(u) => Some(&u.attrs),
+            _ => None,
+        } && crate::graph::rules::attrs_have_cfg_test(attrs)
+        {
+            continue;
+        }
+        match item {
+            Item::Mod(m) if m.content.is_none() && matches!(m.vis, Visibility::Public(_)) => {
+                pub_mods += 1;
+            }
+            Item::Fn(_)
+            | Item::Struct(_)
+            | Item::Enum(_)
+            | Item::Impl(_)
+            | Item::Trait(_)
+            | Item::Static(_)
+            | Item::Const(_)
+            | Item::Union(_) => return false,
+            _ => {}
+        }
+    }
+    let populated = children
+        .iter()
+        .filter_map(|(_, child_rel)| graph.files.get(child_rel))
+        .filter(|c| !c.summary.prod_item_kinds.is_empty())
+        .count();
+    pub_mods >= 4 && populated >= 4
 }
 
 fn append_topdown_layout_hygiene(

@@ -1385,3 +1385,50 @@ fn v64_post_truncate_audit_waiver_and_vet_alignment() {
         vet.waiver_findings
     );
 }
+
+#[test]
+fn v67_lexer_matrix_scoped_to_single_function() {
+    use archgate::audit::{AuditFormat, AuditOptions, AuditScopeMode, run_audit};
+    use archgate::vcs::GitMode;
+    use archgate::workspace::AgentEnv;
+
+    let split_src = concat!(
+        "pub fn path_uri(raw: &str) -> String { raw.replace('\\\\', \"/\") }\n",
+        "pub fn parse_json_str(s: &str) -> String {\n",
+        "    let mut out = String::new();\n",
+        "    for ch in s.chars() { if ch == '\\\\' { out.push(ch); } }\n",
+        "    out\n",
+        "}\n",
+    );
+    let combined_src = "pub fn norm_path(s: &str) -> String { for c in s.chars() { if c == '\\\\' {} } s.replace('\\\\', \"/\") }\n";
+    let repo = make_temp_crate(
+        "v67_lex_scope",
+        &[
+            ("src/lib.rs", "pub mod split;\npub mod combined;\n"),
+            ("src/split.rs", split_src),
+            ("src/combined.rs", combined_src),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            format: AuditFormat::Agent,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let files: Vec<String> = res
+        .report
+        .signals
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.rule_id == "SIG-SECURITY-LEXER-MATRIX-001")
+        .map(|s| s.file)
+        .collect();
+    assert_eq!(files, vec!["src/combined.rs".to_owned()]);
+}

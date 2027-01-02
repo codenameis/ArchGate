@@ -1,7 +1,8 @@
+mod test_pairing;
+
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
-use proc_macro2::{TokenStream, TokenTree};
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{BinOp, Block, ExprBinary, ExprMethodCall, ExprPath, ExprUnary, Item, Lit, UnOp};
@@ -12,12 +13,12 @@ use crate::graph::slice_facts::{
 };
 
 use super::super::frontier_packet::BusinessLogicUnit;
+pub(super) use test_pairing::{TestAssertionEntry, extract_file_test_entries};
+use test_pairing::{collect_test_entries, pair_assertions};
 
 const MAX_BIZ_UNIT_LINES: usize = 60;
 const MAX_BIZ_UNITS_PER_FILE: usize = 8;
-const MAX_PAIRED_ASSERTS: usize = 8;
 const MAX_FALLBACK_LINES: usize = 40;
-const MAX_ASSERT_LEN: usize = 240;
 const MAX_MATH_METHODS_LISTED: usize = 3;
 
 const SIG_ARITH: &str = "formula:arithmetic_or_sign";
@@ -30,11 +31,16 @@ const SIG_MUT_UPDATE: &str = "state:mut_update";
 const SIG_FALLIBLE_AFTER_MUT: &str = "state:fallible_after_mut";
 const SIG_EARLY_RETURN_CACHE: &str = "state:early_return_cache";
 const SIG_PATH_FS_POLICY: &str = "io:path_or_fs_policy";
+const SIG_UNTRUSTED_PATH_IO: &str = "security:untrusted_path_io";
 const DEFAULT_SCOUT_MAX_LINES: usize = 120;
 
 const CONCURRENCY_KEYWORDS: &str = "lock mutex rwlock borrow_mut epoch atomic fence";
 const CACHE_KEYWORDS: &str = "hash cache unchanged banner dirty tracked";
 const PATH_POLICY_KEYWORDS: &str = "extension is_file metadata btreemap hashset normalize";
+const PATH_INPUT_EXACT: &str = "file path dir uri filepath";
+const PATH_SINK_WORDS: &str =
+    "pathbuf read_to_string read_dir open write remove_file copy rename load_ read_ mount_ remount";
+const PATH_GUARD_WORDS: &str = "canonicalize starts_with jailed allowlist allowed";
 
 pub(super) struct CollectedBizUnit {
     unit: BusinessLogicUnit,
@@ -124,11 +130,6 @@ fn is_math_method(name: &str) -> bool {
     LIST.split(' ').any(|m| m == name)
 }
 
-pub(super) struct TestAssertionEntry {
-    referenced_idents: BTreeSet<String>,
-    assertions: Vec<String>,
-}
-
 #[derive(Clone, Copy)]
 struct UnitSpan {
     slice_start: usize,
@@ -159,21 +160,45 @@ struct RiskVisitor {
     take_or_swap_count: usize,
     shortcircuit_depth: usize,
     saw_self_assign: bool,
+    path_trust: u8,
 }
 
 impl RiskVisitor {
     fn check_ident(&mut self, ident: &str) {
         let lower = ident.to_ascii_lowercase();
-        if CONCURRENCY_KEYWORDS.split(' ').any(|k| lower.contains(k)) {
-            self.signals.insert(SIG_CONCURRENCY);
+        for (kws, sig) in [
+            (CONCURRENCY_KEYWORDS, SIG_CONCURRENCY),
+            (CACHE_KEYWORDS, SIG_EARLY_RETURN_CACHE),
+            (PATH_POLICY_KEYWORDS, SIG_PATH_FS_POLICY),
+        ] {
+            if kws.split(' ').any(|k| lower.contains(k)) {
+                self.signals.insert(sig);
+            }
         }
-        if CACHE_KEYWORDS.split(' ').any(|k| lower.contains(k)) {
-            self.signals.insert(SIG_EARLY_RETURN_CACHE);
+        if is_path_input_name(&lower) {
+            self.path_trust |= 1;
         }
-        if PATH_POLICY_KEYWORDS.split(' ').any(|k| lower.contains(k)) {
-            self.signals.insert(SIG_PATH_FS_POLICY);
+        let is_sink = PATH_SINK_WORDS.split(' ').any(|k| {
+            if k.ends_with('_') {
+                lower.contains(k)
+            } else {
+                lower == k
+            }
+        });
+        if is_sink {
+            self.path_trust |= 2;
+        }
+        if PATH_GUARD_WORDS.split(' ').any(|k| lower.contains(k)) {
+            self.path_trust |= 4;
         }
     }
+}
+
+fn is_path_input_name(lower: &str) -> bool {
+    PATH_INPUT_EXACT.split(' ').any(|k| lower == k)
+        || ["_file", "_path", "_dir"]
+            .iter()
+            .any(|s| lower.ends_with(s))
 }
 
 impl<'ast> Visit<'ast> for RiskVisitor {
@@ -200,6 +225,30 @@ impl<'ast> Visit<'ast> for RiskVisitor {
             self.signals.insert(SIG_FALLIBLE_AFTER_MUT);
         }
         visit::visit_expr_match(self, n);
+    }
+
+    fn visit_pat_ident(&mut self, n: &'ast syn::PatIdent) {
+        if is_path_input_name(&n.ident.to_string().to_ascii_lowercase()) {
+            self.path_trust |= 1;
+        }
+        visit::visit_pat_ident(self, n);
+    }
+
+    fn visit_expr_call(&mut self, n: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(ep) = n.func.as_ref()
+            && let Some(last) = ep.path.segments.last()
+            && last.ident == "new"
+            && ep
+                .path
+                .segments
+                .iter()
+                .rev()
+                .nth(1)
+                .is_some_and(|s| s.ident == "Path")
+        {
+            self.path_trust |= 2;
+        }
+        visit::visit_expr_call(self, n);
     }
 
     fn visit_expr_path(&mut self, n: &'ast ExprPath) {
@@ -287,14 +336,6 @@ impl<'ast> Visit<'ast> for FormulaVisitor {
         }
         visit::visit_expr_unary(self, n);
     }
-}
-
-pub(super) fn extract_file_test_entries(src: &str, out: &mut Vec<TestAssertionEntry>) {
-    let Ok(ast) = syn::parse_file(src) else {
-        return;
-    };
-    let lines: Vec<&str> = src.lines().collect();
-    collect_test_entries(&ast.items, &lines, out);
 }
 
 pub(super) fn collect_file_biz_units(
@@ -602,35 +643,52 @@ fn detect_focus_and_risk(
     let mut reasons = detect_formula_focus_reasons(block);
     let mut score: u8 = if reasons.is_empty() { 0 } else { 2 };
     let mut rv = RiskVisitor::default();
+    if facts
+        .fn_signature
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| is_path_input_name(&tok.to_ascii_lowercase()))
+    {
+        rv.path_trust |= 1;
+    }
     rv.visit_block(block);
-    if is_drop_impl || rv.signals.contains(SIG_CONCURRENCY) {
-        reasons.push(SIG_CONCURRENCY.to_owned());
-        score = score.saturating_add(3);
-    }
-    if rv.signals.contains(SIG_SHORTCIRCUIT_TAKE) || rv.take_or_swap_count >= 2 {
-        reasons.push(SIG_SHORTCIRCUIT_TAKE.to_owned());
-        score = score.saturating_add(3);
-    }
-    if rv.signals.contains(SIG_CLONED_WRAPPER) {
-        reasons.push(SIG_CLONED_WRAPPER.to_owned());
-        score = score.saturating_add(2);
-    }
-    if rv.signals.contains(SIG_FALLIBLE_AFTER_MUT) {
-        reasons.push(SIG_FALLIBLE_AFTER_MUT.to_owned());
-        score = score.saturating_add(3);
-    }
-    if rv.signals.contains(SIG_EARLY_RETURN_CACHE) && !facts.early_return_lines.is_empty() {
-        reasons.push(SIG_EARLY_RETURN_CACHE.to_owned());
-        score = score.saturating_add(2);
-    }
-    if rv.signals.contains(SIG_PATH_FS_POLICY) {
-        reasons.push(SIG_PATH_FS_POLICY.to_owned());
-        score = score.saturating_add(2);
-    }
-    if !facts.mutated_places.is_empty() {
-        reasons.push(SIG_MUT_UPDATE.to_owned());
-        score = score.saturating_add(1);
-    }
+    let mut push = |active: bool, sig: &str, w: u8| {
+        if active {
+            reasons.push(sig.to_owned());
+            score = score.saturating_add(w);
+        }
+    };
+    push(
+        is_drop_impl || rv.signals.contains(SIG_CONCURRENCY),
+        SIG_CONCURRENCY,
+        3,
+    );
+    push(
+        rv.signals.contains(SIG_SHORTCIRCUIT_TAKE) || rv.take_or_swap_count >= 2,
+        SIG_SHORTCIRCUIT_TAKE,
+        3,
+    );
+    push(
+        rv.signals.contains(SIG_CLONED_WRAPPER),
+        SIG_CLONED_WRAPPER,
+        2,
+    );
+    push(
+        rv.signals.contains(SIG_FALLIBLE_AFTER_MUT),
+        SIG_FALLIBLE_AFTER_MUT,
+        3,
+    );
+    push(
+        rv.signals.contains(SIG_EARLY_RETURN_CACHE) && !facts.early_return_lines.is_empty(),
+        SIG_EARLY_RETURN_CACHE,
+        2,
+    );
+    push(
+        rv.signals.contains(SIG_PATH_FS_POLICY),
+        SIG_PATH_FS_POLICY,
+        2,
+    );
+    push(rv.path_trust == 3, SIG_UNTRUSTED_PATH_IO, 3);
+    push(!facts.mutated_places.is_empty(), SIG_MUT_UPDATE, 1);
     (reasons, score)
 }
 
@@ -648,141 +706,6 @@ fn detect_formula_focus_reasons(block: &Block) -> Vec<String> {
                 .map(str::to_owned),
         )
         .collect()
-}
-
-fn collect_test_entries(items: &[Item], lines: &[&str], out: &mut Vec<TestAssertionEntry>) {
-    struct IdentVisitor<'a> {
-        lines: &'a [&'a str],
-        idents: BTreeSet<String>,
-        assertions: Vec<String>,
-    }
-    impl<'ast> Visit<'ast> for IdentVisitor<'_> {
-        fn visit_expr_path(&mut self, n: &'ast ExprPath) {
-            if let Some(last) = n.path.segments.last() {
-                self.idents.insert(last.ident.to_string());
-            }
-            visit::visit_expr_path(self, n);
-        }
-        fn visit_expr_method_call(&mut self, n: &'ast ExprMethodCall) {
-            self.idents.insert(n.method.to_string());
-            visit::visit_expr_method_call(self, n);
-        }
-        fn visit_macro(&mut self, n: &'ast syn::Macro) {
-            collect_token_idents(n.tokens.clone(), &mut self.idents);
-            let is_assert = n.path.segments.last().is_some_and(|s| {
-                let name = s.ident.to_string();
-                name.starts_with("assert") || name.starts_with("debug_assert")
-            });
-            if is_assert && let Some(stmt) = extract_macro_stmt(self.lines, n) {
-                self.assertions.push(stmt);
-            }
-            visit::visit_macro(self, n);
-        }
-    }
-    for item in items {
-        match item {
-            Item::Mod(m) => {
-                if let Some((_, inner)) = &m.content {
-                    collect_test_entries(inner, lines, out);
-                }
-            }
-            Item::Fn(f) if f.attrs.iter().any(is_test_fn_attr) => {
-                let mut v = IdentVisitor {
-                    lines,
-                    idents: BTreeSet::new(),
-                    assertions: Vec::new(),
-                };
-                v.visit_block(&f.block);
-                if !v.assertions.is_empty() {
-                    out.push(TestAssertionEntry {
-                        referenced_idents: v.idents,
-                        assertions: v.assertions,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn collect_token_idents(tokens: TokenStream, out: &mut BTreeSet<String>) {
-    for tt in tokens {
-        match tt {
-            TokenTree::Ident(id) => {
-                out.insert(id.to_string());
-            }
-            TokenTree::Group(group) => collect_token_idents(group.stream(), out),
-            _ => {}
-        }
-    }
-}
-
-fn extract_macro_stmt(lines: &[&str], mac: &syn::Macro) -> Option<String> {
-    let start = mac.path.span().start();
-    let end = match &mac.delimiter {
-        syn::MacroDelimiter::Paren(p) => p.span.close().end(),
-        syn::MacroDelimiter::Brace(b) => b.span.close().end(),
-        syn::MacroDelimiter::Bracket(b) => b.span.close().end(),
-    };
-    if start.line == 0 || end.line < start.line {
-        return None;
-    }
-    let slice_line = |ln: usize| {
-        let raw = lines.get(ln.saturating_sub(1))?;
-        let from = if ln == start.line { start.column } else { 0 };
-        let to = if ln == end.line {
-            end.column
-        } else {
-            usize::MAX
-        };
-        Some(
-            raw.chars()
-                .skip(from)
-                .take(to.saturating_sub(from))
-                .collect::<String>(),
-        )
-    };
-    let mut collapsed: String = (start.line..=end.line.min(lines.len()))
-        .filter_map(slice_line)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    collapsed.push(';');
-    if collapsed.chars().count() <= MAX_ASSERT_LEN {
-        return Some(collapsed);
-    }
-    let clipped: String = collapsed.chars().take(MAX_ASSERT_LEN).collect();
-    Some(format!("{clipped}..."))
-}
-
-fn pair_assertions(
-    short_fn: &str,
-    inline_tests: &[TestAssertionEntry],
-    workspace_tests: &[TestAssertionEntry],
-) -> Vec<String> {
-    if short_fn.is_empty() {
-        return Vec::new();
-    }
-    let mut paired = Vec::new();
-    for stmt in inline_tests
-        .iter()
-        .chain(workspace_tests)
-        .filter(|e| e.referenced_idents.contains(short_fn))
-        .flat_map(|e| &e.assertions)
-    {
-        if !paired.contains(stmt) {
-            paired.push(stmt.clone());
-            if paired.len() >= MAX_PAIRED_ASSERTS {
-                break;
-            }
-        }
-    }
-    paired
 }
 
 #[cfg(test)]
@@ -865,5 +788,60 @@ mod tests {
             .position(|u| u.symbol_path.ends_with("::greet"))
             .unwrap();
         assert_eq!(meta[greet_idx].1, Vec::<String>::new());
+    }
+
+    #[test]
+    fn flags_untrusted_path_io_when_unguarded_and_skips_allowlisted() {
+        use super::{FileBizUnitsReq, collect_file_biz_units};
+        use std::collections::BTreeSet;
+
+        let src = concat!(
+            "use std::path::PathBuf;\n",
+            "fn mount_host_file(_p: PathBuf) {}\n",
+            "pub fn apply_untrusted(file: Option<String>) {\n",
+            "    if let Some(f) = file { mount_host_file(PathBuf::from(f)); }\n",
+            "}\n",
+            "pub fn apply_allowlisted(file: Option<String>, allowed: bool) {\n",
+            "    if allowed { if let Some(f) = file { mount_host_file(PathBuf::from(f)); } }\n",
+            "}\n",
+        );
+        let diff_lines = BTreeSet::from([3_usize, 6_usize]);
+        let mut units = Vec::new();
+        let mut meta = Vec::new();
+        collect_file_biz_units(
+            &FileBizUnitsReq {
+                rel: "src/commands.rs",
+                src,
+                layer_role: "shell",
+                diff_lines: &diff_lines,
+                workspace_test_entries: &[],
+            },
+            &mut units,
+            &mut meta,
+        );
+        let u_idx = units
+            .iter()
+            .position(|u| u.symbol_path.ends_with("apply_untrusted"))
+            .unwrap();
+        let g_idx = units
+            .iter()
+            .position(|u| u.symbol_path.ends_with("apply_allowlisted"))
+            .unwrap();
+        assert!(
+            meta[u_idx]
+                .1
+                .iter()
+                .any(|r| r == "security:untrusted_path_io"),
+            "expected security:untrusted_path_io: {:?}",
+            meta[u_idx].1
+        );
+        assert!(
+            !meta[g_idx]
+                .1
+                .iter()
+                .any(|r| r == "security:untrusted_path_io"),
+            "guarded handler must not flag security:untrusted_path_io: {:?}",
+            meta[g_idx].1
+        );
     }
 }

@@ -174,9 +174,7 @@ fn evaluate_struct_partitions(facts: StructWriteFacts) -> Option<Coh001Finding> 
     let components = build_write_components(&facts.methods, &facts.all_fields);
     let substantial: Vec<(BTreeSet<String>, BTreeSet<String>)> = components
         .into_iter()
-        .filter(|(fns, fields)| {
-            fns.len() >= MIN_COH001_PARTITION_SIZE || fields.len() >= MIN_COH001_PARTITION_SIZE
-        })
+        .filter(|(_, fields)| fields.len() >= MIN_COH001_PARTITION_SIZE)
         .collect();
     if substantial.len() < 2 {
         return None;

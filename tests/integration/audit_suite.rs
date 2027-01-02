@@ -2184,3 +2184,327 @@ fn v65_r4_adversarial_round2_counterexamples() {
         "expected Self::Draw and rebound match Cmd::Draw omissions: {part:?}"
     );
 }
+
+#[test]
+fn v67_precision_single_field_facade_passive_record_and_wrapper_adapter() {
+    use std::fmt::Write as _;
+
+    let mut facade_methods = String::new();
+    let mut wide_methods = String::new();
+    for i in 0..32 {
+        writeln!(
+            facade_methods,
+            "    pub fn op_{i}(&mut self) {{ self.inner += {i}; }}"
+        )
+        .unwrap();
+        writeln!(
+            wide_methods,
+            "    pub fn op_{i}(&mut self) {{ self.a += {i}; self.b += 1; }}"
+        )
+        .unwrap();
+    }
+    let mut files = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "pub mod facade;\npub mod records;\npub mod session;\npub mod p1;\npub mod p2;\npub mod p3;\n".to_owned(),
+        ),
+        (
+            "src/facade.rs".to_owned(),
+            format!(
+                "pub struct Handle {{ inner: i32 }}\nimpl Handle {{\n{facade_methods}}}\npub struct Wide {{ a: i32, b: i32 }}\nimpl Wide {{\n{wide_methods}}}\n"
+            ),
+        ),
+        (
+            "src/records.rs".to_owned(),
+            concat!(
+                "use std::collections::HashMap;\n",
+                "pub(crate) struct MountData { pub(crate) meta: HashMap<u32, u32>, pub(crate) list: Vec<u32> }\n",
+                "pub(crate) struct WorkbenchOutput { pub(crate) meta: HashMap<u32, u32> }\n",
+                "pub(crate) struct StatefulBox { pub(crate) meta: HashMap<u32, u32>, secret: u32 }\n",
+                "impl StatefulBox { pub(crate) fn bump(&mut self) { self.secret += 1; } }\n",
+            )
+            .to_owned(),
+        ),
+        (
+            "src/session.rs".to_owned(),
+            concat!(
+                "pub struct Inner;\n",
+                "impl Inner {\n",
+                "    pub fn app_mut(&mut self) -> i32 { 1 }\n",
+                "    pub fn fb(&mut self) -> i32 { 2 }\n",
+                "    pub fn save_png(&mut self, _p: impl AsRef<std::path::Path>) -> i32 { 3 }\n",
+                "}\n",
+                "pub struct HeadlessSession { inner: Inner, elapsed: u64 }\n",
+                "impl HeadlessSession {\n",
+                "    pub fn app_mut(&mut self) -> i32 { self.inner.app_mut() }\n",
+                "    pub fn fb(&mut self) -> i32 { self.inner.fb() }\n",
+                "    pub fn save_png(&mut self, p: impl AsRef<std::path::Path>) -> i32 { self.inner.save_png(p) }\n",
+                "    pub fn step(&mut self, dt: u64) { self.elapsed += dt; }\n",
+                "}\n",
+            )
+            .to_owned(),
+        ),
+    ];
+    for p in ["p1", "p2", "p3"] {
+        files.push((
+            format!("src/{p}.rs"),
+            "pub fn k() -> i32 { 1 }\n".to_owned(),
+        ));
+    }
+    let file_entries: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(a, b)| (a.as_str(), b.as_str()))
+        .collect();
+    let repo = make_temp_crate("v67_facade_rec_wrap", &file_entries);
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let sigs = res.report.signals.as_deref().unwrap_or(&[]);
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-GOD-STRUCT-001" && s.detail.starts_with("Handle:")),
+        "1-field facade Handle must be exempt: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-GOD-STRUCT-001" && s.detail.starts_with("Wide:")),
+        "2-field Wide must still trigger SIG-GOD-STRUCT-001: {sigs:?}"
+    );
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.detail.starts_with("MountData.")),
+        "passive all-exposed MountData must be exempt: {sigs:?}"
+    );
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.detail.starts_with("WorkbenchOutput.")),
+        "transfer suffix WorkbenchOutput must be exempt: {sigs:?}"
+    );
+    assert!(
+        sigs.iter()
+            .any(|s| s.rule_id == "SIG-ENCAP-LEAK-001" && s.detail.starts_with("StatefulBox.")),
+        "mixed-visibility StatefulBox must still trigger SIG-ENCAP-LEAK-001: {sigs:?}"
+    );
+    assert!(
+        !sigs
+            .iter()
+            .any(|s| s.rule_id == "SIG-SHALLOW-WRAPPER-001" && s.detail == "struct:HeadlessSession"),
+        "stateful HeadlessSession with impl AsRef<Path> must be exempt: {sigs:?}"
+    );
+}
+
+#[test]
+fn v67_precision_over_slice_companion_assets_and_catalog_barrel() {
+    let repo = make_temp_crate(
+        "v67_over_slice",
+        &[
+            (
+                "src/lib.rs",
+                "pub mod widgets;\npub mod barrel;\npub mod sliced;\n",
+            ),
+            (
+                "src/widgets.rs",
+                "pub mod slider;\npub fn make() -> i32 { slider::VAL }\n",
+            ),
+            ("src/widgets/slider.rs", "pub const VAL: i32 = 1;\n"),
+            ("src/widgets/slider.htmlx", "<div class=\"slider\"></div>\n"),
+            (
+                "src/barrel.rs",
+                "pub mod w1;\npub mod w2;\npub mod w3;\npub mod w4;\npub use w1::W1;\npub use w2::W2;\npub use w3::W3;\npub use w4::W4;\n",
+            ),
+            ("src/barrel/w1.rs", "pub struct W1;\n"),
+            ("src/barrel/w2.rs", "pub struct W2;\n"),
+            ("src/barrel/w3.rs", "pub struct W3;\n"),
+            ("src/barrel/w4.rs", "pub struct W4;\n"),
+            (
+                "src/sliced.rs",
+                "mod detail;\npub fn run() -> i32 { detail::val() }\n",
+            ),
+            ("src/sliced/detail.rs", "pub(super) fn val() -> i32 { 7 }\n"),
+        ],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            max_hygiene: 50,
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let hyg = &res.report.hygiene;
+    assert!(
+        !hyg.iter()
+            .any(|h| h.kind == "HYG-OVER-SLICE-001" && h.file == "src/widgets.rs"),
+        "companion .htmlx module must not trigger HYG-OVER-SLICE-001: {hyg:?}"
+    );
+    assert!(
+        !hyg.iter()
+            .any(|h| h.kind == "HYG-OVER-SLICE-001" && h.file == "src/barrel.rs"),
+        "pure public catalog barrel must not trigger HYG-OVER-SLICE-001: {hyg:?}"
+    );
+    assert!(
+        hyg.iter()
+            .any(|h| h.kind == "HYG-OVER-SLICE-001" && h.file == "src/sliced.rs"),
+        "private helper split must still trigger HYG-OVER-SLICE-001: {hyg:?}"
+    );
+}
+
+#[test]
+fn v67_precision_enum_partial_exhaustive_peer_and_recursive_walker() {
+    let repo = make_temp_crate(
+        "v67_enum_partial",
+        &[(
+            "src/lib.rs",
+            r"
+pub enum Ast {
+    If { cond: i32, then_b: i32, else_b: i32, has_else: bool },
+    Bin { op: i32, lhs: Box<Ast>, rhs: Box<Ast> },
+    Lit(i32),
+}
+pub fn pass_a(node: &Ast) -> i32 {
+    match node {
+        Ast::If { cond, then_b, .. } => cond + then_b,
+        Ast::Lit(v) => *v,
+        _ => 0,
+    }
+}
+pub fn pass_b(node: &Ast) -> i32 {
+    match node {
+        Ast::If { cond, has_else, .. } => cond + i32::from(*has_else),
+        Ast::Lit(v) => *v,
+        _ => 0,
+    }
+}
+pub fn walk(node: &Ast) -> i32 {
+    match node {
+        Ast::Bin { lhs, rhs, .. } => walk(lhs) + walk(rhs),
+        Ast::Lit(v) => *v,
+        _ => 0,
+    }
+}
+pub fn eval_full(node: &Ast) -> i32 {
+    match node {
+        Ast::Bin { op, lhs, rhs } => op + eval_full(lhs) + eval_full(rhs),
+        Ast::Lit(v) => *v,
+        _ => 0,
+    }
+}
+pub fn render_bad(node: &Ast) -> i32 {
+    match node {
+        Ast::Bin { lhs, rhs, .. } => eval_full(lhs) + eval_full(rhs),
+        Ast::Lit(v) => *v,
+        _ => 0,
+    }
+}
+",
+        )],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let hits: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "SIG-PARTIAL-DESTRUCTURE-001")
+        .collect();
+    assert!(
+        !hits.iter().any(|s| s.detail.contains("Ast::If")),
+        "partial-only Ast::If peers must not mutually flag: {hits:?}"
+    );
+    assert_eq!(
+        hits.len(),
+        1,
+        "expected only render_bad Ast::Bin (walk is pure recursive): {hits:?}"
+    );
+    assert!(
+        hits[0].detail.contains("Ast::Bin missing op"),
+        "hits={hits:?}"
+    );
+    assert!(
+        hits[0].line > 30,
+        "expected render_bad line, got {:?}",
+        hits[0]
+    );
+}
+
+#[test]
+fn v67_zero_config_sans_io_aggregates_per_file() {
+    let repo = make_temp_crate(
+        "v67_sans_io_agg",
+        &[(
+            "src/lib.rs",
+            concat!(
+                "use std::path::Path;\n",
+                "pub fn scan(p: &Path) -> bool {\n",
+                "    let _ = std::fs::read_to_string(p);\n",
+                "    let _ = std::fs::read_dir(p);\n",
+                "    p.is_file() && p.is_dir()\n",
+                "}\n",
+            ),
+        )],
+    );
+    let paths = WorkspacePaths::new(repo.path(), None).unwrap();
+    let res = run_audit(
+        &paths,
+        &AuditOptions {
+            scope_mode: AuditScopeMode::FullRepo,
+            scip_mode: ScipMode::Off,
+            git_mode: GitMode::Off,
+            agent_env: AgentEnv::new(true),
+            ..AuditOptions::default()
+        },
+    )
+    .unwrap();
+    let io_sigs: Vec<_> = res
+        .report
+        .signals
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|s| s.rule_id == "ARCH-SANS-IO-002")
+        .collect();
+    assert_eq!(
+        io_sigs.len(),
+        1,
+        "expected 1 aggregated signal: {io_sigs:?}"
+    );
+    assert_eq!(io_sigs[0].severity, archgate::policy::Severity::Info);
+    assert!(
+        io_sigs[0].detail.contains("(+3 more)"),
+        "detail={}",
+        io_sigs[0].detail
+    );
+    assert!(
+        io_sigs[0].message.contains("(+3 more in file"),
+        "message={}",
+        io_sigs[0].message
+    );
+}
